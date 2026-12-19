@@ -74,6 +74,8 @@ pub(super) struct ContigJob<'a> {
     pub proven: Option<&'a [(Range<u64>, usize)]>,
     /// Reuse table and per-window copy spans for caching newly proven empty windows on round 1.
     pub empty_cache: Option<(&'a ExactReuse, &'a [Option<CopySpan>])>,
+    /// Whether multi-window rounds split across Rayon workers.
+    pub parallel: bool,
 }
 
 /// What aligning one window of a round gives: the window's span (grown when an alignment reaches
@@ -138,6 +140,7 @@ impl<'a> ContigJob<'a> {
             preread: None,
             proven: None,
             empty_cache: None,
+            parallel: true,
         }
     }
 
@@ -349,7 +352,13 @@ impl<'a> ContigJob<'a> {
             .then(|| self.packed.batch(contig, unread()))
             .transpose()?;
         let packed = batch.as_ref().unwrap_or(self.packed);
-        let read = |(span, held): (&Range<u64>, Option<RoundWindow>)| {
+        let (k, reach) = (u64::from(config.anchors.a), edge_reach(config));
+        let initial_step = config.widening.max(reach);
+        let cache = (known.is_empty() && step == initial_step)
+            .then_some(self.empty_cache)
+            .flatten()
+            .filter(|(_, copies)| copies.len() == spans.len());
+        let read = |(at, (span, held)): (usize, (&Range<u64>, Option<RoundWindow>))| {
             if let Some(window) = held {
                 return Ok((window, AlignWork::default()));
             }
@@ -368,6 +377,8 @@ impl<'a> ContigJob<'a> {
                 );
                 return Ok((empty, read_work));
             }
+            // Skip lent-copy check when `window_copies` already proved this window is not a copy.
+            let skip_copied = cache.is_some_and(|(_, copies)| copies[at].is_none());
             let window = workspace.lend(|buffers| {
                 let range = span.clone();
                 let query = self.query;
@@ -385,25 +396,21 @@ impl<'a> ContigJob<'a> {
                     &mut read_work,
                     self.control,
                     preread(span),
+                    skip_copied,
                 )
             })?;
             Ok((window, read_work))
         };
-        let read: Vec<Result<_, AlignStageError>> = if spans.len() <= 1 {
-            spans.iter().zip(held).map(read).collect()
+        let read: Vec<Result<_, AlignStageError>> = if !self.parallel || spans.len() <= 1 {
+            spans.iter().zip(held).enumerate().map(read).collect()
         } else {
             spans
                 .par_iter()
                 .zip(held.into_par_iter())
+                .enumerate()
                 .map(read)
                 .collect()
         };
-        let (k, reach) = (u64::from(config.anchors.a), edge_reach(config));
-        let initial_step = config.widening.max(reach);
-        let cache = (known.is_empty() && step == initial_step)
-            .then_some(self.empty_cache)
-            .flatten()
-            .filter(|(_, copies)| copies.len() == spans.len());
         let mut prepared = Vec::with_capacity(spans.len());
         let (mut bytes, mut grown) = (0usize, false);
         // In window order, so the first failure and the byte limit act as one thread would.
@@ -481,21 +488,22 @@ impl<'a> ContigJob<'a> {
                     .lend(|buffers| self.align_window(window, output, buffers, workspace))
                     .map(AlignedWindow::Fresh)
             };
-        let aligned: Vec<Result<AlignedWindow, AlignStageError>> = if prepared.len() <= 1 {
-            prepared
-                .iter()
-                .zip(spans.iter())
-                .zip(held)
-                .map(align)
-                .collect()
-        } else {
-            prepared
-                .par_iter()
-                .zip(spans.par_iter())
-                .zip(held.into_par_iter())
-                .map(align)
-                .collect()
-        };
+        let aligned: Vec<Result<AlignedWindow, AlignStageError>> =
+            if !self.parallel || prepared.len() <= 1 {
+                prepared
+                    .iter()
+                    .zip(spans.iter())
+                    .zip(held)
+                    .map(align)
+                    .collect()
+            } else {
+                prepared
+                    .par_iter()
+                    .zip(spans.par_iter())
+                    .zip(held.into_par_iter())
+                    .map(align)
+                    .collect()
+            };
         // Joins are made only while no window has grown, as their fragments would be dropped.
         let joined = aligned
             .iter()
@@ -520,19 +528,20 @@ impl<'a> ContigJob<'a> {
                 .lend(|buffers| walks::join_short_walks(self, window, held, &mut buffers.joins))
                 .map(Some)
         };
-        let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> = if joined <= 1 {
-            prepared[..joined]
-                .iter()
-                .zip(&aligned[..joined])
-                .map(join)
-                .collect()
-        } else {
-            prepared[..joined]
-                .par_iter()
-                .zip(aligned[..joined].par_iter())
-                .map(join)
-                .collect()
-        };
+        let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> =
+            if !self.parallel || joined <= 1 {
+                prepared[..joined]
+                    .iter()
+                    .zip(&aligned[..joined])
+                    .map(join)
+                    .collect()
+            } else {
+                prepared[..joined]
+                    .par_iter()
+                    .zip(aligned[..joined].par_iter())
+                    .map(join)
+                    .collect()
+            };
         let mut joins = joins.into_iter();
         let mut grown = false;
         let mut resolved = Vec::with_capacity(aligned.len());

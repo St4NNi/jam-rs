@@ -18,19 +18,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 pub(super) static PACKED_OFF: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+static PACKED_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Runs `work` with packed proofs guaranteed enabled against concurrent `with_and_without` tests.
+#[cfg(test)]
+fn with_proofs<T>(work: impl FnOnce() -> T) -> T {
+    let _held = PACKED_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    work()
+}
+
 /// Runs `work` with packed proofs and then without them, one such test at a time, and returns
 /// both results.
 #[cfg(test)]
 pub(super) fn with_and_without<T>(mut work: impl FnMut() -> T) -> (T, T) {
-    static SWITCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
             PACKED_OFF.store(false, Ordering::Relaxed);
         }
     }
-    let _held = SWITCHED
-        .lock()
+    let _held = PACKED_LOCK
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let with = work();
     let _restore = Restore;
@@ -219,10 +230,12 @@ pub(super) fn prepare_window(
     work: &mut AlignWork,
     control: SearchControl<'_>,
     preread: Option<&[u8]>,
+    skip_copied: bool,
 ) -> Result<RoundWindow, AlignStageError> {
-    // Bases and anchors at hand are taken as they are.
+    // Bases and anchors at hand are taken as they are; known non-copy pack windows skip lent check.
     if preread.is_none()
         && precomputed_anchors.is_none()
+        && !(skip_copied && packed.in_pack(contig as usize))
         && let Some(anchors) =
             proven_empty(packed, contig, &range, query, config, &mut buffers.lent)?
     {
@@ -230,6 +243,18 @@ pub(super) fn prepare_window(
         return Ok(empty_window(
             packed, contig, range, query, config, anchors, work,
         ));
+    }
+    if let Some(read) = preread {
+        return prepare_preread(
+            range,
+            read,
+            query,
+            config,
+            buffers,
+            precomputed_anchors,
+            work,
+            control,
+        );
     }
     let window = read_window(
         packed,
@@ -241,9 +266,72 @@ pub(super) fn prepare_window(
         precomputed_anchors,
         work,
         control,
-        preread,
+        None,
     )?;
     Ok(RoundWindow::Read(window))
+}
+
+/// Scans already-read window bases `read` without copying them into a `Vec` when empty, only
+/// cloning into `PreparedWindow` if chains or dense walks exist (or the window is shorter than k).
+#[allow(clippy::too_many_arguments)]
+fn prepare_preread(
+    range: Range<u64>,
+    read: &[u8],
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    buffers: &mut WindowBuffers,
+    precomputed_anchors: Option<&[Anchor]>,
+    work: &mut AlignWork,
+    control: SearchControl<'_>,
+) -> Result<RoundWindow, AlignStageError> {
+    work.windows += 1;
+    work.bases_read += read.len() as u64;
+    let stopped = || control.check().is_err();
+    let (dense_bytes, examined) = (config.max_dense_bytes, config.max_examined);
+    let anchors = &mut buffers.anchors;
+    let (found, anchor_count) = match chains_with_anchors(
+        &query.table,
+        read,
+        anchors,
+        precomputed_anchors,
+        dense_bytes,
+        examined,
+        &stopped,
+    ) {
+        Err(AlignmentError::Stopped) => {
+            control.check()?;
+            return Err(AlignmentError::Stopped.into());
+        }
+        found => found?,
+    };
+    let chains = found.chains;
+    work.anchors += anchor_count as u64;
+    let mut dense = match found.dense_above {
+        Some(above) => dense_walks(&query.table, read, above, config.band, dense_bytes)?,
+        None => DenseWalks::default(),
+    };
+    if let Some(low) = &query.low {
+        let more = dense_walks(low, read, 0, config.band, dense_bytes)?;
+        dense.walks.extend(more.walks);
+        if dense.reverse.is_empty() {
+            dense.reverse = more.reverse;
+        }
+    }
+    let DenseWalks { walks, reverse } = dense;
+    if chains.is_empty()
+        && walks.is_empty()
+        && reverse.is_empty()
+        && read.len() >= usize::from(config.anchors.a)
+    {
+        return Ok(RoundWindow::Empty(range, anchor_count));
+    }
+    Ok(RoundWindow::Read(PreparedWindow {
+        start: range.start,
+        bases: read.to_vec(),
+        chains,
+        walks,
+        reverse,
+    }))
 }
 
 /// The anchors of window `range` of a contig when its clean packed bases prove it empty, as
@@ -433,6 +521,9 @@ fn read_window(
 
 /// Sorts spans and merges those that overlap or touch.
 pub(super) fn merge_spans(spans: &mut Vec<Range<u64>>) {
+    if spans.len() <= 1 {
+        return;
+    }
     spans.sort_unstable_by_key(|span| (span.start, span.end));
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
@@ -520,6 +611,7 @@ mod tests {
             read_of(
                 prepare_window(
                     &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
+                    false,
                 )
                 .unwrap(),
             )
@@ -578,6 +670,7 @@ mod tests {
                         &mut work,
                         crate::test_support::no_stop(),
                         None,
+                        false,
                     )
                     .unwrap(),
                 );
@@ -605,7 +698,7 @@ mod tests {
             let (buffers, work) = (&mut WindowBuffers::default(), &mut AlignWork::default());
             let control = crate::test_support::no_stop();
             prepare_window(
-                &packed, 0, range, query, &config, buffers, None, work, control, None,
+                &packed, 0, range, query, &config, buffers, None, work, control, None, false,
             )
             .unwrap()
         };
@@ -675,35 +768,37 @@ mod tests {
             }
         }
         let (mut empty, mut read) = (0, 0);
-        for query in &queries {
-            for range in &ranges {
-                let batch = packed.batch(0, std::iter::once(range)).unwrap();
-                for source in [&packed, &batch] {
-                    let prepare = |preread: Option<&[u8]>| {
-                        let (mut buffers, mut work) =
-                            (WindowBuffers::default(), AlignWork::default());
-                        let control = crate::test_support::no_stop();
-                        let (window, buffers) = (range.clone(), &mut buffers);
-                        let prepared = prepare_window(
-                            source, 0, window, query, &config, buffers, None, &mut work, control,
-                            preread,
-                        );
-                        (prepared.unwrap(), work)
-                    };
-                    let bases = &contig[range.start as usize..range.end as usize];
-                    let (window, work) = prepare(None);
-                    let (expected, expected_work) = prepare(Some(bases));
-                    assert_eq!(window.range(), expected.range());
-                    assert_eq!(window.bytes(), expected.bytes(), "{range:?}");
-                    assert_eq!(work, expected_work, "{range:?}");
-                    assert_eq!(found(&window), found(&expected), "{range:?}");
-                    match window {
-                        RoundWindow::Empty(_, _) => empty += 1,
-                        RoundWindow::Read(_) => read += 1,
+        with_proofs(|| {
+            for query in &queries {
+                for range in &ranges {
+                    let batch = packed.batch(0, std::iter::once(range)).unwrap();
+                    for source in [&packed, &batch] {
+                        let prepare = |preread: Option<&[u8]>| {
+                            let (mut buffers, mut work) =
+                                (WindowBuffers::default(), AlignWork::default());
+                            let control = crate::test_support::no_stop();
+                            let (window, buffers) = (range.clone(), &mut buffers);
+                            let prepared = prepare_window(
+                                source, 0, window, query, &config, buffers, None, &mut work,
+                                control, preread, false,
+                            );
+                            (prepared.unwrap(), work)
+                        };
+                        let bases = &contig[range.start as usize..range.end as usize];
+                        let (window, work) = prepare(None);
+                        let (expected, expected_work) = prepare(Some(bases));
+                        assert_eq!(window.range(), expected.range());
+                        assert_eq!(window.bytes(), expected.bytes(), "{range:?}");
+                        assert_eq!(work, expected_work, "{range:?}");
+                        assert_eq!(found(&window), found(&expected), "{range:?}");
+                        match window {
+                            RoundWindow::Empty(_, _) => empty += 1,
+                            RoundWindow::Read(_) => read += 1,
+                        }
                     }
                 }
             }
-        }
+        });
         assert!(empty > 200 && read > 200, "{empty} proven, {read} read");
     }
 
@@ -742,10 +837,10 @@ mod tests {
             let control = crate::test_support::no_stop();
             let buffers = &mut buffers;
             prepare_window(
-                &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
+                &packed, 0, range, &query, &config, buffers, None, &mut work, control, None, false,
             )
         };
-        let intact = prepare(100..900).unwrap();
+        let intact = with_proofs(|| prepare(100..900).unwrap());
         assert!(matches!(intact, RoundWindow::Empty(_, _)));
         let (with, without) = with_and_without(|| prepare(17_000..17_800).err());
         for error in [with, without] {
