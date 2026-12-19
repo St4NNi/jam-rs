@@ -934,6 +934,8 @@ struct EncodedSketchBucket {
 struct EncodedLocatorBucket {
     bucket: usize,
     locators: Vec<u8>,
+    /// The seed locations of the bucket.
+    locations: u64,
 }
 
 /// Normalizes a raw `s3://...` CLI input string into an S3 object [`Location`], turning directory
@@ -2112,10 +2114,11 @@ fn stream_locators(
         |slice| encode_locator_slice(active, tier, slice, postings, single_pool),
         |_, buckets| {
             for bucket in buckets {
+                let (locators, locations) = (&bucket.locators, bucket.locations);
                 if tier.overflow {
-                    writer.push_overflow_locator(bucket.bucket, &bucket.locators)?;
+                    writer.push_overflow_locator(bucket.bucket, locators, locations)?;
                 } else {
-                    writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
+                    writer.push_locator_bucket(bucket.bucket, locators, locations)?;
                 }
             }
             Ok(())
@@ -2232,7 +2235,11 @@ fn encode_locator_slice(
             &mut locators,
             &mut widths,
         );
-        encoded.push(EncodedLocatorBucket { bucket, locators });
+        encoded.push(EncodedLocatorBucket {
+            bucket,
+            locators,
+            locations: values.len() as u64,
+        });
     })?;
     Ok(encoded)
 }
@@ -3394,6 +3401,53 @@ mod tests {
             let read = |at: usize| std::fs::read(outputs[at].0.join(&record.file)).unwrap();
             assert!(read(0) == read(1), "{}", record.file);
         }
+    }
+
+    /// The header of each seeds file counts the seed locations that its manifest and a walk over
+    /// all its locator buckets find: direct builds, a merge, and splits that cut inputs; a
+    /// sketch-only build counts none.
+    #[test]
+    fn header_locations_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = write_entries(directory.path(), &sample_entries(6));
+        let check = |path: &Path| {
+            let shard = Shard::open(path).unwrap();
+            let manifest = shard.manifest().seed_locations;
+            let totals = shard.seed_file().location_totals().unwrap();
+            assert!(manifest > 0, "{}", path.display());
+            assert_eq!(totals, (manifest, Some(manifest)), "{}", path.display());
+        };
+        let parts: Vec<PathBuf> = (0..3)
+            .map(|at| {
+                let part = directory.path().join(format!("part{at}.jam"));
+                let options = build_options(directory.path(), 2);
+                build_shard(&inputs[2 * at..2 * at + 2], &part, &options).unwrap();
+                check(&part);
+                part
+            })
+            .collect();
+        for count in [1, 2, 4] {
+            let output = directory.path().join(format!("out-{count}"));
+            let options = ReshardOptions {
+                split: Split::Shards(count),
+                copy_sequences: false,
+                threads: 2,
+                temporary_directory: directory.path().to_path_buf(),
+            };
+            let index = reshard(&parts, &output, &options).unwrap();
+            assert_eq!(index.shards.len(), count);
+            for record in &index.shards {
+                check(&output.join(&record.file));
+            }
+        }
+        let sketch = directory.path().join("sketch.jam");
+        let options = BuildOptions {
+            sketch_only: true,
+            ..build_options(directory.path(), 2)
+        };
+        build_shard(&inputs, &sketch, &options).unwrap();
+        let seeds = SeedFile::open(Arc::new(std::fs::read(&sketch).unwrap())).unwrap();
+        assert_eq!(seeds.location_totals().unwrap(), (0, None));
     }
 
     #[test]

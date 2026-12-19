@@ -794,6 +794,8 @@ struct EncodedBucket {
     seeds: u64,
     sketch: Vec<u8>,
     locators: Vec<u8>,
+    /// The seed locations of the locator bucket.
+    locations: u64,
     keys: Vec<u64>,
 }
 
@@ -819,9 +821,11 @@ fn stream_tier(
                             bucket.bucket,
                             &bucket.sketch,
                             &bucket.locators,
+                            bucket.locations,
                         )?;
                     } else {
-                        writer.push_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
+                        let (sketch, locators) = (&bucket.sketch, &bucket.locators);
+                        writer.push_bucket(bucket.bucket, sketch, locators, bucket.locations)?;
                     }
                     seeds += bucket.seeds;
                 }
@@ -909,6 +913,7 @@ fn encode_unit(
             seeds: seeds.len() as u64,
             sketch: Vec::new(),
             locators: Vec::new(),
+            locations: values.len() as u64,
             keys,
         };
         encode_sketch_bucket(&seeds, check_bits, &mut bucket.sketch, &mut widths);

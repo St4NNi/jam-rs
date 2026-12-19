@@ -162,27 +162,30 @@ impl SeedWriter {
         })
     }
 
-    /// Appends the main sketch and locator buckets of `bucket`; skipped buckets are empty.
+    /// Appends the main sketch and locator buckets of `bucket`, whose seeds have `locations`
+    /// seed locations in all; skipped buckets are empty.
     pub(crate) fn push_bucket(
         &mut self,
         bucket: usize,
         sketch: &[u8],
         locators: &[u8],
+        locations: u64,
     ) -> Result<(), IndexError> {
         self.writer.push_sketch_bucket(bucket, sketch)?;
-        self.push_locators(false, bucket, locators)
+        self.push_locators(false, bucket, locators, locations)
     }
 
-    /// Appends the overflow sketch and locator buckets of `bucket`; skipped buckets are empty.
+    /// Appends the overflow sketch and locator buckets of `bucket`, as `push_bucket` does.
     /// Automatically finishes the main sketch tier before starting overflow streaming.
     pub(crate) fn push_overflow_bucket(
         &mut self,
         bucket: usize,
         sketch: &[u8],
         locators: &[u8],
+        locations: u64,
     ) -> Result<(), IndexError> {
         self.writer.push_overflow_sketch(bucket, sketch)?;
-        self.push_locators(true, bucket, locators)
+        self.push_locators(true, bucket, locators, locations)
     }
 
     fn push_locators(
@@ -190,10 +193,11 @@ impl SeedWriter {
         overflow: bool,
         bucket: usize,
         bytes: &[u8],
+        locations: u64,
     ) -> Result<(), IndexError> {
         if let Some(tiers) = &mut self.locators {
             tiers.push(overflow, bucket, bytes)?;
-            self.writer.locations += u64::from(u32_at(bytes, 4).unwrap_or_default());
+            self.writer.locations += locations;
         }
         Ok(())
     }
@@ -778,25 +782,28 @@ impl StreamingSeedWriter {
         }
     }
 
-    /// Streams main locator bucket `bucket` directly to output; skipped buckets are empty.
+    /// Streams main locator bucket `bucket`, whose seeds have `locations` seed locations in all,
+    /// directly to output; skipped buckets are empty.
     pub(crate) fn push_locator_bucket(
         &mut self,
         bucket: usize,
         locators: &[u8],
+        locations: u64,
     ) -> Result<(), IndexError> {
         if !self.sketch_finished || !self.shape.locators {
             return Err(IndexError::format("seeds locator buckets out of order"));
         }
         self.tiers.push(false, bucket, locators)?;
-        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
+        self.locations += locations;
         Ok(())
     }
 
-    /// Streams overflow locator bucket `bucket` directly to output; skipped buckets are empty.
+    /// Streams overflow locator bucket `bucket` as `push_locator_bucket` does.
     pub(crate) fn push_overflow_locator(
         &mut self,
         bucket: usize,
         locators: &[u8],
+        locations: u64,
     ) -> Result<(), IndexError> {
         if !self.sketch_finished || !self.shape.locators {
             return Err(IndexError::format(
@@ -804,7 +811,7 @@ impl StreamingSeedWriter {
             ));
         }
         self.tiers.push(true, bucket, locators)?;
-        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
+        self.locations += locations;
         Ok(())
     }
 
@@ -1059,7 +1066,8 @@ mod tests {
 
     type GroupedSeed<'a> = (&'a u64, &'a (u32, Vec<Vec<u32>>));
 
-    fn encode_group(group: &[GroupedSeed<'_>], check_bits: u32) -> (Vec<u8>, Vec<u8>) {
+    /// The sketch and locator buckets of `group` and its seed locations.
+    fn encode_group(group: &[GroupedSeed<'_>], check_bits: u32) -> (Vec<u8>, Vec<u8>, u64) {
         let mut sketch = Vec::new();
         let checks: Vec<(u64, u32)> = (group.iter())
             .map(|(key, (id, _))| (**key & ((1 << check_bits) - 1), *id))
@@ -1079,7 +1087,7 @@ mod tests {
             &mut locators,
             &mut widths,
         );
-        (sketch, locators)
+        (sketch, locators, values.len() as u64)
     }
 
     fn write(
@@ -1097,9 +1105,10 @@ mod tests {
         let check_bits = widths.main - shape.bucket_bits;
         let bucket_of = |key: &u64| *key >> check_bits;
         for group in main.chunk_by(|a, b| bucket_of(a.0) == bucket_of(b.0)) {
-            let (sketch, locators) = encode_group(group, check_bits);
+            let (sketch, locators, locations) = encode_group(group, check_bits);
+            let bucket = bucket_of(group[0].0) as usize;
             writer
-                .push_bucket(bucket_of(group[0].0) as usize, &sketch, &locators)
+                .push_bucket(bucket, &sketch, &locators, locations)
                 .unwrap();
         }
         let mut filter = OverflowFilter::new(overflow.len() as u64);
@@ -1110,9 +1119,10 @@ mod tests {
                 filter.insert(widths.payload(*key));
             }
             for group in overflow.chunk_by(|a, b| overflow_bucket(a.0) == overflow_bucket(b.0)) {
-                let (sketch, locators) = encode_group(group, overflow_check_bits);
+                let (sketch, locators, locations) = encode_group(group, overflow_check_bits);
+                let bucket = overflow_bucket(group[0].0) as usize;
                 writer
-                    .push_overflow_bucket(overflow_bucket(group[0].0) as usize, &sketch, &locators)
+                    .push_overflow_bucket(bucket, &sketch, &locators, locations)
                     .unwrap();
             }
         }
@@ -1130,6 +1140,164 @@ mod tests {
         );
         written.unwrap().append_manifest(b"{}").unwrap();
         SeedFile::open(Arc::new(std::fs::read(&path).unwrap())).unwrap()
+    }
+
+    /// The lists of the seeds of one bucket in one of six styles: random, clonal, drifting,
+    /// mostly simple with small bins, named from a small pool, or in runs of equal lists.
+    fn styled_lists(draws: &mut rand::rngs::StdRng, style: usize) -> Vec<Vec<Vec<u32>>> {
+        let list = |draws: &mut rand::rngs::StdRng, count: usize| {
+            let mut bins: Vec<u32> = (0..count).map(|_| draws.random_range(0..1 << 20)).collect();
+            bins.sort_unstable();
+            bins.dedup();
+            bins
+        };
+        let pool: Vec<Vec<Vec<u32>>> = (0..5)
+            .map(|at| vec![vec![at, at + 9, at + 40]; 3])
+            .collect();
+        let seeds = [8, 20, 60, 300, 40, 10][style];
+        (0..seeds)
+            .map(|_| {
+                let mut common = list(draws, 3);
+                let mut bin = draws.random_range(0..300u32);
+                let pairs = match style {
+                    0 => draws.random_range(2..4),
+                    3 | 4 => 2,
+                    _ => draws.random_range(10..60),
+                };
+                if draws.random_range(0..20) < [0, 0, 0, 19, 6, 0][style] {
+                    return vec![vec![draws.random_range(0..1 << (4 * style as u32))]];
+                }
+                if style == 4 {
+                    return pool[draws.random_range(0..pool.len())].clone();
+                }
+                (0..pairs)
+                    .map(|at| match (style, draws.random_range(0..10)) {
+                        (1, 0..6) => common.clone(),
+                        (2, _) => {
+                            bin = bin.saturating_add_signed(draws.random_range(-1..=1));
+                            vec![bin]
+                        }
+                        (5, _) => {
+                            if at % 6 == 0 {
+                                common = list(draws, 3);
+                            }
+                            common.clone()
+                        }
+                        _ => {
+                            let count = draws.random_range(1..4);
+                            list(draws, count)
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The header counts the seed locations of buckets of every encoding as a walk over all
+    /// buckets finds them, from both writers; a sketch-only file counts none.
+    #[test]
+    fn header_locations_exact() {
+        use crate::index::buckets::{LocatorBucket, encode_posting};
+        use crate::index::locator_sets::SetCounter;
+        let directory = tempfile::tempdir().unwrap();
+        let mut draws = rng(0x10c5);
+        let buckets: Vec<Vec<Vec<Vec<u32>>>> =
+            (0..36).map(|at| styled_lists(&mut draws, at % 6)).collect();
+        let flat = |seeds: &[Vec<Vec<u32>>]| {
+            let pairs: Vec<u32> = seeds.iter().map(|pairs| pairs.len() as u32).collect();
+            let lengths: Vec<u32> = seeds.iter().flatten().map(|l| l.len() as u32).collect();
+            let values: Vec<u32> = seeds.iter().flatten().flatten().copied().collect();
+            (pairs, lengths, values)
+        };
+        let posting = |pairs: &[Vec<u32>]| {
+            let lengths: Vec<u32> = pairs.iter().map(|list| list.len() as u32).collect();
+            let values: Vec<u32> = pairs.iter().flatten().copied().collect();
+            let mut bytes = Vec::new();
+            encode_posting(&lengths, &values, &mut Vec::new(), &mut bytes);
+            bytes
+        };
+        let mut counter = SetCounter::new(usize::MAX);
+        for seeds in buckets.iter().skip(4).step_by(6) {
+            for pairs in seeds.iter().filter(|pairs| pairs.len() > 1) {
+                counter.add(&posting(pairs), 1);
+            }
+        }
+        let table = counter.finish();
+        assert!(!table.is_empty());
+        let shape = |locators| SeedFileShape {
+            bucket_bits: 8,
+            overflow_bucket_bits: 0,
+            widths: WIDTHS,
+            page_bits: 12,
+            locator_page_bits: 12,
+            gate_ranks: DEFAULT_GATE,
+            entries: u64::from(TEST_ENTRIES),
+            locators,
+        };
+        let mut expected = 0u64;
+        let encoded: Vec<(Vec<u8>, Vec<u8>, u64)> = (buckets.iter().enumerate())
+            .map(|(at, seeds)| {
+                let (pairs, lengths, values) = flat(seeds);
+                let ids: Vec<u32> = match at % 6 {
+                    4 => seeds
+                        .iter()
+                        .map(|pairs| table.id_of(&posting(pairs)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let (mut sketch, mut locators, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+                let checks: Vec<(u64, u32)> = (0..seeds.len() as u64).map(|c| (c, 0)).collect();
+                encode_sketch_bucket(&checks, WIDTHS.main - 8, &mut sketch, &mut widths);
+                let lists = (&pairs[..], &lengths[..], &values[..]);
+                encode_locator_bucket(lists.0, lists.1, lists.2, &ids, &mut locators, &mut widths);
+                expected += values.len() as u64;
+                (sketch, locators, values.len() as u64)
+            })
+            .collect();
+        let filter = OverflowFilter::new(0);
+        let read = |path: &Path| SeedFile::open(Arc::new(std::fs::read(path).unwrap())).unwrap();
+        for locators in [true, false] {
+            let path = directory.path().join(format!("seeds-{locators}"));
+            let mut writer = SeedWriter::create(&path, directory.path(), shape(locators)).unwrap();
+            for (bucket, (sketch, bytes, locations)) in encoded.iter().enumerate() {
+                (writer.push_bucket(bucket, sketch, bytes, *locations)).unwrap();
+            }
+            let written = writer.finish(&filter, std::iter::empty(), &table).unwrap();
+            written.append_manifest(b"{}").unwrap();
+            let totals = read(&path).location_totals().unwrap();
+            let wanted = if locators {
+                (expected, Some(expected))
+            } else {
+                (0, None)
+            };
+            assert_eq!(totals, wanted);
+        }
+        let path = directory.path().join("streamed");
+        let mut writer = StreamingSeedWriter::create_file(&path, shape(true)).unwrap();
+        for (bucket, (sketch, ..)) in encoded.iter().enumerate() {
+            writer.push_sketch_bucket(bucket, sketch).unwrap();
+        }
+        writer
+            .finish_sketch_part(&filter, std::iter::empty())
+            .unwrap();
+        writer.write_postings(&table).unwrap();
+        for (bucket, (_, bytes, locations)) in encoded.iter().enumerate() {
+            writer
+                .push_locator_bucket(bucket, bytes, *locations)
+                .unwrap();
+        }
+        writer.finish_all(|_| Ok(b"{}".to_vec())).unwrap();
+        let file = read(&path);
+        assert_eq!(file.location_totals().unwrap(), (expected, Some(expected)));
+        let mut kinds = std::collections::BTreeSet::new();
+        let all: Vec<u32> = (0..encoded.len() as u32).collect();
+        file.read_locator_buckets(&all, |_, bucket: LocatorBucket<'_>| {
+            kinds.insert(bucket.encoding());
+            Ok(())
+        })
+        .unwrap();
+        let wanted = ["layered", "modal", "named", "packed", "raw", "runs"];
+        assert_eq!(kinds, wanted.into_iter().collect());
     }
 
     #[test]
@@ -2034,9 +2202,9 @@ mod tests {
                     .copied()
                     .filter(|(k, _)| (**k >> check_bits) as usize == bucket)
                     .collect();
-                let (sk, loc) = encode_group(&group, check_bits);
-                ref_w.push_bucket(bucket, &sk, &loc).unwrap();
-                main_buckets.push((bucket, sk, loc));
+                let (sk, loc, locations) = encode_group(&group, check_bits);
+                ref_w.push_bucket(bucket, &sk, &loc, locations).unwrap();
+                main_buckets.push((bucket, sk, (loc, locations)));
             }
             let mut overflow_buckets = Vec::new();
             if has_overflow {
@@ -2047,9 +2215,11 @@ mod tests {
                         .copied()
                         .filter(|(k, _)| (widths.payload(**k) >> overflow_check) as usize == bucket)
                         .collect();
-                    let (sk, loc) = encode_group(&group, overflow_check);
-                    ref_w.push_overflow_bucket(bucket, &sk, &loc).unwrap();
-                    overflow_buckets.push((bucket, sk, loc));
+                    let (sk, loc, locations) = encode_group(&group, overflow_check);
+                    ref_w
+                        .push_overflow_bucket(bucket, &sk, &loc, locations)
+                        .unwrap();
+                    overflow_buckets.push((bucket, sk, (loc, locations)));
                 }
             }
             let mut active_filter = OverflowFilter::new(0);
@@ -2083,11 +2253,11 @@ mod tests {
             sw.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
                 .unwrap();
             if locators {
-                for (bucket, _, loc) in &main_buckets {
-                    sw.push_locator_bucket(*bucket, loc).unwrap();
+                for (bucket, _, (loc, locations)) in &main_buckets {
+                    sw.push_locator_bucket(*bucket, loc, *locations).unwrap();
                 }
-                for (bucket, _, loc) in &overflow_buckets {
-                    sw.push_overflow_locator(*bucket, loc).unwrap();
+                for (bucket, _, (loc, locations)) in &overflow_buckets {
+                    sw.push_overflow_locator(*bucket, loc, *locations).unwrap();
                 }
             }
             let mut stream_sha = String::new();
@@ -2117,11 +2287,11 @@ mod tests {
             s3w.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
                 .unwrap();
             if locators {
-                for (bucket, _, loc) in &main_buckets {
-                    s3w.push_locator_bucket(*bucket, loc).unwrap();
+                for (bucket, _, (loc, locations)) in &main_buckets {
+                    s3w.push_locator_bucket(*bucket, loc, *locations).unwrap();
                 }
-                for (bucket, _, loc) in &overflow_buckets {
-                    s3w.push_overflow_locator(*bucket, loc).unwrap();
+                for (bucket, _, (loc, locations)) in &overflow_buckets {
+                    s3w.push_overflow_locator(*bucket, loc, *locations).unwrap();
                 }
             }
             let s3_etag = s3w

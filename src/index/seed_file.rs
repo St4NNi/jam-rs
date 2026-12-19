@@ -3374,6 +3374,29 @@ impl SeedFile {
         self.locator_bucket_reads.store(0, Ordering::Relaxed);
     }
 
+    /// The seed locations that the header counts, and that a walk over every locator bucket of
+    /// both tiers finds, or `None` without locators.
+    pub(crate) fn location_totals(&self) -> Result<(u64, Option<u64>), IndexError> {
+        let header = u64_at(&self.header, MULTI_SETS_AT + 8).unwrap_or_default();
+        if self.locators.is_none() {
+            return Ok((header, None));
+        }
+        let mut walked = 0u64;
+        let mut count = |_, bucket: LocatorBucket<'_>| {
+            bucket.for_each(|_, _, _| {
+                walked += 1;
+                Ok(())
+            })
+        };
+        let main: Vec<u32> = (0..1u32 << self.bucket_bits).collect();
+        self.read_locator_buckets(&main, &mut count)?;
+        if self.overflow_bucket_bits > 0 {
+            let overflow: Vec<u32> = (0..1u32 << self.overflow_bucket_bits).collect();
+            self.read_overflow_locator_buckets(&overflow, &mut count)?;
+        }
+        Ok((header, Some(walked)))
+    }
+
     /// Checks the CRC-32 of every section and of the manifest.
     pub fn verify_checksums(&self) -> Result<(), IndexError> {
         let sections = self.sections.iter().cloned().zip(self.crcs);

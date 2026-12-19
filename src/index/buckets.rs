@@ -1646,6 +1646,19 @@ impl<'a> LocatorBucket<'a> {
         }
     }
 
+    /// The encoding of this bucket, for tests: named, layered, packed, modal, runs or raw.
+    #[cfg(test)]
+    pub(crate) fn encoding(&self) -> &'static str {
+        match (&self.layer, self.lists) {
+            (Some(layer), _) if layer.named.is_some() => "named",
+            (Some(_), _) => "layered",
+            (None, Lists::Packed) => "packed",
+            (None, Lists::Modal) => "modal",
+            (None, Lists::Runs) => "runs",
+            (None, Lists::Raw) => "raw",
+        }
+    }
+
     /// This bucket, reading the postings that its ids name from `source`.
     pub(crate) fn with_source(mut self, source: Option<&'a dyn PostingSource>) -> Self {
         self.source = source;
