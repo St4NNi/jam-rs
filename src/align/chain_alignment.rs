@@ -339,6 +339,7 @@ fn align_kernel_cached(
     let mut buffers = ChainBuffers {
         query: std::mem::take(&mut workspace.chain_query),
         points: std::mem::take(&mut workspace.chain_points),
+        guide: std::mem::take(&mut workspace.chain_guide),
         target: std::mem::take(&mut workspace.chain_target),
     };
     let result = align_chain_kernel_with_buf(
@@ -354,6 +355,7 @@ fn align_kernel_cached(
     );
     workspace.chain_query = buffers.query;
     workspace.chain_points = buffers.points;
+    workspace.chain_guide = buffers.guide;
     workspace.chain_target = buffers.target;
     result
 }
@@ -362,6 +364,7 @@ fn align_kernel_cached(
 struct ChainBuffers {
     query: Vec<u8>,
     points: Vec<(usize, usize)>,
+    guide: Vec<(usize, usize)>,
     target: Vec<u8>,
 }
 
@@ -380,6 +383,7 @@ fn align_chain_kernel_with_buf(
     let ChainBuffers {
         query: bases,
         points,
+        guide,
         target: oriented,
     } = buffers;
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
@@ -475,21 +479,15 @@ fn align_chain_kernel_with_buf(
                 }
             }
         }
-        let mut guide_buf = [(0usize, 0usize); 32];
-        let mut guide_len = 0usize;
+        guide.clear();
         let mut last_diag = i64::MIN;
         for (idx, (anchor, &off)) in chain.anchors.iter().zip(&chain.offsets).enumerate() {
             let row = left as usize + off as usize;
             let col = (u64::from(anchor.contig) - contig_low) as usize;
             let diag = col as i64 - row as i64;
             let is_last = idx + 1 == chain.anchors.len();
-            if guide_len == 0 || (diag != last_diag && guide_len < 31) || is_last {
-                if guide_len < 32 {
-                    guide_buf[guide_len] = (row, col);
-                    guide_len += 1;
-                } else {
-                    guide_buf[31] = (row, col);
-                }
+            if guide.is_empty() || diag != last_diag || is_last {
+                guide.push((row, col));
                 last_diag = diag;
             }
         }
@@ -498,7 +496,7 @@ fn align_chain_kernel_with_buf(
             left: left as usize,
             right: right as usize,
             anchor: (!points.is_empty()).then_some(points.as_slice()),
-            guide: &guide_buf[..guide_len],
+            guide: guide.as_slice(),
         };
         let query_clean = table.query_clean();
         let keyed = cache

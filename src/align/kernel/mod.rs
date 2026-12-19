@@ -123,6 +123,16 @@ impl Backend {
     }
 }
 
+/// Single-slot memo of the last trimmed sub-alignment to skip duplicate widening passes.
+#[derive(Debug, Default)]
+struct TrimMemo {
+    query: Vec<u8>,
+    contig: Vec<u8>,
+    config: AlignmentConfig,
+    cap: i32,
+    raw: Option<RawAlignment>,
+}
+
 /// Reusable buffers of the kernel. One workspace serves one thread; buffers keep their capacity
 /// between alignments.
 #[derive(Debug, Default)]
@@ -145,6 +155,7 @@ pub struct AlignmentWorkspace {
     /// Start row of each dynamically pruned wave from `prune_from` onward.
     wave_starts: Vec<u32>,
     prune_from: usize,
+    trim_memo: TrimMemo,
     operations: Vec<EditOperation>,
     /// The reverse complement of the contig window for the reverse strand.
     reverse: Vec<u8>,
@@ -154,6 +165,8 @@ pub struct AlignmentWorkspace {
     pub(in crate::align) chain_query: Vec<u8>,
     /// Reusable anchor points for split-alignment probes across chain alignments.
     pub(in crate::align) chain_points: Vec<(usize, usize)>,
+    /// Reusable diagonal-shift guide points for constructive witness scoring.
+    pub(in crate::align) chain_guide: Vec<(usize, usize)>,
     /// Reusable reverse complement of a chain's window slice, keyed as the kernel reads it.
     pub(in crate::align) chain_target: Vec<u8>,
     endpoint: endpoints::EndpointWorkspace,
@@ -161,7 +174,7 @@ pub struct AlignmentWorkspace {
 }
 
 /// A local alignment in the positions of the oriented query and contig slices.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(in crate::align) struct RawAlignment {
     score: i32,
     query_interval: (usize, usize),
@@ -362,23 +375,43 @@ impl AlignmentWorkspace {
                             }
                         }
                     }
-                    let mut guide_buf = [(0usize, 0usize); 32];
-                    let mut guide_len = 0usize;
+                    let mut shifted_guide = Vec::new();
                     for &(row, col) in probe.guide_points() {
-                        if row >= q0 && row < q1 && col >= c_lo && col < c_hi && guide_len < 32 {
-                            guide_buf[guide_len] = (row - q0, col - c_lo);
-                            guide_len += 1;
+                        if row >= q0 && row < q1 && col >= c_lo && col < c_hi {
+                            shifted_guide.push((row - q0, col - c_lo));
                         }
                     }
                     let trimmed_probe = WfaProbe {
                         anchor: (!shifted.is_empty()).then_some(shifted.as_slice()),
-                        guide: &guide_buf[..guide_len],
+                        guide: shifted_guide.as_slice(),
                         ..probe.trimmed(q0, query.len() - q1)
                     };
                     if let Some(raw) = self.split_alignment(sub_q, sub_c, sub_cfg, trimmed_probe) {
                         Ok(raw)
+                    } else if sub_q.len().min(sub_c.len()) >= 512
+                        && sub_q.len().max(sub_c.len()) <= 65_536
+                        && self.trim_memo.config == sub_cfg
+                        && self.trim_memo.cap == trimmed_probe.cap
+                        && self.trim_memo.query.as_slice() == sub_q
+                        && self.trim_memo.contig.as_slice() == sub_c
+                        && let Some(raw) = &self.trim_memo.raw
+                    {
+                        Ok(raw.copy_reserved())
                     } else {
-                        self.align_core_fast(sub_q, sub_c, sub_cfg, trimmed_probe, false)
+                        let res = self.align_core_fast(sub_q, sub_c, sub_cfg, trimmed_probe, false);
+                        if sub_q.len().min(sub_c.len()) >= 512
+                            && sub_q.len().max(sub_c.len()) <= 65_536
+                            && let Ok(raw) = &res
+                        {
+                            self.trim_memo.query.clear();
+                            self.trim_memo.query.extend_from_slice(sub_q);
+                            self.trim_memo.contig.clear();
+                            self.trim_memo.contig.extend_from_slice(sub_c);
+                            self.trim_memo.config = sub_cfg;
+                            self.trim_memo.cap = trimmed_probe.cap;
+                            self.trim_memo.raw = Some(raw.copy_reserved());
+                        }
+                        res
                     }
                 };
                 if let Ok(mut raw) = trimmed_raw

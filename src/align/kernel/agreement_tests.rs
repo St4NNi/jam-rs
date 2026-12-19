@@ -129,6 +129,7 @@ fn match_beats_gap() {
             config: AlignmentConfig::default(),
             stride: 96,
             plain_end: true,
+            floor_score: 0,
         };
         let width = if VECTOR {
             ScoreWidth::I16
@@ -897,4 +898,124 @@ fn gotoh_narrow_exact() {
     }
     let hooks = TEST_HOOKS.replace(TestHooks::NONE);
     assert!(hooks.shifts_up > 20, "{hooks:?}");
+}
+
+#[test]
+fn pruned_dp_exact() {
+    if !avx2() {
+        return;
+    }
+    let mut random = rng(0x9a20_e4ac);
+    let (mut fast, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    let mut pruned_cases = 0usize;
+    // Stress dynamic alive-range pruning across 85-99% ID, multi-indels, flanks, ties, and strands.
+    for case in 0..320usize {
+        let core_len = 250 + (case * 67) % 1_400;
+        let core = match case % 9 {
+            0 => vec![b'A'; core_len],
+            1 => b"AC".repeat(core_len / 2),
+            2 => b"ACG".repeat(core_len / 3),
+            _ => random_bases(&mut random, core_len),
+        };
+        let flank = [0usize, 40, 128, 300][case % 4];
+        let mut query = [
+            &random_bases(&mut random, flank)[..],
+            &core,
+            &random_bases(&mut random, flank),
+        ]
+        .concat();
+        let rate = [5u64, 20, 45, 80, 120, 160][case % 6];
+        let mut contig_core = mutate(&mut random, &core, rate, case % 2 == 0);
+        let mut guide = Vec::new();
+        if case % 3 == 0 && core_len > 200 {
+            // Plant 2 indels and provide anchor guide points across them.
+            let p1 = core_len / 3;
+            let p2 = (core_len * 2) / 3;
+            let s1 = 1 + (case % 7);
+            let s2 = 1 + ((case / 3) % 7);
+            contig_core.splice(p1..p1, random_bases(&mut random, s1));
+            if p2 + s1 + s2 < contig_core.len() {
+                contig_core.drain(p2 + s1..p2 + s1 + s2);
+            }
+            guide.extend([
+                (flank + 10, flank + 10),
+                (flank + p1 + 30, flank + p1 + s1 + 30),
+                (flank + p2 + 30, flank + p2 + s1 - s2 + 30),
+            ]);
+        } else {
+            guide.push((flank + 10, flank + 10));
+        }
+        if case % 13 == 0 && query.len() > 80 {
+            query[20..40].fill(b'N');
+        }
+        let mut contig = [
+            &random_bases(&mut random, flank)[..],
+            &contig_core,
+            &random_bases(&mut random, flank),
+        ]
+        .concat();
+        let config = AlignmentConfig {
+            match_score: [2, 1, 3][case % 3],
+            mismatch_score: [-3, -2, -4][case % 3],
+            gap_open_score: [-5, 0, -2][case / 3 % 3],
+            gap_extend_score: [-1, -2][case / 9 % 2],
+            band_width: [16, 32, 64, 128, 200][case % 5],
+            diagonal_offset: (case % 21) as i64 - 10,
+            ..AlignmentConfig::default()
+        };
+        let strand = if case % 2 == 0 {
+            Strand::Forward
+        } else {
+            contig = crate::seeds::reverse_complement(&contig);
+            Strand::Reverse
+        };
+        let input = AlignmentInput {
+            query: &query,
+            query_offset: 5,
+            contig: &contig,
+            contig_offset: 11,
+        };
+        let expected = scalar.align(input, strand, config);
+        let actual = fast
+            .align_narrow(&query, &contig, config, false, strand.is_reverse(), &guide)
+            .and_then(|raw| finish(raw, input, strand));
+        assert_eq!(actual, expected, "pruned case {case} {strand:?} {config:?}");
+        if let (Ok(a), Ok(e)) = (&actual, &expected) {
+            assert_eq!(a.runs.capacity(), e.runs.capacity(), "cap case {case}");
+        }
+        if !fast.wave_starts.is_empty() {
+            pruned_cases += 1;
+        }
+    }
+    assert!(pruned_cases > 100, "pruned_cases={pruned_cases}");
+    // Verify exact parity with forced frequent rebases during dynamic pruning.
+    TEST_HOOKS.set(TestHooks {
+        limits: Some(RebaseLimits {
+            high: 150,
+            settle: 60,
+            low: 30,
+        }),
+        ..TestHooks::NONE
+    });
+    for band_width in [32u32, 96, 128] {
+        let query = random_bases(&mut random, 1_800);
+        let contig = mutate(&mut random, &query, 45, true);
+        let config = AlignmentConfig {
+            band_width,
+            ..AlignmentConfig::default()
+        };
+        let input = AlignmentInput {
+            query: &query,
+            query_offset: 0,
+            contig: &contig,
+            contig_offset: 0,
+        };
+        let expected = scalar.align(input, Strand::Forward, config);
+        let actual = fast
+            .align_narrow(&query, &contig, config, false, false, &[(10, 10)])
+            .and_then(|raw| finish(raw, input, Strand::Forward));
+        assert_eq!(actual, expected, "rebase pruned band={band_width}");
+    }
+    let hooks = TEST_HOOKS.replace(TestHooks::NONE);
+    assert!(hooks.shifts_up > 15, "{hooks:?}");
 }

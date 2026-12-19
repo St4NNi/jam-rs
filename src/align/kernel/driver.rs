@@ -595,12 +595,32 @@ pub(super) fn witness_score(
             }
             Some((pr, pc)) if row >= pr && col >= pc => {
                 let (dq, dc) = (row - pr, col - pc);
-                scan(pr, pc, dq.min(dc), &mut cur, &mut best);
+                let len = dq.min(dc);
                 let gap = dq.abs_diff(dc);
-                if gap > 0 && cur > 0 {
-                    cur = cur
-                        .saturating_add(open_s.saturating_add((gap as i64).saturating_mul(ext_s)))
-                        .max(0);
+                if gap == 0 {
+                    scan(pr, pc, len, &mut cur, &mut best);
+                } else {
+                    // Pick the single-gap split point maximizing matching bases on both diagonals.
+                    let (mut diff, mut best_diff, mut split) = (0i64, 0i64, 0usize);
+                    let (r2, c2) = (row - len, col - len);
+                    for t in 0..len {
+                        let m1 = query[pr + t] == contig[n - 1 - (pc + t)];
+                        let m2 = query[r2 + t] == contig[n - 1 - (c2 + t)];
+                        diff += i64::from(m1) - i64::from(m2);
+                        if diff > best_diff {
+                            best_diff = diff;
+                            split = t + 1;
+                        }
+                    }
+                    scan(pr, pc, split, &mut cur, &mut best);
+                    if cur > 0 {
+                        cur = cur
+                            .saturating_add(
+                                open_s.saturating_add((gap as i64).saturating_mul(ext_s)),
+                            )
+                            .max(0);
+                    }
+                    scan(r2 + split, c2 + split, len - split, &mut cur, &mut best);
                 }
                 prev = Some((row, col));
             }
@@ -724,6 +744,7 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
+        floor_score: i32,
     ) -> Result<RawAlignment, AlignmentError> {
         let mut result = Err(PassStop::Rebase);
         let run_rebased = VECTOR && rebased_local_scores(config);
@@ -731,7 +752,9 @@ impl AlignmentWorkspace {
         let run_rebased = run_rebased && !TEST_HOOKS.get().force_i32;
         if run_rebased {
             // SAFETY: forwarded from this function's contract.
-            result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I16) };
+            result = unsafe {
+                self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I16, floor_score)
+            };
             #[cfg(test)]
             if matches!(result, Err(PassStop::Rebase)) {
                 update_hooks(|hooks| hooks.reruns += 1);
@@ -739,7 +762,7 @@ impl AlignmentWorkspace {
         }
         if matches!(result, Err(PassStop::Rebase)) {
             // SAFETY: forwarded from this function's contract.
-            result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I32) };
+            result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I32, 0) };
         }
         let keep = self.resident_budget.max(super::DEFAULT_MAX_CELLS);
         if self.compact_cells.capacity() > keep {
@@ -823,6 +846,7 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
         width: ScoreWidth,
+        floor_score: i32,
     ) -> Result<RawAlignment, PassStop> {
         let layout = self.plan_pass::<VECTOR>(query, contig, config)?;
         let last_wave = query.len() + contig.len();
@@ -832,6 +856,7 @@ impl AlignmentWorkspace {
             config,
             stride: layout.stride,
             plain_end: false,
+            floor_score: if layout.checkpointed { 0 } else { floor_score },
         };
         let mut best = BestCell::default();
         let mut carry = WaveCarry::default();
