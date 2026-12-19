@@ -2315,3 +2315,47 @@ fn decoded_zero_empty() {
     assert!(out == member);
     assert_eq!(zero.usage(), 0);
 }
+
+/// The member bases of an edit script applied step by step to `rep_length` reference bases.
+fn rebuilt_bases(script: &[Step], rep_length: u64) -> Option<u64> {
+    let (mut at, mut bases) = (0u64, 0u64);
+    for step in script {
+        let skip = u64::from(step.skip);
+        at += skip;
+        match step.kind {
+            StepKind::Snp if at >= rep_length => return None,
+            StepKind::Snp => (at, bases) = (at + 1, bases + skip + 1),
+            StepKind::Del => (at, bases) = (at + u64::from(step.length), bases + skip),
+            StepKind::Ins => bases += skip + u64::from(step.length),
+        }
+        if at > rep_length {
+            return None;
+        }
+    }
+    Some(bases + rep_length - at)
+}
+
+/// The sums of a script fit exactly the reference lengths that a step by step rebuild fits,
+/// and give the member bases it makes.
+#[test]
+fn script_sums_rebuild() {
+    let mut random = rng(0x5c7);
+    let kinds = [StepKind::Snp, StepKind::Del, StepKind::Ins];
+    for _ in 0..2_000 {
+        let script: Vec<Step> = (0..random.random_range(0..6))
+            .map(|_| Step {
+                skip: random.random_range(0..8),
+                length: random.random_range(1..6),
+                value: 0,
+                kind: kinds[random.random_range(0..3)],
+            })
+            .collect();
+        let sums = script_sums(&script, &[script.len() as u32]);
+        let (passed, made) = sums[1];
+        assert_eq!(sums[0], (0, 0));
+        for rep_length in 0..48 {
+            let summed = (passed <= rep_length).then(|| made + rep_length - passed);
+            assert_eq!(summed, rebuilt_bases(&script, rep_length), "{script:?}");
+        }
+    }
+}

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::contig_table::ContigTable;
+use super::contig_table::{CONTIG_BLOCK, ContigTable};
 use super::packed::{
     CleanPackedView, PackedWriter, decode_block, decode_tile, encode_block, encode_tile,
     pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks,
@@ -2183,10 +2183,11 @@ fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
     }
 }
 
-/// The parts of a stored slice: its pieces, the steps of its scripts in order of first use,
-/// where each script ends among them, and the inserted bases at two bits each.
+/// The parts of a stored slice: its pieces (in tests), the steps of its scripts in order of
+/// first use, where each script ends among them, and the inserted bases at two bits each.
 #[derive(Default)]
 struct Parsed {
+    #[cfg(test)]
     pieces: Vec<Piece>,
     steps: Vec<Step>,
     ends: Vec<u32>,
@@ -2211,16 +2212,29 @@ enum StepKind {
     Ins,
 }
 
-/// Reads the stored form of `Slice::encode`, all of its bytes, into flat parts: one buffer for
-/// the steps of all scripts and one for their inserted bases.
+/// Reads the stored form of `Slice::encode`, all of its bytes, into its pieces and flat parts.
+#[cfg(test)]
 fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
+    let mut pieces = Vec::new();
+    let mut parsed = read_slice(bytes, |piece, _| {
+        pieces.push(piece.clone());
+        Ok(())
+    })?;
+    parsed.pieces = pieces;
+    Ok(parsed)
+}
+
+/// Reads the stored form of `Slice::encode`, all of its bytes: gives each piece to `take` with
+/// the count of pieces, and keeps the steps of all scripts and their inserted bases in one
+/// buffer each.
+fn read_slice(
+    bytes: &[u8],
+    mut take: impl FnMut(&Piece, usize) -> Result<(), IndexError>,
+) -> Result<Parsed, IndexError> {
     let wrong = layout_wrong;
     let mut values = Values(bytes);
     let count = values.count()?;
-    let mut parsed = Parsed {
-        pieces: Vec::with_capacity(count),
-        ..Parsed::default()
-    };
+    let mut parsed = Parsed::default();
     let mut last = Piece::default();
     for _ in 0..count {
         let member = add_zigzag(u64::from(last.member), values.long()?);
@@ -2257,7 +2271,7 @@ fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
             flags: (tag & ((1 << TAG_SHIFT) - 1)) as u8,
             script,
         };
-        parsed.pieces.push(last.clone());
+        take(&last, count)?;
     }
     match values.0.is_empty() {
         true => Ok(parsed),
@@ -2353,12 +2367,10 @@ impl SliceIndex {
         if stored.is_empty() {
             return Err(slices_wrong());
         }
-        let slice = parse_slice(&decode_block(stored, BLOCK_LIMIT)?)?;
         let tile_bases = cluster.tile_bases(t);
-        let mut pieces = Vec::with_capacity(slice.pieces.len());
-        // Pieces of one contig follow each other: its span is decoded once for them.
-        let mut last: Option<((u32, u32), Range<u64>)> = None;
-        for piece in &slice.pieces {
+        let mut pieces: Vec<Placed> = Vec::new();
+        let mut spans = BlockSpans::default();
+        let place = |piece: &Piece, count: usize| {
             let member = piece.member as usize;
             if member == 0
                 || member >= cluster.lengths.len()
@@ -2366,29 +2378,22 @@ impl SliceIndex {
             {
                 return Err(layout_wrong());
             }
-            let key = (piece.member, piece.contig);
-            let contig = match &last {
-                Some((known, span)) if *known == key => span.clone(),
-                _ => {
-                    let span = cluster.contig_span(member, piece.contig as usize)?;
-                    last.insert((key, span)).1.clone()
-                }
-            };
+            let contig = spans.of(cluster, member, piece.contig as usize)?;
             let start = contig
                 .start
                 .checked_add(piece.offset)
                 .ok_or_else(layout_wrong)?;
             let end = start.checked_add(u64::from(piece.length));
             let rep_end = u64::from(piece.rep_start) + u64::from(piece.rep_length);
-            let script = script_steps(&slice.steps, &slice.ends, piece.script);
-            let rebuilt = script_bases(script, u64::from(piece.rep_length));
             if end.is_none_or(|end| end > contig.end)
                 || rep_end > tile_bases
                 || piece.length == 0
                 || piece.flags & !FLAGS != 0
-                || rebuilt != Some(u64::from(piece.length))
             {
                 return Err(layout_wrong());
+            }
+            if pieces.capacity() == 0 {
+                pieces.reserve_exact(count);
             }
             pieces.push(Placed {
                 member: piece.member,
@@ -2399,11 +2404,23 @@ impl SliceIndex {
                 flags: piece.flags,
                 script: piece.script,
             });
-        }
-        if pieces.is_empty() {
+            Ok(())
+        };
+        let slice = read_slice(&decode_block(stored, BLOCK_LIMIT)?, place)?;
+        // Each script must rebuild the length of every piece that names it.
+        let sums = script_sums(&slice.steps, &slice.ends);
+        let rebuilt = |piece: &Placed| {
+            let (passed, made) = sums[piece.script as usize];
+            let rep_length = u64::from(piece.rep_length);
+            passed <= rep_length && made + rep_length - passed == u64::from(piece.length)
+        };
+        if pieces.is_empty() || !pieces.iter().all(rebuilt) {
             return Err(layout_wrong());
         }
-        pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
+        // Members store their pieces in order, so most slices need no sort.
+        if !pieces.is_sorted_by_key(|piece| (piece.member, piece.start)) {
+            pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
+        }
         // Pieces of a member must not overlap, so their ends ascend as `pieces_of` searches.
         let overlap = |pair: &[Placed]| {
             let (a, b) = (&pair[0], &pair[1]);
@@ -2458,24 +2475,62 @@ fn script_steps<'a>(steps: &'a [Step], ends: &[u32], id: u32) -> &'a [Step] {
     }
 }
 
-/// Member bases of a script applied to `rep_length` oriented reference bases, or `None` when
-/// it reaches past them.
-fn script_bases(script: &[Step], rep_length: u64) -> Option<u64> {
-    let (mut at, mut bases) = (0u64, 0u64);
-    for step in script {
-        let skip = u64::from(step.skip);
-        at += skip;
-        match step.kind {
-            StepKind::Snp if at >= rep_length => return None,
-            StepKind::Snp => (at, bases) = (at + 1, bases + skip + 1),
-            StepKind::Del => (at, bases) = (at + u64::from(step.length), bases + skip),
-            StepKind::Ins => bases += skip + u64::from(step.length),
+/// What each script of a slice passes and makes, the exact copy (script 0) first: the oriented
+/// reference bases its edits pass, and the member bases they make. A script fits `rep_length`
+/// bases when it passes no more, and then makes `made + rep_length - passed` member bases.
+fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
+    let mut sums = Vec::with_capacity(ends.len() + 1);
+    sums.push((0, 0));
+    let mut from = 0;
+    for &end in ends {
+        let (mut passed, mut made) = (0u64, 0u64);
+        for step in &steps[from..end as usize] {
+            let skip = u64::from(step.skip);
+            passed += skip;
+            match step.kind {
+                StepKind::Snp => (passed, made) = (passed + 1, made + skip + 1),
+                StepKind::Del => (passed, made) = (passed + u64::from(step.length), made + skip),
+                StepKind::Ins => made += skip + u64::from(step.length),
+            }
         }
-        if at > rep_length {
-            return None;
-        }
+        sums.push((passed, made));
+        from = end as usize;
     }
-    Some(bases + rep_length - at)
+    sums
+}
+
+/// The contig spans of one block of contigs of one member, decoded together once for the
+/// pieces of a slice that lie in it: each contig alone decodes the block up to itself.
+#[derive(Default)]
+struct BlockSpans {
+    block: Option<(usize, usize)>,
+    spans: Vec<Range<u64>>,
+}
+
+impl BlockSpans {
+    /// Entry coordinates of a contig of a member, as `ClusterSequence::contig_span` gives them.
+    fn of(
+        &mut self,
+        cluster: &ClusterSequence,
+        member: usize,
+        contig: usize,
+    ) -> Result<Range<u64>, IndexError> {
+        let Some(table) = cluster.tables.get(member) else {
+            return cluster.contig_span(member, contig);
+        };
+        if contig >= table.contig_count() {
+            return table.contig_range(contig);
+        }
+        let block = (member, contig / CONTIG_BLOCK);
+        if self.block != Some(block) {
+            self.block = None;
+            self.spans.clear();
+            let spans = &mut self.spans;
+            table.block_contigs(block.1, |_, span| spans.push(span))?;
+            self.block = Some(block);
+        }
+        Ok(self.spans[contig % CONTIG_BLOCK].clone())
+    }
 }
 
 /// Appends member bases `window` (piece coordinates) of a checked piece as ASCII, from the packed
