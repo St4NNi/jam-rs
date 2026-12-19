@@ -532,3 +532,67 @@ fn empty_results_bounded() {
         "{kept} classes of {least} bytes"
     );
 }
+
+/// Clonal entries of one contig that the query aligns to, each between bystander contigs of its
+/// own that the flanks reach: the bystanders are proven empty and claim nothing, while the
+/// clonal contigs still share their result, and every result equals the search without reuse.
+#[test]
+fn bystanders_never_claimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xb75);
+    let hit = random_bases(&mut random, 3_000);
+    let entries: Vec<Vec<Vec<u8>>> = (0..10)
+        .map(|_| {
+            let mut contigs: Vec<Vec<u8>> =
+                (0..12).map(|_| random_bases(&mut random, 600)).collect();
+            contigs.insert(6, hit.clone());
+            contigs
+        })
+        .collect();
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 2);
+    options.parameters.order = EntryOrder::Input;
+    let output = directory.path().join("input.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    let query = diverged(&mut random, &hit[500..2_500], 0.99);
+    let (counts, events) = parity(&shard, &query, &config(8_192));
+    assert_eq!(confirmed(&events), entries.len(), "{counts:?}");
+    // Each entry claims for its clonal contig once, and once more for each time it waited.
+    assert!(
+        counts.leads + counts.hits + counts.own <= entries.len() as u64,
+        "{counts:?}"
+    );
+    assert!(counts.hits + 1 >= entries.len() as u64, "{counts:?}");
+}
+
+/// Members of a cluster that share one change inside their windows copy no reference there, yet
+/// a short query claims them by their bases: they share one class, the unchanged clones another,
+/// and every result equals the search without reuse.
+#[test]
+fn shared_changes_reused() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5c4);
+    let genome = random_bases(&mut random, 40_000);
+    let mut changed = genome.clone();
+    changed[19_500] = if changed[19_500] == b'A' { b'C' } else { b'A' };
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..10).map(|_| vec![genome.clone()]).collect();
+    entries.extend((0..5).map(|_| vec![changed.clone()]));
+    let shard = clustered(directory.path(), &entries);
+    // One thread claims in turn, so each class is done before its next claim.
+    let config = SearchConfig {
+        last_stage: SearchStage::Align,
+        flank: 8_192,
+        ..search_config(1)
+    };
+    let query = diverged(&mut random, &genome[18_500..20_000], 0.99);
+    let searcher = Searcher::new(&shard).unwrap();
+    let (summary, events) = search_with(&searcher, &query, false, &config, false);
+    let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+    let (plain_summary, plain_events) = search_with(&plain, &query, false, &config, false);
+    assert_eq!(events, plain_events);
+    assert_eq!(without_times(summary), without_times(plain_summary));
+    assert_eq!(confirmed(&events), entries.len());
+    let counts = searcher.reuse_counts();
+    assert!(counts.leads <= 2 && counts.hits >= 13, "{counts:?}");
+}

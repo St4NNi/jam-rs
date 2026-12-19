@@ -1915,8 +1915,10 @@ impl<'a> Searcher<'a> {
         let started = Instant::now();
         let last = match request.reuse {
             Some(reuse) => {
-                // A selective contig busy elsewhere aligns at once, as without reuse.
-                let defer = request.deferred.is_some() && !reuse.is_selective();
+                // A contig that claims by copy keys alone and is busy elsewhere aligns at once,
+                // as without reuse.
+                let bases = self.claims_bases(located.entry, reuse);
+                let defer = request.deferred.is_some() && bases;
                 self.align_reused(prepared, &packed, &located, request, worker, reuse, defer)
             }
             None => self
@@ -1999,7 +2001,8 @@ impl<'a> Searcher<'a> {
             workspace: &self.workspace,
             control: request.control,
         };
-        match align_shared_entry(&entry, request.cache, reuse, defer) {
+        let bases = self.claims_bases(located.entry, reuse);
+        match align_shared_entry(&entry, request.cache, reuse, (defer, bases)) {
             Ok(None) => Ok(None),
             Ok(Some(aligned)) => {
                 (self.conclude(Ok(aligned), packed, located, request, worker)).map(Some)
@@ -2007,6 +2010,20 @@ impl<'a> Searcher<'a> {
             Err(error) => self
                 .conclude(Err(error), packed, located, request, worker)
                 .map(Some),
+        }
+    }
+
+    /// Whether the contigs of `entry` claim reuse by their input, read before they align: in a
+    /// cluster, whose clonal members often equal each other with changes from the reference, and
+    /// for a long query outside a mixed sample, whose shared contigs copy their pack reference.
+    fn claims_bases(&self, entry: u32, reuse: &ExactReuse) -> bool {
+        let entries = &self.shard.manifest().entries;
+        let Some(record) = entries.get(entry as usize) else {
+            return false;
+        };
+        match reuse.is_selective() {
+            true => record.cluster.is_some(),
+            false => record.mixed.is_none(),
         }
     }
 

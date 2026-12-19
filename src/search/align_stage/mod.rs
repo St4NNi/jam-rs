@@ -260,18 +260,18 @@ pub(super) fn align_packed_entry(
 }
 
 /// As `align_packed_entry`, where a contig whose complete input another contig of the search
-/// already aligned takes that result instead of aligning. `None` with `defer` when another
-/// worker aligns an equal contig now: the entry is to be aligned again once that is done.
+/// already aligned takes that result. `None` with `defer` while another worker aligns an equal
+/// contig: the entry aligns again later. Without `bases`, contigs claim by copy keys alone.
 pub(super) fn align_shared_entry(
     request: &EntryRequest<'_>,
     cache: Option<&ChainAlignCache>,
     reuse: &ExactReuse,
-    defer: bool,
+    (defer, bases): (bool, bool),
 ) -> Result<Option<AlignedEntry>, AlignStageError> {
     // A circular query reads its windows only when it aligns them, so it takes no part.
     let claims = match request.query.circular() {
         true => Vec::new(),
-        false => match request.claim_contigs(reuse, defer) {
+        false => match request.claim_contigs(reuse, defer, bases) {
             Some(claims) => claims,
             None => return Ok(None),
         },
@@ -417,6 +417,10 @@ const KEPT_PREPARED_BYTES: usize = 256 << 20;
 /// Window bases of one entry read up front for reuse keys; contigs past them align on their own.
 const REUSE_ENTRY_BASES: u64 = 64 << 20;
 
+/// Contigs that looking up the bases of one contig decodes on average, half a block of a contig
+/// table: an entry whose windowed contigs would decode more decodes all of its table at once.
+const LOOKUP_CONTIGS: usize = 128;
+
 /// Batches in which the contigs of an entry are aligned between checks of its reach.
 const REACH_BATCHES: usize = 64;
 
@@ -453,9 +457,11 @@ struct Prepared {
 /// The reuse claim of one contig, with its preparation once it leads.
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
-/// How a contig claims its reuse class: by its complete input, by the cluster reference bases
-/// its windows copy, with its complete input when the key may be new, or by that key alone.
+/// How a contig claims its reuse class: not at all once its windows are proven empty, by its
+/// complete input, by the cluster reference bases its windows copy, with its complete input when
+/// the key may be new, or by that key alone.
 enum ContigKey {
+    Empty(Vec<(Range<u64>, usize)>),
     Bases(ContigInput),
     Copy(CopyInput, Option<ContigInput>),
     Keyed(CopyInput),
@@ -527,10 +533,15 @@ impl EntryRequest<'_> {
         let mut needed: Vec<usize> = (reused.iter())
             .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
             .collect();
-        let claims = match claims.len() == windows.len() && required.is_some() {
+        let mut claims = match claims.len() == windows.len() && required.is_some() {
             true => claims,
             false => (0..windows.len()).map(|_| Claim::own()).collect(),
         };
+        if claims.iter().all(|claim| claim.length.is_none()) {
+            for (claim, length) in claims.iter_mut().zip(self.contig_lengths()) {
+                claim.length = length;
+            }
+        }
         let (mut rounds, mut results, mut work, mut claims) =
             self.prepare(required, reused, precomputed, claims);
         let reached = self.align_batches(
@@ -615,8 +626,9 @@ impl EntryRequest<'_> {
                 .check()
                 .map_err(AlignStageError::from)
                 .and_then(|()| {
-                    let mut job = self.job(windows.contig, precomputed, None)?;
+                    let mut job = self.job(windows.contig, precomputed, claim.length)?;
                     job.preread = claim.input.as_deref();
+                    job.proven = claim.empty.as_deref();
                     // Without a coverage to reach the windows are read once, when aligned.
                     if required.is_none() {
                         return Ok((job.unread(&windows.ranges)?, None));
@@ -760,10 +772,15 @@ impl EntryRequest<'_> {
         true
     }
 
-    /// The reuse claim of each contig, after reading the windows of its key. `None` when
-    /// `defer` is set and another worker aligns an equal contig now. Contigs past
-    /// `REUSE_ENTRY_BASES` window bases align on their own.
-    fn claim_contigs<'r>(&self, reuse: &'r ExactReuse, defer: bool) -> Option<Vec<Claim<'r>>> {
+    /// The reuse claim of each contig, by its complete input with `bases`, else by copy keys
+    /// alone. `None` when `defer` is set and another worker aligns an equal contig now. Contigs
+    /// past `REUSE_ENTRY_BASES` window bases align on their own.
+    fn claim_contigs<'r>(
+        &self,
+        reuse: &'r ExactReuse,
+        defer: bool,
+        bases: bool,
+    ) -> Option<Vec<Claim<'r>>> {
         let windows = &self.located.alignment_windows;
         let mut left = REUSE_ENTRY_BASES;
         let wanted: Vec<bool> = (windows.iter())
@@ -774,24 +791,38 @@ impl EntryRequest<'_> {
                 fits
             })
             .collect();
-        let key = |(windows, wanted): (&super::ContigWindows, &bool)| match *wanted {
-            false => None,
-            true if reuse.is_selective() => self.resident_key(windows),
-            true => self.contig_key(windows, reuse),
+        let selective = reuse.is_selective();
+        let lengths = self.contig_lengths();
+        let key = |((windows, wanted), length): ((&super::ContigWindows, &bool), &Option<u64>)| {
+            let input = wanted.then(|| self.input_spans(windows, *length)).flatten();
+            let Some((spans, at_end, length)) = input else {
+                return (None, *length);
+            };
+            let key = match bases {
+                false => self.resident_key(windows.contig, spans, at_end),
+                true => self.contig_key(windows.contig, (spans, at_end), reuse, selective),
+            };
+            (key, Some(length))
         };
-        let keys: Vec<Option<ContigKey>> = if windows.len() <= 1 {
-            windows.iter().zip(&wanted).map(key).collect()
+        let keys: Vec<(Option<ContigKey>, Option<u64>)> = if windows.len() <= 1 {
+            windows.iter().zip(&wanted).zip(&lengths).map(key).collect()
         } else {
-            windows.par_iter().zip(&wanted).map(key).collect()
+            let pairs = windows.par_iter().zip(&wanted);
+            pairs.zip(&lengths).map(key).collect()
         };
         let claims: Vec<Claim<'r>> = (keys.into_iter().zip(windows))
-            .map(|(key, windows)| match key {
-                None => Claim::own(),
-                Some(ContigKey::Bases(input)) => reuse.claim(input),
-                Some(ContigKey::Copy(copy, input)) => {
-                    reuse.claim_copy(copy, input, || self.contig_input(windows))
-                }
-                Some(ContigKey::Keyed(copy)) => reuse.claim_key(copy),
+            .map(|((key, length), windows)| {
+                let mut claim = match key {
+                    None => Claim::own(),
+                    Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
+                    Some(ContigKey::Bases(input)) => reuse.claim(input),
+                    Some(ContigKey::Copy(copy, input)) => {
+                        reuse.claim_copy(copy, input, || self.contig_input(windows))
+                    }
+                    Some(ContigKey::Keyed(copy)) => reuse.claim_key(copy),
+                };
+                claim.length = length;
+                claim
             })
             .collect();
         let busy = (claims.iter()).any(|claim| matches!(claim.kind, ClaimKind::Busy));
@@ -799,13 +830,25 @@ impl EntryRequest<'_> {
         (!(busy && defer)).then_some(claims)
     }
 
-    /// The reuse key of a contig: the cluster reference bases its windows copy, with its
-    /// complete input unless the reuse knows that key, or else its complete input. `None` when
-    /// its windows cannot be read, so the contig fails as before.
-    fn contig_key(&self, windows: &super::ContigWindows, reuse: &ExactReuse) -> Option<ContigKey> {
-        let (spans, at_end) = self.input_spans(windows)?;
-        let contig = windows.contig as usize;
-        let Some(key) = self.packed.exact_key(contig, &spans) else {
+    /// The reuse key of a contig: none once its packed bases prove every window empty, else the
+    /// reference bases its windows copy (from local or decoded bytes when `resident`) with its
+    /// input unless the reuse knows them, else its input. `None` when its windows fail to read.
+    fn contig_key(
+        &self,
+        contig: u32,
+        (spans, at_end): (Vec<Range<u64>>, Vec<bool>),
+        reuse: &ExactReuse,
+        resident: bool,
+    ) -> Option<ContigKey> {
+        if let Some(proofs) = self.proven_empty(contig, &spans) {
+            return Some(ContigKey::Empty(proofs));
+        }
+        let contig = contig as usize;
+        let key = match resident {
+            true => self.packed.resident_key(contig, &spans),
+            false => self.packed.exact_key(contig, &spans),
+        };
+        let Some(key) = key else {
             return self.read_input(contig, spans, at_end).map(ContigKey::Bases);
         };
         let copy = CopyInput { spans, at_end, key };
@@ -816,33 +859,89 @@ impl EntryRequest<'_> {
         Some(ContigKey::Copy(copy, input))
     }
 
-    /// The copy key of a contig whose windows copy a cluster reference, found from local or
-    /// decoded bytes alone; `None` otherwise, and the contig aligns on its own.
-    fn resident_key(&self, windows: &super::ContigWindows) -> Option<ContigKey> {
-        let (spans, at_end) = self.input_spans(windows)?;
-        let key = self.packed.resident_key(windows.contig as usize, &spans)?;
+    /// The anchors of each of `spans` of a contig when its clean packed bases prove all of them
+    /// empty, as its windows would be before they are read; `None` at the first one not proven.
+    fn proven_empty(&self, contig: u32, spans: &[Range<u64>]) -> Option<Vec<(Range<u64>, usize)>> {
+        let (packed, query, config) = (self.packed, self.query, self.config);
+        self.workspace.lend(|buffers| {
+            let buffers = &mut buffers.windows;
+            (spans.iter())
+                .map(|span| {
+                    let anchors = window::prove_empty(packed, contig, span, query, config, buffers);
+                    Some((span.clone(), anchors?))
+                })
+                .collect()
+        })
+    }
+
+    /// The copy key of a contig whose windows copy a cluster reference, from local or decoded
+    /// bytes alone; `None` otherwise, without a lookup for a contig in no cluster or slot pack,
+    /// and the contig aligns on its own.
+    fn resident_key(
+        &self,
+        contig: u32,
+        spans: Vec<Range<u64>>,
+        at_end: Vec<bool>,
+    ) -> Option<ContigKey> {
+        if !self.packed.in_pack(contig as usize) {
+            return None;
+        }
+        let key = self.packed.resident_key(contig as usize, &spans)?;
         Some(ContigKey::Keyed(CopyInput { spans, at_end, key }))
     }
 
     /// The complete input of a contig: its merged windows, whether each ends at the contig
     /// end, and their bases. `None` when they cannot be read, so the contig fails as before.
     fn contig_input(&self, windows: &super::ContigWindows) -> Option<ContigInput> {
-        let (spans, at_end) = self.input_spans(windows)?;
+        let (spans, at_end, _) = self.input_spans(windows, None)?;
         self.read_input(windows.contig as usize, spans, at_end)
     }
 
-    /// The merged windows of a contig and whether each ends at the contig end, within the
-    /// window limit.
-    fn input_spans(&self, windows: &super::ContigWindows) -> Option<(Vec<Range<u64>>, Vec<bool>)> {
+    /// The merged windows of a contig, whether each ends at the contig end, within the window
+    /// limit, and the bases of the contig, looked up unless `length` gives them.
+    fn input_spans(
+        &self,
+        windows: &super::ContigWindows,
+        length: Option<u64>,
+    ) -> Option<(Vec<Range<u64>>, Vec<bool>, u64)> {
         self.control.check().ok()?;
-        let job = self.job(windows.contig, None, None).ok()?;
+        let job = self.job(windows.contig, None, length).ok()?;
         let spans = job.checked_spans(&windows.ranges).ok()?;
         let total: u64 = spans.iter().map(|span| span.end - span.start).sum();
         if total > self.config.max_window_bases {
             return None;
         }
         let at_end = (spans.iter()).map(|s| s.end == job.contig_length).collect();
-        Some((spans, at_end))
+        Some((spans, at_end, job.contig_length))
+    }
+
+    /// The bases of the contig of each window list of the entry, from one pass over its contig
+    /// table when looking them up one at a time would decode more of it; else none, and each
+    /// contig looks up its own.
+    fn contig_lengths(&self) -> Vec<Option<u64>> {
+        let windows = &self.located.alignment_windows;
+        let mut lengths = vec![None; windows.len()];
+        let count = self.packed.contig_count();
+        if windows.len().saturating_mul(LOOKUP_CONTIGS.min(count)) <= count {
+            return lengths;
+        }
+        let mut wanted: Vec<(u32, usize)> = (windows.iter().enumerate())
+            .map(|(at, windows)| (windows.contig, at))
+            .collect();
+        wanted.sort_unstable();
+        let mut next = 0;
+        let table = self.packed.table_arc();
+        // A damaged table leaves the contigs after the damage to their own lookups.
+        let _ = table.contigs_overlapping(0..table.bases(), |contig, range| {
+            while wanted.get(next).is_some_and(|&(wanted, _)| wanted < contig) {
+                next += 1;
+            }
+            while let Some(&(_, at)) = wanted.get(next).filter(|&&(wanted, _)| wanted == contig) {
+                lengths[at] = Some(range.end - range.start);
+                next += 1;
+            }
+        });
+        lengths
     }
 
     fn read_input(

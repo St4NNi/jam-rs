@@ -6,7 +6,9 @@
 use super::paths::PathIndex;
 use super::place::Collected;
 use super::reuse::ContigInput;
-use super::window::{PreparedWindow, RoundWindow, merge_spans, prepare_window, widen};
+use super::window::{
+    PreparedWindow, RoundWindow, empty_window, merge_spans, prepare_window, widen,
+};
 use super::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryAnchors, Limit,
     PreparedQuery, SearchControl, WindowWorkspace, chains, walks,
@@ -68,6 +70,8 @@ pub(super) struct ContigJob<'a> {
     pub control: SearchControl<'a>,
     /// Window bases already read for the reuse key, taken instead of reading them again.
     pub preread: Option<&'a ContigInput>,
+    /// Windows proven empty before the reuse claim, with their anchors, not proven again.
+    pub proven: Option<&'a [(Range<u64>, usize)]>,
 }
 
 /// What aligning one window of a round gives: the window's span (grown when an alignment reaches
@@ -130,6 +134,7 @@ impl<'a> ContigJob<'a> {
             cache: None,
             control,
             preread: None,
+            proven: None,
         }
     }
 
@@ -321,9 +326,14 @@ impl<'a> ContigJob<'a> {
             .collect();
         let contig = self.contig as usize;
         let preread = |span: &Range<u64>| self.preread.and_then(|input| input.bases_of(span));
+        let proven = |span: &Range<u64>| {
+            let mut proofs = self.proven.unwrap_or_default().iter();
+            proofs.find_map(|(known, anchors)| (known == span).then_some(*anchors))
+        };
         let unread = || {
             spans.iter().zip(&held).filter_map(|(span, kept)| {
-                (kept.is_none() && preread(span).is_none()).then_some(span)
+                let known = kept.is_some() || preread(span).is_some() || proven(span).is_some();
+                (!known).then_some(span)
             })
         };
         if step > config.widening.max(edge_reach(config)) {
@@ -339,6 +349,19 @@ impl<'a> ContigJob<'a> {
             }
             self.control.check()?;
             let mut read_work = AlignWork::default();
+            if let Some(anchors) = proven(span) {
+                let (contig, query) = (self.contig, self.query);
+                let empty = empty_window(
+                    packed,
+                    contig,
+                    span.clone(),
+                    query,
+                    config,
+                    anchors,
+                    &mut read_work,
+                );
+                return Ok((empty, read_work));
+            }
             let window = workspace.lend(|buffers| {
                 let range = span.clone();
                 let query = self.query;

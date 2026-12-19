@@ -358,6 +358,8 @@ impl ExactReuse {
         let claim = Claim {
             input: Some(input),
             kind,
+            empty: None,
+            length: None,
         };
         (claim, class)
     }
@@ -404,10 +406,13 @@ fn capacity_bytes<T>(items: &Vec<T>) -> usize {
 }
 
 /// A contig's place in the reuse of its search, with the bases read for its key so they are
-/// not read again.
+/// not read again, or the anchors of its windows once all of them were proven empty, and the
+/// bases of the contig once its claim looked them up.
 pub(super) struct Claim<'r> {
     pub input: Option<Arc<ContigInput>>,
     pub kind: ClaimKind<'r>,
+    pub empty: Option<Vec<(Range<u64>, usize)>>,
+    pub length: Option<u64>,
 }
 
 impl Claim<'_> {
@@ -416,6 +421,17 @@ impl Claim<'_> {
         Self {
             input: None,
             kind: ClaimKind::Own,
+            empty: None,
+            length: None,
+        }
+    }
+
+    /// A contig whose windows `empty` were all proven empty, with their anchors, before any
+    /// read: it aligns on its own, as fast as any reuse, and its windows are not proven again.
+    pub fn proven(empty: Vec<(Range<u64>, usize)>) -> Self {
+        Self {
+            empty: Some(empty),
+            ..Self::own()
         }
     }
 }

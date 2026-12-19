@@ -218,13 +218,10 @@ pub(super) fn prepare_window(
         && let Some(anchors) =
             proven_empty(packed, contig, &range, query, config, &mut buffers.lent)?
     {
-        #[cfg(test)]
-        replay_empty(packed, contig, &range, query, config, anchors);
-        work.windows += 1;
-        work.bases_read += range.end - range.start;
-        work.anchors += anchors as u64;
         buffers.anchors.clear();
-        return Ok(RoundWindow::Empty(range));
+        return Ok(empty_window(
+            packed, contig, range, query, config, anchors, work,
+        ));
     }
     let window = read_window(
         packed,
@@ -239,6 +236,42 @@ pub(super) fn prepare_window(
         preread,
     )?;
     Ok(RoundWindow::Read(window))
+}
+
+/// The anchors of window `range` of a contig when its clean packed bases prove it empty, as
+/// `prepare_window` would before reading it; `None` when not proven, also on a damaged frame,
+/// which the read of the window then reports.
+pub(super) fn prove_empty(
+    packed: &PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    buffers: &mut WindowBuffers,
+) -> Option<usize> {
+    proven_empty(packed, contig, range, query, config, &mut buffers.lent)
+        .ok()
+        .flatten()
+}
+
+/// Window `range` of a contig proven empty with `anchors`, counted in `work` as when read.
+pub(super) fn empty_window(
+    packed: &PackedSequence,
+    contig: u32,
+    range: Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    anchors: usize,
+    work: &mut AlignWork,
+) -> RoundWindow {
+    #[cfg(test)]
+    replay_empty(packed, contig, &range, query, config, anchors);
+    #[cfg(not(test))]
+    let _ = (packed, contig, query, config);
+    work.windows += 1;
+    work.bases_read += range.end - range.start;
+    work.anchors += anchors as u64;
+    RoundWindow::Empty(range)
 }
 
 /// The anchors of window `range` when its clean packed bases prove that it gives no chain and no
