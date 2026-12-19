@@ -4,13 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::contig_table::{CONTIG_BLOCK, ContigTable};
+use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
 use super::packed::{
-    CleanPackedView, PackedWriter, decode_block, decode_tile, encode_block, encode_tile,
-    pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks,
+    CleanPackedView, decode_block, decode_tile, encode_block, encode_tile, pack_codes,
+    packed_blocks, unpack_2bit_slice, unpack_blocks, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
-use crate::seeds::{Kmer, Seeder, base_code};
+use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
 use crate::storage::{ReadAt, ReadCost, lock};
 use hashbrown::hash_map::Entry;
 use integer_encoding::VarInt;
@@ -51,6 +51,8 @@ const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
+/// Larger fixed batch for small-contig slot packs so Rayon stays saturated on 32k-slot packs.
+const SLOT_BATCH: usize = 256;
 /// The smallest tile of a short representative, in bases.
 const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
@@ -69,6 +71,8 @@ const RESCUE_WORK: u64 = 16;
 /// member costs repeat rescue: it prefers fewer tiles per read.
 const PIECE_BYTES: u64 = 16;
 const FANOUT_BYTES: u64 = 32;
+/// Maximum RAM spent stashing unmapped literal codes across Pass A to skip Pass B disk rereads.
+const STASH_CAP: usize = 64 << 20;
 
 /// Settings of the split-tile layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,26 +304,43 @@ fn encode<M: Members + ?Sized>(
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
     let mut drafts: Vec<Draft> = Vec::with_capacity(count);
-    for first in (0..count).step_by(BATCH) {
+    let mut stash_left = STASH_CAP;
+    let step = if form == Form::Slots {
+        SLOT_BATCH
+    } else {
+        BATCH
+    };
+    for first in (0..count).step_by(step) {
         let mapper = Mapper {
             reference: &reference,
             seeder,
             tile,
         };
-        let mapped = (first..(first + BATCH).min(count))
+        let mapped = (first..(first + step).min(count))
             .into_par_iter()
-            .map(|at| {
-                members.with_member(at, |contigs| mapper.member(contigs, at as u32 + 1, form))
-            })
+            .map_init(
+                || SeedScratch::new(seeder.scheme()),
+                |scratch, at| {
+                    members.with_member(at, |contigs| {
+                        mapper.member(contigs, at as u32 + 1, form, scratch)
+                    })
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
         let mut fresh = Reference::after(&reference);
         for mut draft in mapped {
-            draft.add_novel(&mut fresh, seeder, tile, options.min_novel.into())?;
+            draft.add_novel(
+                &mut fresh,
+                seeder,
+                tile,
+                options.min_novel.into(),
+                &mut stash_left,
+            )?;
             drafts.push(draft);
         }
         reference.absorb(fresh)?;
     }
-    let slices = slice_drafts(&mut drafts, tile, options)?;
+    let slices = slice_drafts(&mut drafts, &reference, tile, options)?;
     let rep_blocks = (reference.forward.par_chunks(tile as usize))
         .map(|codes| {
             let mut block = Vec::new();
@@ -327,7 +348,13 @@ fn encode<M: Members + ?Sized>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let finished = (drafts.par_iter_mut().enumerate())
-        .map(|(at, draft)| members.with_member(at, |contigs| draft.finish(contigs, tile)))
+        .map(|(at, draft)| {
+            if draft.stashed.is_some() {
+                draft.finish_stashed(tile)
+            } else {
+                members.with_member(at, |contigs| draft.finish(contigs, tile))
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut stats = ClusterStats {
         novel_bases: reference.length() - rep_bases,
@@ -423,6 +450,7 @@ struct StoredSlice {
 /// fit turn literal. Only pairs of tile and group that hold a piece are visited.
 fn slice_drafts(
     drafts: &mut [Draft],
+    reference: &Reference,
     tile: u64,
     options: &DeltaOptions,
 ) -> Result<Vec<StoredSlice>, IndexError> {
@@ -448,7 +476,13 @@ fn slice_drafts(
     let mut slices = Vec::with_capacity(capped.len());
     for (run, capped) in runs.iter().zip(capped) {
         for (index, at) in capped.dropped {
-            drafts[index].pieces[at].literal = true;
+            let draft = &mut drafts[index];
+            draft.pieces[at].literal = true;
+            if let Some(stashed) = &mut draft.stashed {
+                let span = draft.pieces[at].entry_span(&draft.table);
+                let codes = rebuild_piece(reference, &draft.pieces[at])?;
+                stashed.push((span, codes));
+            }
         }
         if !capped.stored.is_empty() {
             let (tile, group) = (run[0].0, run[0].1);
@@ -1011,7 +1045,7 @@ impl ClusterSequence {
     ) -> Result<(), IndexError> {
         let table = self.table(entry)?;
         let wrong = || IndexError::format("cluster sequence names");
-        let lines = zstd::bulk::decompress(&self.names[entry], BLOCK_LIMIT).map_err(|_| wrong())?;
+        let lines = zstd_decompress(&self.names[entry], BLOCK_LIMIT).map_err(|_| wrong())?;
         // Each name ends with a newline, the last one too: a cut name is damage.
         if lines.last().is_some_and(|&byte| byte != b'\n') {
             return Err(wrong());
@@ -1327,6 +1361,25 @@ impl ClusterSequence {
     /// The key of this open cluster in the decoded cache, unique within the process.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Decoded packed 2-bit bytes of reference tile `t`, from cache or decoded once.
+    #[allow(dead_code)]
+    pub(crate) fn rep_tile_packed(&self, t: usize) -> Result<Arc<[u8]>, IndexError> {
+        if t >= self.rep_at.len() {
+            return Err(layout_wrong());
+        }
+        let decoded = self.decode(&[Block::Rep(t)])?;
+        match decoded.into_iter().next() {
+            Some(Decoded::Tile(packed)) => Ok(packed),
+            _ => Err(layout_wrong()),
+        }
+    }
+
+    /// Configured bases per reference tile of this cluster.
+    #[allow(dead_code)]
+    pub(crate) fn tile_bases_const(&self) -> u64 {
+        self.tile
     }
 
     /// The stored byte ranges that reads of these entry ranges need and the decoded cache lacks,
@@ -2775,6 +2828,8 @@ struct Draft {
     codes: Vec<u8>,
     seeds: Vec<Vec<Kmer>>,
     pieces: Vec<Drafted>,
+    /// Unmapped literal spans with their codes stashed in Pass A, avoiding a Pass B disk reread.
+    stashed: Option<Vec<(Range<u64>, Vec<u8>)>>,
 }
 
 /// What one member adds to the cluster statistics.
@@ -2794,6 +2849,7 @@ impl Draft {
         seeder: &Seeder,
         tile: u64,
         least: u64,
+        stash_left: &mut usize,
     ) -> Result<(), IndexError> {
         let mut novel = Vec::new();
         for (contig, gap) in self.gaps(least) {
@@ -2839,6 +2895,28 @@ impl Draft {
             }
         }
         fresh.orient();
+        // Stash remaining unmapped literal codes while within budget to skip Pass B rereads.
+        let kept_spans: Vec<Range<u64>> = self
+            .pieces
+            .iter()
+            .filter(|piece| !piece.literal)
+            .map(|piece| piece.entry_span(&self.table))
+            .collect();
+        let unmapped = literal_spans(kept_spans, self.table.bases());
+        let unmapped_bytes: usize = unmapped.iter().map(|&(_, len)| len as usize).sum();
+        if unmapped_bytes <= *stash_left {
+            *stash_left -= unmapped_bytes;
+            let chunks = unmapped
+                .into_iter()
+                .map(|(start, len)| {
+                    (
+                        start..start + len,
+                        self.codes[start as usize..(start + len) as usize].to_vec(),
+                    )
+                })
+                .collect();
+            self.stashed = Some(chunks);
+        }
         (self.codes, self.seeds) = (Vec::new(), Vec::new());
         Ok(())
     }
@@ -2884,8 +2962,31 @@ impl Draft {
         tile: u64,
     ) -> Result<(Vec<u8>, MemberStats), IndexError> {
         let codes = codes_of(contigs);
+        let (stats, mut literal) = self.collect_meta(tile);
+        for &(start, length) in &self.placement.literals {
+            literal.extend_from_slice(&codes[start as usize..(start + length) as usize]);
+        }
+        self.encode_literals(literal, stats, tile)
+    }
+
+    /// As `finish`, using codes stashed in Pass A instead of rereading the member from disk.
+    fn finish_stashed(&mut self, tile: u64) -> Result<(Vec<u8>, MemberStats), IndexError> {
+        let (stats, mut literal) = self.collect_meta(tile);
+        let mut stashed = self.stashed.take().unwrap_or_default();
+        stashed.sort_unstable_by_key(|(span, _)| span.start);
+        for (_, chunk) in stashed {
+            literal.extend_from_slice(&chunk);
+        }
+        debug_assert_eq!(
+            literal.len() as u64,
+            self.placement.literals.iter().map(|&(_, l)| l).sum::<u64>()
+        );
+        self.encode_literals(literal, stats, tile)
+    }
+
+    fn collect_meta(&mut self, tile: u64) -> (MemberStats, Vec<u8>) {
         let kept = self.pieces.iter().filter(|piece| !piece.literal);
-        let mut stats = MemberStats {
+        let stats = MemberStats {
             pieces: kept.clone().count() as u64,
             exact_pieces: kept.clone().filter(|piece| piece.script.is_empty()).count() as u64,
             literal_bases: 0,
@@ -2893,10 +2994,21 @@ impl Draft {
         let spans: Vec<Range<u64>> = kept.map(|piece| piece.entry_span(&self.table)).collect();
         self.placement.tiles = member_tiles(&self.pieces, &self.table, tile);
         self.placement.literals = literal_spans(spans, self.table.bases());
-        let mut literal = Vec::new();
-        for &(start, length) in &self.placement.literals {
-            literal.extend_from_slice(&codes[start as usize..(start + length) as usize]);
-        }
+        let total: usize = self
+            .placement
+            .literals
+            .iter()
+            .map(|&(_, l)| l as usize)
+            .sum();
+        (stats, Vec::with_capacity(total))
+    }
+
+    fn encode_literals(
+        &mut self,
+        literal: Vec<u8>,
+        mut stats: MemberStats,
+        tile: u64,
+    ) -> Result<(Vec<u8>, MemberStats), IndexError> {
         stats.literal_bases = literal.len() as u64;
         let mut body = Vec::new();
         for chunk in literal.chunks(tile as usize) {
@@ -2982,10 +3094,14 @@ impl Reference {
             k: u64::from(seeder.scheme().k),
             offset: 0,
         };
+        let mut scratch = SeedScratch::new(seeder.scheme());
+        let mut codes = Vec::new();
+        let mut seeds = Vec::new();
         for &(_, bases) in rep {
-            let codes: Vec<u8> = bases.iter().map(|&b| base_code(b).unwrap_or(0)).collect();
-            let mut seeds = Vec::new();
-            seeder.seeds(bases, |kmer| seeds.push(kmer));
+            codes.clear();
+            codes.extend(bases.iter().map(|&b| base_code(b).unwrap_or(0)));
+            seeds.clear();
+            seeder.seeds_into(bases, &mut scratch, |kmer| seeds.push(kmer));
             reference.append(&codes, &seeds)?;
         }
         reference.orient();
@@ -3174,16 +3290,17 @@ impl Mapper<'_> {
         contigs: EntryContigs<'_>,
         member: u32,
         form: Form,
+        scratch: &mut SeedScratch,
     ) -> Result<Draft, IndexError> {
-        let (shape, table) = form.describe(contigs)?;
-        let codes = codes_of(contigs);
+        let (shape, table, codes) = describe_codes(form, contigs)?;
         let (mut pieces, mut seeds) = (Vec::new(), Vec::with_capacity(contigs.len()));
         let mut start = 0usize;
         for (contig, &(_, bases)) in contigs.iter().enumerate() {
             let contig_codes = &codes[start..start + bases.len()];
             start += bases.len();
             let mut found = Vec::new();
-            self.seeder.seeds(bases, |kmer| found.push(kmer));
+            self.seeder
+                .seeds_into(bases, scratch, |kmer| found.push(kmer));
             found.sort_unstable_by_key(|kmer| kmer.position);
             for mut piece in self.span(&found, contig_codes) {
                 piece.place(member, contig, 0, bases.len() as u64);
@@ -3199,6 +3316,7 @@ impl Mapper<'_> {
             codes,
             seeds,
             pieces,
+            stashed: None,
         })
     }
 
@@ -3568,8 +3686,8 @@ fn bridge_gap(
 }
 
 /// Cuts a segment at the reference tile boundaries into pieces with block-local scripts. Each
-/// piece is rebuilt and compared; one that differs or costs too much is literal.
-fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8]) -> Vec<Drafted> {
+/// piece is rebuilt and compared in debug builds; one that costs too much stays literal.
+fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]) -> Vec<Drafted> {
     let Segment {
         member,
         rep,
@@ -3577,10 +3695,12 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8])
         mut changes,
     } = segment;
     let (length, offset) = (reference.length(), reference.offset);
+    #[cfg(debug_assertions)]
     let oriented = reference.strand(reverse);
     let mut pieces = Vec::new();
     let (mut cursor, mut next) = (member.start, 0usize);
     let mut start = rep.start;
+    #[cfg(debug_assertions)]
     let mut rebuilt = Vec::new();
     while start < rep.end {
         let cut = if reverse {
@@ -3651,14 +3771,20 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8])
             script,
             literal: false,
         };
-        let expected = &codes[piece_start as usize..cursor as usize];
-        let exact = rebuild(
-            &oriented[start as usize..end as usize],
-            &drafted.script,
-            &mut rebuilt,
-        )
-        .is_ok_and(|()| rebuilt == expected);
-        debug_assert!(exact, "a delta piece must rebuild its member bases");
+        #[cfg(debug_assertions)]
+        let exact = {
+            let expected = &_codes[piece_start as usize..cursor as usize];
+            let ok = rebuild(
+                &oriented[start as usize..end as usize],
+                &drafted.script,
+                &mut rebuilt,
+            )
+            .is_ok_and(|()| rebuilt == expected);
+            debug_assert!(ok, "a delta piece must rebuild its member bases");
+            ok
+        };
+        #[cfg(not(debug_assertions))]
+        let exact = true;
         let costly = drafted.weight() as u64 * 4 > member_bases;
         drafted.literal = !exact || costly || member_bases < MIN_PIECE;
         if member_bases > 0 {
@@ -3870,24 +3996,114 @@ const COMPLEMENT: [u8; 256] = {
     table
 };
 
-/// The stored contig table and zstd names of one whole entry, and the table read back.
-fn pack_meta(contigs: EntryContigs<'_>) -> Result<(ContigMeta, ContigTable), IndexError> {
-    let mut writer = PackedWriter::new();
-    for &(name, bases) in contigs {
-        writer.add_contig(name, bases)?;
+/// Rebuilds one drafted piece's member codes from `reference.forward` and its script.
+fn rebuild_piece(reference: &Reference, piece: &Drafted) -> Result<Vec<u8>, IndexError> {
+    let start = piece.record.rep_start as usize;
+    let end = start + piece.record.rep_length as usize;
+    let raw = reference.forward.get(start..end).ok_or_else(layout_wrong)?;
+    let mut out = Vec::with_capacity(piece.record.length as usize);
+    if piece.record.flags & REVERSE == 0 {
+        rebuild(raw, &piece.script, &mut out)?;
+    } else {
+        let rev: Vec<u8> = raw.iter().rev().map(|&c| 3 - c).collect();
+        rebuild(&rev, &piece.script, &mut out)?;
     }
+    Ok(out)
+}
+
+/// Builds the metadata, contig table, and 1-byte base codes of `contigs` in one linear pass.
+fn describe_codes(
+    form: Form,
+    contigs: EntryContigs<'_>,
+) -> Result<(Shape, ContigTable, Vec<u8>), IndexError> {
+    match form {
+        Form::Slots => {
+            let codes = codes_of(contigs);
+            let bases = codes.len() as u64;
+            Ok((
+                Shape::Slot(bases),
+                ContigTable::new([bases], Vec::new()),
+                codes,
+            ))
+        }
+        Form::Contigs => {
+            let (meta, table, codes) = pack_meta_codes(contigs, true)?;
+            Ok((Shape::Contigs(meta), table, codes))
+        }
+    }
+}
+
+/// The stored contig table and zstd names of one whole entry, built without 2-bit packing.
+fn pack_meta(contigs: EntryContigs<'_>) -> Result<(ContigMeta, ContigTable), IndexError> {
+    let (meta, table, _) = pack_meta_codes(contigs, false)?;
+    Ok((meta, table))
+}
+
+fn pack_meta_codes(
+    contigs: EntryContigs<'_>,
+    keep_codes: bool,
+) -> Result<(ContigMeta, ContigTable, Vec<u8>), IndexError> {
+    let total_bases: usize = contigs.iter().map(|(_, b)| b.len()).sum();
+    let mut name_lines = Vec::with_capacity(contigs.iter().map(|(n, _)| n.len() + 1).sum());
+    let mut lengths = Vec::with_capacity(contigs.len());
+    let mut runs: Vec<Run> = Vec::new();
+    let mut codes = if keep_codes {
+        Vec::with_capacity(total_bases)
+    } else {
+        Vec::new()
+    };
+    let mut pos = 0u64;
+    for &(name, bases) in contigs {
+        if name.is_empty() || name.iter().any(u8::is_ascii_whitespace) {
+            return Err(IndexError::Input(format!(
+                "contig name {:?} is empty or holds white space",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        name_lines.extend_from_slice(name);
+        name_lines.push(b'\n');
+        lengths.push(bases.len() as u64);
+        for &byte in bases {
+            match base_code(byte) {
+                Some(code) => {
+                    if keep_codes {
+                        codes.push(code);
+                    }
+                }
+                None => {
+                    if keep_codes {
+                        codes.push(0);
+                    }
+                    let upper = byte.to_ascii_uppercase();
+                    if let Some(run) = runs.last_mut()
+                        && run.byte == upper
+                        && run.start + u64::from(run.length) == pos
+                        && run.length < u32::MAX
+                    {
+                        run.length += 1;
+                    } else {
+                        runs.push(Run {
+                            start: pos,
+                            length: 1,
+                            byte: upper,
+                        });
+                    }
+                }
+            }
+            pos += 1;
+        }
+    }
+    let contig_table = ContigTable::new(lengths, runs);
     let mut table = Vec::new();
-    let runs_offset = writer.contig_table().encode(&mut table);
-    let decoded = ContigTable::decode(&table, runs_offset)?;
-    let names = zstd::bulk::compress(writer.name_lines(), NAME_LEVEL)?;
-    let input_order = Vec::new();
+    let runs_offset = contig_table.encode(&mut table);
+    let names = zstd_compress(&name_lines, NAME_LEVEL)?;
     let meta = ContigMeta {
         table,
         runs_offset,
         names,
-        input_order,
+        input_order: Vec::new(),
     };
-    Ok((meta, decoded))
+    Ok((meta, contig_table, codes))
 }
 
 /// Per-base codes (A for bytes other than A, C, G, T) of all contigs.

@@ -2446,3 +2446,33 @@ fn names_of_wanted() {
     assert!(cluster.contig_names_of(1, &[5]).is_err());
     assert!(cluster.contig_names_of(9, &[0]).is_err());
 }
+
+/// `rep_tile_packed` returns decoded 2-bit bytes of each reference tile matching `read_bases`
+/// and rejects out-of-range tiles; `tile_bases_const` reports the configured tile width.
+#[test]
+fn rep_tile_helper() {
+    let mut random = rng(0x71e9);
+    let rep = random_bases(&mut random, 10_000);
+    let member = crate::test_support::with_substitutions(&mut random, &rep, 0.99);
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_entries(
+        &one_contig("rep", rep.clone()),
+        &[one_contig("m", member)],
+        &options,
+    );
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    assert_eq!(cluster.tile_bases_const(), 4_096);
+    let mut unpacked = Vec::new();
+    for t in 0..3 {
+        let tile = cluster.rep_tile_packed(t).unwrap();
+        let start = t * 4_096;
+        let end = (start + 4_096).min(rep.len());
+        unpacked.clear();
+        unpack_2bit_slice(&tile, 0, 0..(end - start) as u64, &mut unpacked);
+        assert_eq!(unpacked, &rep[start..end], "tile {t}");
+    }
+    assert!(cluster.rep_tile_packed(99).is_err());
+}

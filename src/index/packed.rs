@@ -152,11 +152,6 @@ impl PackedWriter {
         self.shortest
     }
 
-    /// Every contig name so far, each followed by a line feed.
-    pub(crate) fn name_lines(&self) -> &[u8] {
-        &self.names
-    }
-
     /// The contig table of the contigs added so far.
     pub(crate) fn contig_table(&self) -> ContigTable {
         let ends = self.starts.iter().skip(1).chain([&self.bases]);
