@@ -68,8 +68,8 @@ pub(super) struct ContigJob<'a> {
     pub precomputed: Option<EntryAnchors<'a>>,
     pub cache: Option<&'a ChainAlignCache>,
     pub control: SearchControl<'a>,
-    /// Window bases already read for the reuse key, taken instead of reading them again.
-    pub preread: Option<&'a ContigInput>,
+    /// Window bases already read for the reuse key, with the first window start they shift from.
+    pub preread: Option<(&'a ContigInput, u64)>,
     /// Windows proven empty before the reuse claim, with their anchors, not proven again.
     pub proven: Option<&'a [(Range<u64>, usize)]>,
 }
@@ -325,7 +325,10 @@ impl<'a> ContigJob<'a> {
             })
             .collect();
         let contig = self.contig as usize;
-        let preread = |span: &Range<u64>| self.preread.and_then(|input| input.bases_of(span));
+        let preread = |span: &Range<u64>| {
+            self.preread
+                .and_then(|(input, base)| input.bases_of(span, base))
+        };
         let proven = |span: &Range<u64>| {
             let mut proofs = self.proven.unwrap_or_default().iter();
             proofs.find_map(|(known, anchors)| (known == span).then_some(*anchors))

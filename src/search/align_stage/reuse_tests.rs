@@ -495,6 +495,7 @@ fn empty_results_bounded() {
     let reuse = ExactReuse::new(budget);
     let keyed = |cluster: u64| {
         ContigInput::keyed(CopyInput {
+            at_start: true,
             spans: std::iter::once(0..100).collect(),
             at_end: vec![false],
             key: crate::index::ExactKey {
@@ -504,6 +505,7 @@ fn empty_results_bounded() {
         })
     };
     let empty = || Reused {
+        base: 0,
         prepare_work: Default::default(),
         reach: Some(Vec::<Interval>::with_capacity(16)),
         prepared_bytes: 0,
@@ -595,4 +597,41 @@ fn shared_changes_reused() {
     assert_eq!(confirmed(&events), entries.len());
     let counts = searcher.reuse_counts();
     assert!(counts.leads <= 2 && counts.hits >= 13, "{counts:?}");
+}
+
+/// Identical windows placed at different bin-aligned positions inside long contigs share one
+/// reuse class and shift their fragment coordinates to match the un-reused search exactly.
+#[test]
+fn shifted_windows_reused() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x541f);
+    let locus = random_bases(&mut random, 40_960);
+    let backbone = random_bases(&mut random, 80_000);
+    // Keep the entire flanked bin of `locus[16_384..17_884]` inside `locus` at four distinct
+    // 16 KiB-aligned contig offsets while sharing `backbone` so all entries form one cluster.
+    let entries: Vec<Vec<Vec<u8>>> = [16_384usize, 32_768, 49_152, 65_536]
+        .into_iter()
+        .map(|prefix| {
+            let mut contig = backbone[..prefix].to_vec();
+            contig.extend_from_slice(&locus);
+            contig.extend_from_slice(&backbone[prefix..]);
+            vec![contig]
+        })
+        .collect();
+    let shard = clustered(directory.path(), &entries);
+    let config = SearchConfig {
+        last_stage: SearchStage::Align,
+        flank: 8_192,
+        ..search_config(1)
+    };
+    let query = diverged(&mut random, &locus[16_384..17_884], 0.99);
+    let searcher = Searcher::new(&shard).unwrap();
+    let (summary, events) = search_with(&searcher, &query, false, &config, false);
+    let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+    let (plain_summary, plain_events) = search_with(&plain, &query, false, &config, false);
+    assert_eq!(events, plain_events);
+    assert_eq!(without_times(summary), without_times(plain_summary));
+    assert_eq!(confirmed(&events), entries.len());
+    let counts = searcher.reuse_counts();
+    assert!(counts.leads == 1 && counts.hits >= 3, "{counts:?}");
 }

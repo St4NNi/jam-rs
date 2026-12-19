@@ -627,7 +627,7 @@ impl EntryRequest<'_> {
                 .map_err(AlignStageError::from)
                 .and_then(|()| {
                     let mut job = self.job(windows.contig, precomputed, claim.length)?;
-                    job.preread = claim.input.as_deref();
+                    job.preread = claim.input.as_deref().map(|input| (input, claim.base));
                     job.proven = claim.empty.as_deref();
                     // Without a coverage to reach the windows are read once, when aligned.
                     if required.is_none() {
@@ -727,7 +727,7 @@ impl EntryRequest<'_> {
                 let mut contig_work = AlignWork::default();
                 if let ClaimKind::Hit(done) = &claim.kind {
                     let result = control.check().map_err(AlignStageError::from);
-                    let list = result.map(|()| done.fragments_on(windows[at].contig));
+                    let list = result.map(|()| done.fragments_on(windows[at].contig, claim.base));
                     return (at, list, done.needed, done.finish_work);
                 }
                 let mut fragments = collected(config);
@@ -746,8 +746,12 @@ impl EntryRequest<'_> {
                 if let (ClaimKind::Lead(lead), Ok(list), Some(held)) = (claim.kind, &list, held)
                     && held.work.widenings == 0
                     && contig_work.widenings == 0
+                    && list
+                        .iter()
+                        .all(|f| f.alignment.contig_interval.start >= claim.base)
                 {
                     lead.fill(Reused {
+                        base: claim.base,
                         prepare_work: held.work,
                         reach: held.reach,
                         prepared_bytes: held.bytes,
@@ -796,22 +800,23 @@ impl EntryRequest<'_> {
         let key = |((windows, wanted), length): ((&super::ContigWindows, &bool), &Option<u64>)| {
             let input = wanted.then(|| self.input_spans(windows, *length)).flatten();
             let Some((spans, at_end, length)) = input else {
-                return (None, *length);
+                return (None, 0, *length);
             };
+            let base = spans.first().map_or(0, |s| s.start);
             let key = match bases {
-                false => self.resident_key(windows.contig, spans, at_end),
-                true => self.contig_key(windows.contig, (spans, at_end), reuse, selective),
+                false => self.resident_key(windows.contig, &spans, at_end),
+                true => self.contig_key(windows.contig, (&spans, at_end), reuse, selective),
             };
-            (key, Some(length))
+            (key, base, Some(length))
         };
-        let keys: Vec<(Option<ContigKey>, Option<u64>)> = if windows.len() <= 1 {
+        let keys: Vec<(Option<ContigKey>, u64, Option<u64>)> = if windows.len() <= 1 {
             windows.iter().zip(&wanted).zip(&lengths).map(key).collect()
         } else {
             let pairs = windows.par_iter().zip(&wanted);
             pairs.zip(&lengths).map(key).collect()
         };
         let claims: Vec<Claim<'r>> = (keys.into_iter().zip(windows))
-            .map(|((key, length), windows)| {
+            .map(|((key, base, length), windows)| {
                 let mut claim = match key {
                     None => Claim::own(),
                     Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
@@ -821,6 +826,7 @@ impl EntryRequest<'_> {
                     }
                     Some(ContigKey::Keyed(copy)) => reuse.claim_key(copy),
                 };
+                claim.base = base;
                 claim.length = length;
                 claim
             })
@@ -836,25 +842,31 @@ impl EntryRequest<'_> {
     fn contig_key(
         &self,
         contig: u32,
-        (spans, at_end): (Vec<Range<u64>>, Vec<bool>),
+        (spans, at_end): (&[Range<u64>], Vec<bool>),
         reuse: &ExactReuse,
         resident: bool,
     ) -> Option<ContigKey> {
-        if let Some(proofs) = self.proven_empty(contig, &spans) {
+        if let Some(proofs) = self.proven_empty(contig, spans) {
             return Some(ContigKey::Empty(proofs));
         }
         let contig = contig as usize;
         let key = match resident {
-            true => self.packed.resident_key(contig, &spans),
-            false => self.packed.exact_key(contig, &spans),
+            true => self.packed.resident_key(contig, spans),
+            false => self.packed.exact_key(contig, spans),
         };
         let Some(key) = key else {
             return self.read_input(contig, spans, at_end).map(ContigKey::Bases);
         };
-        let copy = CopyInput { spans, at_end, key };
+        let (at_start, shifted) = shift_spans(spans);
+        let copy = CopyInput {
+            at_start,
+            spans: shifted,
+            at_end,
+            key,
+        };
         let input = match reuse.knows(&copy) {
             true => None,
-            false => Some(self.read_input(contig, copy.spans.clone(), copy.at_end.clone())?),
+            false => Some(self.read_input(contig, spans, copy.at_end.clone())?),
         };
         Some(ContigKey::Copy(copy, input))
     }
@@ -880,21 +892,27 @@ impl EntryRequest<'_> {
     fn resident_key(
         &self,
         contig: u32,
-        spans: Vec<Range<u64>>,
+        spans: &[Range<u64>],
         at_end: Vec<bool>,
     ) -> Option<ContigKey> {
         if !self.packed.in_pack(contig as usize) {
             return None;
         }
-        let key = self.packed.resident_key(contig as usize, &spans)?;
-        Some(ContigKey::Keyed(CopyInput { spans, at_end, key }))
+        let key = self.packed.resident_key(contig as usize, spans)?;
+        let (at_start, shifted) = shift_spans(spans);
+        Some(ContigKey::Keyed(CopyInput {
+            at_start,
+            spans: shifted,
+            at_end,
+            key,
+        }))
     }
 
     /// The complete input of a contig: its merged windows, whether each ends at the contig
     /// end, and their bases. `None` when they cannot be read, so the contig fails as before.
     fn contig_input(&self, windows: &super::ContigWindows) -> Option<ContigInput> {
         let (spans, at_end, _) = self.input_spans(windows, None)?;
-        self.read_input(windows.contig as usize, spans, at_end)
+        self.read_input(windows.contig as usize, &spans, at_end)
     }
 
     /// The merged windows of a contig, whether each ends at the contig end, within the window
@@ -947,17 +965,19 @@ impl EntryRequest<'_> {
     fn read_input(
         &self,
         contig: usize,
-        spans: Vec<Range<u64>>,
+        spans: &[Range<u64>],
         at_end: Vec<bool>,
     ) -> Option<ContigInput> {
         let mut bases = Vec::with_capacity(spans.len());
-        for span in &spans {
+        for span in spans {
             let mut read = Vec::new();
             self.packed.read(contig, span.clone(), &mut read).ok()?;
             bases.push(read);
         }
+        let (at_start, shifted) = shift_spans(spans);
         Some(ContigInput {
-            spans,
+            at_start,
+            spans: shifted,
             at_end,
             bases,
             copied: None,
@@ -1038,6 +1058,13 @@ impl EntryRequest<'_> {
         }
         Interval::total_length(&Interval::union(covered)) < required
     }
+}
+
+/// Shifts `spans` to start at zero and reports whether the first starts at contig base zero.
+fn shift_spans(spans: &[Range<u64>]) -> (bool, Vec<Range<u64>>) {
+    let base = spans.first().map_or(0, |s| s.start);
+    let shifted = spans.iter().map(|s| s.start - base..s.end - base).collect();
+    (base == 0, shifted)
 }
 
 /// The collection of the fragments of a contig or an entry under `config`.

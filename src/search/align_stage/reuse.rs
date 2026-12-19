@@ -14,11 +14,12 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The complete input that aligning one contig depends on within a search: merged window spans,
-/// whether each ends at the contig end, and the bases as read, ambiguity bytes included; a keyed
-/// input holds no bases but the cluster reference bases that fix them.
+/// The complete input that aligning one contig depends on within a search: merged window spans
+/// shifted to start at zero, whether the first starts at zero, whether each ends at the contig
+/// end, and the bases as read; a keyed input holds no bases but the reference copies instead.
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(super) struct ContigInput {
+    pub at_start: bool,
     pub spans: Vec<Range<u64>>,
     pub at_end: Vec<bool>,
     pub bases: Vec<Vec<u8>>,
@@ -29,6 +30,7 @@ impl ContigInput {
     /// The input that a copy key fixes, without its bases: it equals only inputs of equal keys.
     pub fn keyed(copy: CopyInput) -> Self {
         Self {
+            at_start: copy.at_start,
             spans: copy.spans,
             at_end: copy.at_end,
             bases: Vec::new(),
@@ -36,9 +38,11 @@ impl ContigInput {
         }
     }
 
-    /// The bases read for `span`, when it is one of the spans and its bases are held.
-    pub fn bases_of(&self, span: &Range<u64>) -> Option<&[u8]> {
-        let at = self.spans.iter().position(|known| known == span)?;
+    /// The bases read for `span` (contig coordinates) when shifted by `base` it matches a kept
+    /// window and its bases are held.
+    pub fn bases_of(&self, span: &Range<u64>, base: u64) -> Option<&[u8]> {
+        let rel = span.start.checked_sub(base)?..span.end.checked_sub(base)?;
+        let at = self.spans.iter().position(|known| *known == rel)?;
         self.bases.get(at).map(Vec::as_slice)
     }
 
@@ -67,10 +71,12 @@ fn class_bytes(input: &ContigInput) -> usize {
     CLASS_BYTES + input.bytes()
 }
 
-/// What fixes the input of a contig without its bases: its merged window spans, whether each
-/// ends at the contig end, and the cluster reference bases each window copies.
+/// What fixes the input of a contig without its bases: its merged window spans shifted to start
+/// at zero, whether the first starts at zero, whether each ends at the contig end, and the
+/// cluster reference bases each window copies.
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(super) struct CopyInput {
+    pub at_start: bool,
     pub spans: Vec<Range<u64>>,
     pub at_end: Vec<bool>,
     pub key: ExactKey,
@@ -93,6 +99,7 @@ impl CopyInput {
 /// aligning and the bytes its fragments needed.
 #[derive(Debug)]
 pub(super) struct Reused {
+    pub base: u64,
     pub prepare_work: AlignWork,
     pub reach: Option<Vec<Interval>>,
     pub prepared_bytes: usize,
@@ -113,11 +120,17 @@ impl Reused {
         ARC_BYTES + size_of::<Self>() + reach + fragments + spare * size_of::<Fragment>()
     }
 
-    /// The fragments on contig `contig` of the entry that takes them.
-    pub fn fragments_on(&self, contig: u32) -> Vec<Fragment> {
+    /// The fragments on contig `contig` shifted from the leader's window start to `base`.
+    pub fn fragments_on(&self, contig: u32, base: u64) -> Vec<Fragment> {
         let mut fragments = self.fragments.clone();
         for fragment in &mut fragments {
             fragment.contig_index = contig;
+            if base != self.base {
+                let interval = fragment.alignment.contig_interval;
+                let start = interval.start - self.base + base;
+                let end = interval.end - self.base + base;
+                fragment.alignment.contig_interval = Interval { start, end };
+            }
         }
         fragments
     }
@@ -358,6 +371,7 @@ impl ExactReuse {
         let claim = Claim {
             input: Some(input),
             kind,
+            base: 0,
             empty: None,
             length: None,
         };
@@ -411,6 +425,7 @@ fn capacity_bytes<T>(items: &Vec<T>) -> usize {
 pub(super) struct Claim<'r> {
     pub input: Option<Arc<ContigInput>>,
     pub kind: ClaimKind<'r>,
+    pub base: u64,
     pub empty: Option<Vec<(Range<u64>, usize)>>,
     pub length: Option<u64>,
 }
@@ -421,6 +436,7 @@ impl Claim<'_> {
         Self {
             input: None,
             kind: ClaimKind::Own,
+            base: 0,
             empty: None,
             length: None,
         }
@@ -487,8 +503,9 @@ mod tests {
     use super::*;
 
     fn input(bases: &[u8]) -> ContigInput {
-        let span = 10..10 + bases.len() as u64;
+        let span = 0..bases.len() as u64;
         ContigInput {
+            at_start: false,
             spans: vec![span],
             at_end: vec![false],
             bases: vec![bases.to_vec()],
@@ -498,6 +515,7 @@ mod tests {
 
     fn reused() -> Reused {
         Reused {
+            base: 10,
             prepare_work: AlignWork::default(),
             reach: None,
             prepared_bytes: 0,
@@ -547,7 +565,8 @@ mod tests {
     /// A copy key of its own for each `cluster`.
     fn copy(cluster: u64) -> CopyInput {
         CopyInput {
-            spans: std::iter::once(10..14).collect(),
+            at_start: false,
+            spans: std::iter::once(0..4).collect(),
             at_end: vec![false],
             key: ExactKey {
                 cluster,
