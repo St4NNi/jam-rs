@@ -10,7 +10,7 @@ use crate::index::ExactKey;
 use hashbrown::HashTable;
 use std::hash::BuildHasher;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 /// Shard count for `ExactReuse` tables, keeping concurrent threads off the same lock.
@@ -201,8 +201,14 @@ pub(crate) struct ExactReuse {
     has_copies: AtomicBool,
     /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
     empties: Box<[RwLock<HashTable<EmptyEntry>>]>,
+    /// Whether any span has been cached in `empties`, skipping lock probes when empty.
+    has_empties: AtomicBool,
     /// Sharded reference-tile anchor indices for O(log H) single-tile empty proofs.
     tiles: Box<[RwLock<HashTable<TileEntry>>]>,
+    /// Whether any tile index has been cached in `tiles`, skipping lock probes when empty.
+    has_tiles: AtomicBool,
+    /// Fixed-size lock-free miss counter sketch gating full-tile scans to genuinely hot tiles.
+    tile_touches: Box<[AtomicU8; TILE_SKETCH]>,
     /// Byte cap for `tiles`, accounted inside `held <= budget`.
     tile_budget: usize,
     /// Bytes currently held by `tiles`.
@@ -255,6 +261,10 @@ struct TileEntry {
 const TILE_OVERHEAD: usize = 5 * (size_of::<TileEntry>() + 1);
 /// Largest byte share of `ExactReuse` spent on cached reference-tile anchor indices.
 const MAX_TILE_BYTES: usize = 16 << 20;
+/// Slots in the fixed 8 KiB lock-free hot-tile miss counter sketch (power of two).
+const TILE_SKETCH: usize = 8_192;
+/// Miss count required before scanning and caching all 32 KiB of `Rep(t)` into `TileAnchors`.
+const TILE_HOT_THRESHOLD: u8 = 4;
 
 /// How often claims led, hit a done class, found a class being aligned, or went their own way
 /// as the budget was spent.
@@ -279,12 +289,19 @@ impl ReuseCounts {
 impl ExactReuse {
     /// Reuse within `budget` bytes of kept inputs and fragments.
     pub(crate) fn new(budget: usize) -> Self {
+        let touches: Box<[AtomicU8]> = (0..TILE_SKETCH).map(|_| AtomicU8::new(0)).collect();
+        let tile_touches: Box<[AtomicU8; TILE_SKETCH]> = touches
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed tile sketch size"));
         Self {
             classes: (0..SHARDS).map(|_| RwLock::default()).collect(),
             copies: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             has_copies: AtomicBool::new(false),
             empties: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            has_empties: AtomicBool::new(false),
             tiles: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            has_tiles: AtomicBool::new(false),
+            tile_touches,
             tile_budget: (budget / 4).min(MAX_TILE_BYTES),
             tile_held: AtomicUsize::new(0),
             budget,
@@ -414,6 +431,7 @@ impl ExactReuse {
             let empties = std::mem::take(&mut *write_lock(shard));
             self.free(empties.len() * EMPTY_BYTES);
         }
+        self.has_empties.store(false, Ordering::Relaxed);
         for shard in &self.tiles {
             let tiles = std::mem::take(&mut *write_lock(shard));
             let freed: usize = tiles
@@ -425,10 +443,14 @@ impl ExactReuse {
                 self.free(freed);
             }
         }
+        self.has_tiles.store(false, Ordering::Relaxed);
+        for slot in self.tile_touches.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
-    /// empty via the cached `TileAnchors` index, lazily scanning `Rep(t)` through `load` once.
+    /// empty via the cached `TileAnchors` index, gating `load` until `TILE_HOT_THRESHOLD` misses.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prove_tile_empty(
         &self,
@@ -444,7 +466,7 @@ impl ExactReuse {
         let shard = &self.tiles[shard_of(hash)];
         let has_low = query.low.is_some();
         let (dense, examined) = (config.max_dense_bytes, config.max_examined);
-        {
+        if self.has_tiles.load(Ordering::Acquire) {
             let table = read_lock(shard);
             if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
                 return entry.anchors.prove_empty(
@@ -458,6 +480,21 @@ impl ExactReuse {
             }
         }
         if self.tile_held.load(Ordering::Relaxed) >= self.tile_budget {
+            return None;
+        }
+        // Only decode and scan all 32 KiB of Rep(t) once repeated misses prove the tile hot.
+        let slot = &self.tile_touches[(hash as usize) & (TILE_SKETCH - 1)];
+        let seen = slot.load(Ordering::Relaxed);
+        let touches = if seen >= TILE_HOT_THRESHOLD {
+            seen
+        } else {
+            slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_add(1))
+            })
+            .unwrap_or(TILE_HOT_THRESHOLD)
+            .saturating_add(1)
+        };
+        if touches < TILE_HOT_THRESHOLD {
             return None;
         }
         let (loaded_cluster, _, tile_bases, packed) = load()?;
@@ -478,12 +515,16 @@ impl ExactReuse {
                 anchors,
             };
             table.insert_unique(hash, entry, |e| e.hash);
+            self.has_tiles.store(true, Ordering::Release);
         }
         proved
     }
 
     /// Cached anchor count for a copied cluster span previously proven empty.
     pub(super) fn empty_anchors(&self, span: CopySpan) -> Option<usize> {
+        if !self.has_empties.load(Ordering::Acquire) {
+            return None;
+        }
         let hash = hash_of(&span);
         let table = read_lock(&self.empties[shard_of(hash)]);
         table
@@ -495,9 +536,10 @@ impl ExactReuse {
     pub(super) fn cache_empty(&self, span: CopySpan, anchors: usize) -> bool {
         let hash = hash_of(&span);
         let shard = &self.empties[shard_of(hash)];
-        if read_lock(shard)
-            .find(hash, |entry| entry.span == span)
-            .is_some()
+        if self.has_empties.load(Ordering::Acquire)
+            && read_lock(shard)
+                .find(hash, |entry| entry.span == span)
+                .is_some()
         {
             return true;
         }
@@ -514,6 +556,7 @@ impl ExactReuse {
             anchors,
         };
         table.insert_unique(hash, entry, |entry| entry.hash);
+        self.has_empties.store(true, Ordering::Release);
         true
     }
 
@@ -1206,8 +1249,8 @@ mod tests {
         assert_eq!(reuse.empty_anchors(span(0)), None);
     }
 
-    /// Reference-tile anchor cache deduplicates loads, stays within `tile_budget`, and frees on
-    /// release.
+    /// Reference-tile anchor cache gates builds behind `TILE_HOT_THRESHOLD` touches, skips
+    /// `load` on sparse tiles, stays within `tile_budget`, and clears cache + sketch on release.
     #[test]
     fn tile_cache_bounded() {
         use crate::test_support::{random_bases, rng};
@@ -1225,13 +1268,30 @@ mod tests {
         let budget = 4 * 3 * one_bytes;
         let reuse = ExactReuse::new(budget);
         let loads = AtomicUsize::new(0);
+        // Sparse 1..3-touch tiles never call `load` and never allocate `TileAnchors`.
+        for tile_idx in 100..120usize {
+            for touch in 1..TILE_HOT_THRESHOLD {
+                let got =
+                    reuse.prove_tile_empty(1, tile_idx, &query, &config, 10..200, false, || {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Some((1, 1_024, 1_024, packed.clone()))
+                    });
+                assert_eq!(got, None, "tile {tile_idx} touch {touch}");
+            }
+        }
+        assert_eq!((reuse.tiles_len(), loads.load(Ordering::Relaxed)), (0, 0));
+        // Hot tiles build on the `TILE_HOT_THRESHOLD`-th miss up to `tile_budget` (3 tiles).
         for tile_idx in 0..8usize {
-            let got = reuse.prove_tile_empty(1, tile_idx, &query, &config, 10..200, false, || {
-                loads.fetch_add(1, Ordering::Relaxed);
-                Some((1, 1_024, 1_024, packed.clone()))
-            });
-            assert_eq!(got, (tile_idx < 3).then_some(0));
-            assert!(reuse.held_bytes() <= budget);
+            for touch in 1..=TILE_HOT_THRESHOLD {
+                let got =
+                    reuse.prove_tile_empty(1, tile_idx, &query, &config, 10..200, false, || {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Some((1, 1_024, 1_024, packed.clone()))
+                    });
+                let expect = (touch == TILE_HOT_THRESHOLD && tile_idx < 3).then_some(0);
+                assert_eq!(got, expect, "tile {tile_idx} touch {touch}");
+                assert!(reuse.held_bytes() <= budget);
+            }
         }
         assert_eq!(reuse.tiles_len(), 3);
         assert_eq!(loads.load(Ordering::Relaxed), 3);
@@ -1245,6 +1305,72 @@ mod tests {
         reuse.release();
         assert_eq!((reuse.tiles_len(), reuse.held_bytes()), (0, 0));
         assert_eq!(reuse.tile_held.load(Ordering::Relaxed), 0);
+        // Release also clears the touch sketch so a 1-touch tile after release does not load.
+        let after = reuse.prove_tile_empty(1, 0, &query, &config, 10..200, false, || {
+            panic!("released tile must require hot touches again")
+        });
+        assert_eq!(after, None);
+    }
+
+    /// Hot tiles populate `TileAnchors` after `TILE_HOT_THRESHOLD` touches, prove empty windows
+    /// with exact anchor counts on both strands, and decline windows that contain a query hit.
+    #[test]
+    fn hot_tile_strands() {
+        use crate::seeds::{base_code, reverse_complement};
+        use crate::test_support::{random_bases, rng};
+        let mut random = rng(0x407_711e);
+        let query_bases = random_bases(&mut random, 1_542);
+        let config = AlignStageConfig::default();
+        let query = PreparedQuery::new(&query_bases, false, &config).unwrap();
+        let mut tile = random_bases(&mut random, 4_096);
+        // Isolated 17-mer anchor on forward strand (empty window, non-zero anchor count).
+        tile[600..617].copy_from_slice(&query_bases[200..217]);
+        // Isolated 17-mer anchor on reverse strand.
+        let rc_anchor = reverse_complement(&query_bases[500..517]);
+        tile[1_800..1_817].copy_from_slice(&rc_anchor);
+        // Full query hit in upper half of the same tile must NOT be proven empty.
+        tile[2_200..2_200 + query_bases.len()].copy_from_slice(&query_bases);
+        let mut packed = vec![0u8; tile.len().div_ceil(4)];
+        for (i, &b) in tile.iter().enumerate() {
+            packed[i / 4] |= base_code(b).unwrap_or(0) << (2 * (i % 4));
+        }
+        let packed: Arc<[u8]> = Arc::from(packed);
+        let reuse = ExactReuse::new(1 << 20);
+        let loads = AtomicUsize::new(0);
+        for touch in 1..TILE_HOT_THRESHOLD {
+            let got = reuse.prove_tile_empty(9, 2, &query, &config, 400..1_200, false, || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Some((9, 4_096, tile.len(), packed.clone()))
+            });
+            assert_eq!(got, None, "cold touch {touch}");
+        }
+        assert_eq!((loads.load(Ordering::Relaxed), reuse.tiles_len()), (0, 0));
+        // 4th touch builds `TileAnchors` once and proves the forward window empty.
+        let fwd_expected = super::super::window::prove_bases(&tile[400..1_200], &query, &config);
+        let fwd = reuse.prove_tile_empty(9, 2, &query, &config, 400..1_200, false, || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            Some((9, 4_096, tile.len(), packed.clone()))
+        });
+        assert!(
+            fwd.is_some() && fwd == fwd_expected,
+            "{fwd:?} vs {fwd_expected:?}"
+        );
+        assert_eq!((loads.load(Ordering::Relaxed), reuse.tiles_len()), (1, 1));
+        // Reverse-strand empty window hits cached `TileAnchors` with exact parity and 0 loads.
+        let rev_bases = reverse_complement(&tile[1_500..2_100]);
+        let rev_expected = super::super::window::prove_bases(&rev_bases, &query, &config);
+        let rev = reuse.prove_tile_empty(9, 2, &query, &config, 1_500..2_100, true, || {
+            panic!("cached tile must not reload")
+        });
+        assert!(
+            rev.is_some() && rev == rev_expected,
+            "{rev:?} vs {rev_expected:?}"
+        );
+        // Window spanning the real query hit must return `None` on both strands.
+        let hit = reuse.prove_tile_empty(9, 2, &query, &config, 2_100..3_900, false, || {
+            panic!("cached tile must not reload")
+        });
+        assert_eq!(hit, None);
     }
 
     /// Concurrent sharded claims, fills and forgets stay strictly within budget and release clean.

@@ -937,11 +937,11 @@ fn shifted_cluster_parity() {
             assert_eq!(with.1, without.1, "{label} t={threads} proofs on vs off");
             assert_eq!(with.0, without.0, "{label} t={threads} proofs sum");
             assert_eq!(confirmed(&with.1), entries.len(), "{label} t={threads}");
-            // Single-tile exact and unique 1-SNP empty bystanders are proven empty without classes;
-            // on `low`, bystander 3 holds a real poly-T dense walk matching the query's poly-A run.
-            let max_leads = if label == "low" { 128 } else { 72 };
+            // Hot-tile `TileAnchors` activates after 3 cold misses per tile; once warm, shifted
+            // single-tile copies prove empty without classes (bystander 3 has a real poly-T walk).
+            let (max_leads, ratio) = if label == "low" { (160, 2) } else { (96, 3) };
             assert!(
-                with.2.leads <= max_leads && with.2.leads * 3 < without.2.leads,
+                with.2.leads <= max_leads && with.2.leads * ratio < without.2.leads,
                 "{label} t={threads} with={:?} without={:?}",
                 with.2,
                 without.2

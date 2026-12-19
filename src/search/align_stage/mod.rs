@@ -1108,8 +1108,8 @@ impl EntryRequest<'_> {
         Some(claims)
     }
 
-    /// Proves a copied reference span empty via cached `Rep(t)` tile anchors (single-tile spans)
-    /// or falls back to exact-span `ExactReuse::empties`.
+    /// Proves a copied reference span empty via exact-span `ExactReuse::empties` first, then
+    /// hot-tile cached `Rep(t)` `TileAnchors` for shifted single-tile spans.
     fn prove_copy(
         &self,
         contig: usize,
@@ -1117,6 +1117,9 @@ impl EntryRequest<'_> {
         reuse: &ExactReuse,
         tile_width: Option<(u64, u64)>,
     ) -> Option<usize> {
+        if let Some(anchors) = reuse.empty_anchors(span) {
+            return Some(anchors);
+        }
         let len = span.end.saturating_sub(span.start);
         if !window::proofs_disabled()
             && len >= u64::from(self.config.anchors.a)
@@ -1150,7 +1153,7 @@ impl EntryRequest<'_> {
                 }
             }
         }
-        reuse.empty_anchors(span)
+        None
     }
 
     /// Reads one window into reusable scratch, proves emptiness before touching `ExactReuse`, and
