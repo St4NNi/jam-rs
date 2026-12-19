@@ -305,41 +305,53 @@ fn encode<M: Members + ?Sized>(
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
     let mut drafts: Vec<Draft> = Vec::with_capacity(count);
-    let mut stash_left = STASH_CAP;
-    let step = if form == Form::Slots {
-        SLOT_BATCH
+    let stash_left = AtomicUsize::new(STASH_CAP);
+    let mut step = BATCH;
+    let least = u64::from(options.min_novel);
+    let edit_factor = if form == Form::Slots && options.min_novel < u32::MAX && count >= 32 {
+        20u64
     } else {
-        BATCH
+        8u64
     };
-    for first in (0..count).step_by(step) {
+    let mut first = 0usize;
+    while first < count {
+        let end = (first + step).min(count);
         let mapper = Mapper {
             reference: &reference,
             seeder,
             tile,
+            edit_factor,
         };
-        let mapped = (first..(first + step).min(count))
+        let mapped = (first..end)
             .into_par_iter()
             .map_init(
                 || SeedScratch::new(seeder.scheme()),
                 |scratch, at| {
                     members.with_member(at, |contigs| {
-                        mapper.member(contigs, at as u32 + 1, form, scratch)
+                        mapper.member(contigs, at as u32 + 1, form, least, &stash_left, scratch)
                     })
                 },
             )
             .collect::<Result<Vec<_>, _>>()?;
         let mut fresh = Reference::after(&reference);
         for mut draft in mapped {
-            draft.add_novel(
-                &mut fresh,
-                seeder,
-                tile,
-                options.min_novel.into(),
-                &mut stash_left,
-            )?;
+            if !draft.pending_gaps.is_empty() {
+                draft.add_novel(&mut fresh, seeder, tile, least, edit_factor, &stash_left)?;
+            }
             drafts.push(draft);
         }
-        reference.absorb(fresh)?;
+        let added = fresh.length();
+        if added > 0 {
+            reference.absorb(fresh)?;
+        }
+        first = end;
+        if form == Form::Slots {
+            step = if added < 8_192 {
+                (step * 2).min(SLOT_BATCH)
+            } else {
+                BATCH
+            };
+        }
     }
     prune_lone(&mut drafts, &mut reference, rep_bases, tile);
     // Drop mapping indices before slice and tile encoding to keep peak build RAM low.
@@ -2925,6 +2937,8 @@ struct Draft {
     codes: Vec<u8>,
     seeds: Vec<Vec<Kmer>>,
     pieces: Vec<Drafted>,
+    /// Unmapped gaps >= `min_novel` computed in parallel, awaiting `add_novel`.
+    pending_gaps: Vec<(usize, Range<u64>)>,
     /// Unmapped literal spans with their codes stashed in Pass A, avoiding a Pass B disk reread.
     stashed: Option<Vec<(Range<u64>, Vec<u8>)>>,
 }
@@ -2938,6 +2952,40 @@ struct MemberStats {
 }
 
 impl Draft {
+    /// Stashes unmapped literal spans while within the shared RAM budget, then drops `codes`/`seeds`.
+    fn stash_unmapped(&mut self, stash_left: &AtomicUsize) {
+        let kept_spans: Vec<Range<u64>> = self
+            .pieces
+            .iter()
+            .filter(|piece| !piece.literal)
+            .map(|piece| piece.entry_span(&self.table))
+            .collect();
+        let unmapped = literal_spans(kept_spans, self.table.bases());
+        let unmapped_bytes: usize = unmapped.iter().map(|&(_, len)| len as usize).sum();
+        let took = if unmapped_bytes == 0 {
+            true
+        } else {
+            stash_left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(unmapped_bytes)
+                })
+                .is_ok()
+        };
+        if took {
+            let chunks = unmapped
+                .into_iter()
+                .map(|(start, len)| {
+                    (
+                        start..start + len,
+                        self.codes[start as usize..(start + len) as usize].to_vec(),
+                    )
+                })
+                .collect();
+            self.stashed = Some(chunks);
+        }
+        (self.codes, self.seeds) = (Vec::new(), Vec::new());
+    }
+
     /// Maps the unmapped stretches of the member onto the new bases of its batch so far, then
     /// adds the stretches still unmapped to them as exact pieces, so later members copy them.
     fn add_novel(
@@ -2946,10 +2994,11 @@ impl Draft {
         seeder: &Seeder,
         tile: u64,
         least: u64,
-        stash_left: &mut usize,
+        edit_factor: u64,
+        stash_left: &AtomicUsize,
     ) -> Result<(), IndexError> {
         let mut novel = Vec::new();
-        for (contig, gap) in self.gaps(least) {
+        for (contig, gap) in std::mem::take(&mut self.pending_gaps) {
             let range = self.table.contig_range(contig)?;
             let (start, length) = (range.start, range.end - range.start);
             let codes = &self.codes[(start + gap.start) as usize..(start + gap.end) as usize];
@@ -2957,6 +3006,7 @@ impl Draft {
                 reference: &*fresh,
                 seeder,
                 tile,
+                edit_factor,
             };
             let found = match fresh.length() {
                 0 => Vec::new(),
@@ -2976,6 +3026,7 @@ impl Draft {
                 novel.push((contig, covered..gap.end));
             }
         }
+        let mut added = false;
         for (contig, stretch) in novel {
             if stretch.end - stretch.start < least {
                 continue;
@@ -2986,35 +3037,16 @@ impl Draft {
                 &self.codes[(start + stretch.start) as usize..(start + stretch.end) as usize];
             let seeds = seeds_within(&self.seeds[contig], &stretch, fresh.k);
             let at = fresh.append(codes, &seeds)?;
+            added = true;
             for mut piece in exact_pieces(at, stretch, tile, true, true) {
                 piece.place(self.member, contig, 0, length);
                 self.pieces.push(piece);
             }
         }
-        fresh.orient();
-        // Stash remaining unmapped literal codes while within budget to skip Pass B rereads.
-        let kept_spans: Vec<Range<u64>> = self
-            .pieces
-            .iter()
-            .filter(|piece| !piece.literal)
-            .map(|piece| piece.entry_span(&self.table))
-            .collect();
-        let unmapped = literal_spans(kept_spans, self.table.bases());
-        let unmapped_bytes: usize = unmapped.iter().map(|&(_, len)| len as usize).sum();
-        if unmapped_bytes <= *stash_left {
-            *stash_left -= unmapped_bytes;
-            let chunks = unmapped
-                .into_iter()
-                .map(|(start, len)| {
-                    (
-                        start..start + len,
-                        self.codes[start as usize..(start + len) as usize].to_vec(),
-                    )
-                })
-                .collect();
-            self.stashed = Some(chunks);
+        if added {
+            fresh.orient();
         }
-        (self.codes, self.seeds) = (Vec::new(), Vec::new());
+        self.stash_unmapped(stash_left);
         Ok(())
     }
 
@@ -3630,6 +3662,7 @@ struct Mapper<'a> {
     reference: &'a Reference,
     seeder: &'a Seeder,
     tile: u64,
+    edit_factor: u64,
 }
 
 impl Mapper<'_> {
@@ -3640,6 +3673,8 @@ impl Mapper<'_> {
         contigs: EntryContigs<'_>,
         member: u32,
         form: Form,
+        least: u64,
+        stash_left: &AtomicUsize,
         scratch: &mut SeedScratch,
     ) -> Result<Draft, IndexError> {
         let (shape, table, codes) = describe_codes(form, contigs)?;
@@ -3658,7 +3693,7 @@ impl Mapper<'_> {
             }
             seeds.push(found);
         }
-        Ok(Draft {
+        let mut draft = Draft {
             member,
             placement: Placement::default(),
             shape,
@@ -3666,8 +3701,14 @@ impl Mapper<'_> {
             codes,
             seeds,
             pieces,
+            pending_gaps: Vec::new(),
             stashed: None,
-        })
+        };
+        draft.pending_gaps = draft.gaps(least);
+        if draft.pending_gaps.is_empty() {
+            draft.stash_unmapped(stash_left);
+        }
+        Ok(draft)
     }
 
     /// The pieces of member bases with codes `codes` and seeds `seeds`, at offsets within them.
@@ -3675,7 +3716,13 @@ impl Mapper<'_> {
         let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
         for segment in build_segments(self.reference, codes, &anchors) {
-            pieces.extend(cut_segment(self.reference, segment, self.tile, codes));
+            pieces.extend(cut_segment(
+                self.reference,
+                segment,
+                self.tile,
+                self.edit_factor,
+                codes,
+            ));
         }
         if let Some(copies) = &self.reference.copies {
             self.rescue(copies, seeds, codes, &mut pieces);
@@ -3735,15 +3782,22 @@ impl Mapper<'_> {
             let member = anchors[next].member;
             let same = next + anchors[next..].partition_point(|anchor| anchor.member == member);
             let mut best: Option<(u64, Vec<Drafted>)> = None;
+            let max_gain = (window.len() as u64 - covered) / 4;
             for index in next..same {
                 let segment = extend_anchor(self.reference, window, &anchors, index, covered);
                 // A failed extension still scans past its end, so each costs a short piece.
                 let spent = segment.member.end - segment.member.start + MIN_PIECE;
                 budget = budget.saturating_sub(spent);
-                let cut = cut_segment(self.reference, segment, self.tile, window);
+                let exact_full = segment.changes.is_empty()
+                    && segment.member.start == covered
+                    && segment.member.end == window.len() as u64;
+                let cut = cut_segment(self.reference, segment, self.tile, self.edit_factor, window);
                 let gain = rescue_gain(&cut, covered, tiles, self.tile);
                 if gain > best.as_ref().map_or(0, |best| best.0) {
                     best = Some((gain, cut));
+                }
+                if (exact_full && gain + 8 >= max_gain) || budget == 0 {
+                    break;
                 }
             }
             let Some((_, cut)) = best else {
@@ -3885,13 +3939,21 @@ fn extend_anchor(
         match bridge(anchors, index, end_member, end_rep, anchor.reverse) {
             Some(next) => {
                 let target = anchors[next];
-                bridge_gap(
+                if !bridge_gap(
                     oriented,
                     codes,
                     (end_member, end_rep),
                     (target.member, target.rep),
                     &mut changes,
-                );
+                ) {
+                    let start = anchor.member - left;
+                    return Segment {
+                        member: start..end_member,
+                        rep: anchor.rep - left..end_rep,
+                        reverse: anchor.reverse,
+                        changes,
+                    };
+                }
                 (member, rep, index) = (target.member, target.rep, next);
             }
             None => {
@@ -3993,14 +4055,15 @@ fn bridge(anchors: &[Anchor], index: usize, member: u64, rep: u64, reverse: bool
 }
 
 /// Adds the changes that turn reference bases `from.1..to.1` into member bases `from.0..to.0`:
-/// matches kept on both diagonals, substitutions, then one indel.
+/// matches kept on both diagonals, substitutions, then one indel. Returns `false` if the inner
+/// gap is frame-shifted (>25% mismatches over >=32 bp), leaving `changes` unchanged.
 fn bridge_gap(
     oriented: &[u8],
     codes: &[u8],
     from: (u64, u64),
     to: (u64, u64),
     changes: &mut Vec<Change>,
-) {
+) -> bool {
     let (member, rep) = ((to.0 - from.0) as usize, (to.1 - from.1) as usize);
     let (m, r) = (from.0 as usize, from.1 as usize);
     let common = member.min(rep);
@@ -4012,6 +4075,7 @@ fn bridge_gap(
         .count();
     let (inner_member, inner_rep) = (member - prefix - suffix, rep - prefix - suffix);
     let paired = inner_member.min(inner_rep);
+    let mark = changes.len();
     for at in prefix..prefix + paired {
         if codes[m + at] != oriented[r + at] {
             changes.push(Change {
@@ -4019,6 +4083,10 @@ fn bridge_gap(
                 kind: ChangeKind::Snp(codes[m + at]),
             });
         }
+    }
+    if paired >= 32 && (changes.len() - mark) * 4 > paired {
+        changes.truncate(mark);
+        return false;
     }
     let at = (r + prefix + paired) as u64;
     if inner_rep > paired {
@@ -4033,11 +4101,18 @@ fn bridge_gap(
             kind: ChangeKind::Ins(inserted),
         });
     }
+    true
 }
 
 /// Cuts a segment at the reference tile boundaries into pieces with block-local scripts. Each
 /// piece is rebuilt and compared in debug builds; one that costs too much stays literal.
-fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]) -> Vec<Drafted> {
+fn cut_segment(
+    reference: &Reference,
+    segment: Segment,
+    tile: u64,
+    edit_factor: u64,
+    _codes: &[u8],
+) -> Vec<Drafted> {
     let Segment {
         member,
         rep,
@@ -4136,7 +4211,9 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]
         };
         #[cfg(not(debug_assertions))]
         let exact = true;
-        let costly = drafted.weight() as u64 * 4 > member_bases;
+        let edit_bytes = drafted.weight().saturating_sub(8) as u64;
+        let costly =
+            drafted.weight() as u64 * 4 > member_bases || edit_bytes * edit_factor > member_bases;
         drafted.literal = !exact || costly || member_bases < MIN_PIECE;
         if member_bases > 0 {
             pieces.push(drafted);

@@ -569,10 +569,9 @@ const MIXED_RECORD_BYTES: u64 = 32;
 const PACK_SHARE: (u64, u64) = (19, 20);
 /// Bytes of the contig tables of pieces that the encodes keep in memory at most.
 const TABLE_BYTES: u64 = 256 << 20;
-/// Slots whose pieces share one delta slice. Strains of one routed group repeat most edits,
-/// which zstd shares within a slice: 24 stores 3% fewer bytes than 16 at a cold read that
-/// still costs less than the slices of the postcard layout did.
-const SLOT_GROUP: u32 = 24;
+/// Slots whose pieces share one delta slice. Larger groups on 32k-slot packs cut slice count
+/// and let zstd share recurring edits while keeping decoded slices small and fast.
+const SLOT_GROUP: u32 = 48;
 
 /// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
 struct KeptPack {
