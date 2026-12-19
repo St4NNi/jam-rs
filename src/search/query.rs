@@ -1932,6 +1932,80 @@ mod tests {
         });
     }
 
+    /// Parallel rolling chunk extraction, sorting, and KeyBits sparse Pass 2 match single-query
+    /// lookups exactly across multi-chunk linear/circular queries, N-runs, and multiple shards.
+    #[test]
+    fn batch_rolling_parity() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut draws = rng(0xb47c);
+        let mut long = random_bases(&mut draws, SCAN_CHUNK + 4_500);
+        long[SCAN_CHUNK - 10..SCAN_CHUNK + 10].make_ascii_lowercase();
+        long[SCAN_CHUNK + 100] = b'N';
+        let other = random_bases(&mut draws, 4_000);
+        let scheme = SeedScheme::for_window(25, 90);
+        let shard_a = shard_with_scheme(dirs[0].path(), &[vec![long[..20_000].to_vec()]], scheme);
+        let shard_b = shard_with_scheme(
+            dirs[1].path(),
+            &[vec![long[SCAN_CHUNK - 1_000..].to_vec(), other.clone()]],
+            scheme,
+        );
+        let files = [shard_a.seed_file(), shard_b.seed_file()];
+        let seeder = Seeder::new(scheme).unwrap();
+        let queries = [
+            (&long[..], false),
+            (&long[..], true),
+            (&other[..], false),
+            (&other[..], true),
+        ];
+        let sampled = LookupPlan {
+            sampled: 500,
+            starts: (other.len() - 24) as u64,
+            ..LookupPlan::full(0)
+        };
+        let plan = |query: &[u8], circular: bool| {
+            if query.len() > SCAN_CHUNK {
+                Some(LookupPlan::full(0))
+            } else if circular {
+                Some(LookupPlan::full(1))
+            } else {
+                Some(sampled)
+            }
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let full = batch_lookups(&seeder, &files, &queries, plan, u64::MAX)
+                .unwrap()
+                .unwrap();
+            let tight = 24 << 20;
+            let sparse = batch_lookups(&seeder, &files, &queries, plan, tight)
+                .unwrap()
+                .unwrap();
+            assert!(full[0].retained && !sparse[0].retained);
+            for shard in 0..2 {
+                assert_eq!(full[shard].held, sparse[shard].held);
+                assert!(!full[shard].held.is_empty());
+                for (id, &(query, circular)) in queries.iter().enumerate() {
+                    let plan = plan(query, circular).unwrap();
+                    let (mut expected, exact, made, _) = QueryKmers::all_lookups_filtered(
+                        &seeder,
+                        query,
+                        circular,
+                        (&plan, LookupFilter::None),
+                    );
+                    super::super::sketch_stage::keep_found(files[shard], &mut expected).unwrap();
+                    for run in [&full[shard], &sparse[shard]] {
+                        let got = run.queries[id].as_ref().unwrap();
+                        assert_eq!((got.exact, got.made), (exact, made), "shard {shard} q {id}");
+                        assert!(got.kept == expected, "shard {shard} q {id}");
+                    }
+                }
+            }
+        });
+    }
+
     #[test]
     fn emitted_lookups_match() {
         let mut draws = rng(0x10_0c);
