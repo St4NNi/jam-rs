@@ -372,6 +372,11 @@ impl SetBlocks {
         Some(block)
     }
 
+    /// The logical bytes of `block`.
+    pub(crate) fn logical(&self, block: usize) -> u64 {
+        u64::from(self.rows[block].logical)
+    }
+
     /// The stored bytes of `block` in its section.
     pub(crate) fn stored(&self, block: usize) -> Range<u64> {
         let start = block

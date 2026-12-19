@@ -130,6 +130,12 @@ thread_local! {
 
 /// Decoded zstd color blocks a thread keeps for its next color set reads.
 const CACHED_BLOCKS: usize = 16;
+/// Logical bytes of the posting blocks that one window of a remote locator read fetches and
+/// holds besides the kept ones. Tests lower it to cross windows.
+#[cfg(not(test))]
+const POSTING_WINDOW: u64 = 16 << 20;
+#[cfg(test)]
+const POSTING_WINDOW: u64 = 40 << 10;
 /// The most bytes of decoded posting blocks that the seeds files without a limit of their own
 /// keep together: an eighth of the free RAM up to this. Stage 2 reads postings in hash order,
 /// so a block must stay to be read again.
@@ -1923,7 +1929,7 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_locators(buckets, true, visit)
+        self.read_locators(buckets, None, true, visit)
     }
 
     /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
@@ -1933,18 +1939,31 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_locators(buckets, false, visit)
+        self.read_locators(buckets, None, false, visit)
+    }
+
+    /// Like `read_locator_buckets_prehinted`, where a remote file reads only the posting blocks
+    /// that the seeds at `places`, as (bucket, place) ascending by bucket, name.
+    #[allow(dead_code, reason = "for sparse lookups of stage 2")]
+    pub(crate) fn read_locator_places(
+        &self,
+        buckets: &[u32],
+        places: &[(u32, u32)],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_locators(buckets, Some(places), false, visit)
     }
 
     fn read_locators(
         &self,
         buckets: &[u32],
+        places: Option<&[(u32, u32)]>,
         hint: bool,
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
         let tier = (MAIN_LOCATORS, table, &self.locator_pages, "locator");
-        self.read_tier(tier, buckets, hint, visit)?;
+        self.read_tier(tier, (buckets, places), hint, visit)?;
         if !buckets.is_empty() {
             self.finish_locators(false);
         }
@@ -1952,12 +1971,12 @@ impl SeedFile {
     }
 
     /// Reads the locator buckets `buckets` of the tier in section `index` and lends each to
-    /// `visit` with the posting table. From remote files the posting blocks that the buckets
-    /// name come first, in one batch, so that no named seed waits on a request of its own.
+    /// `visit` with the posting table. From remote files the posting blocks that the seeds at
+    /// `places`, else all seeds, name come first, in batches, so no seed waits on its own read.
     fn read_tier(
         &self,
         (index, table, check, what): (usize, &PartTable, &VerifiedSection, &str),
-        buckets: &[u32],
+        (buckets, places): (&[u32], Option<&[(u32, u32)]>),
         hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
@@ -1989,22 +2008,54 @@ impl SeedFile {
                 },
             );
         }
-        let (mut copies, mut ids) = (Vec::new(), Vec::new());
+        // Each bucket, copied, with the posting blocks that its wanted seeds name.
+        let (blocks, mut ids) = (&self.posting_blocks, Vec::new());
+        let mut copies: Vec<(usize, Vec<u8>, Vec<usize>)> = Vec::new();
         self.read_checked_ranges(section, check, &ranges, view, what, hint, |at, bytes| {
+            ids.clear();
             LocatorBucket::lend_with(bytes, None, |bucket| {
-                bucket.named_ids(&mut ids);
+                let Some(places) = places else {
+                    bucket.named_ids(&mut ids);
+                    return Ok(());
+                };
+                let from = places.partition_point(|&(wanted, _)| wanted < buckets[at]);
+                let wanted = places[from..]
+                    .iter()
+                    .take_while(|&&(of, _)| of == buckets[at]);
+                ids.extend(wanted.filter_map(|&(_, place)| bucket.named_id(place)));
                 Ok(())
             })?;
-            copies.push((at, bytes.to_vec()));
+            let mut named: Vec<usize> = ids.iter().filter_map(|&id| blocks.block_of(id)).collect();
+            named.sort_unstable();
+            named.dedup();
+            copies.push((at, bytes.to_vec(), named));
             Ok(())
         })?;
-        let postings = FilePostings {
-            file: self,
-            held: self.fetch_postings(&cache, &ids)?,
-            cache,
-        };
-        for (at, bytes) in copies {
-            LocatorBucket::lend_with(&bytes, Some(&postings), |bucket| visit(buckets[at], bucket))?;
+        // Runs of buckets whose blocks that no read keeps fit one window are read together.
+        let (mut window, mut first, mut pending) = (crate::FastSet::default(), 0, 0);
+        for next in 0..=copies.len() {
+            let named = copies.get(next).map_or(&[][..], |copy| &copy.2);
+            let fresh = |window: &crate::FastSet<usize>| -> u64 {
+                let fresh = named.iter().filter(|&&block| !window.contains(&block));
+                let fresh = fresh.filter(|&&block| cache.blocks[block].get().is_none());
+                fresh.map(|&block| blocks.logical(block)).sum()
+            };
+            if next == copies.len() || (next > first && pending + fresh(&window) > POSTING_WINDOW) {
+                let mut wanted: Vec<usize> = window.drain().collect();
+                wanted.sort_unstable();
+                let postings = FilePostings {
+                    file: self,
+                    held: self.fetch_postings(&cache, &wanted)?,
+                    cache: Arc::clone(&cache),
+                };
+                for (at, bytes, _) in &copies[first..next] {
+                    let source = Some(&postings as &dyn PostingSource);
+                    LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[*at], bucket))?;
+                }
+                (first, pending) = (next, 0);
+            }
+            pending += fresh(&window);
+            window.extend(named);
         }
         Ok(())
     }
@@ -2016,7 +2067,7 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_overflow_locators(buckets, true, visit)
+        self.read_overflow_locators(buckets, None, true, visit)
     }
 
     /// Like `read_overflow_locator_buckets`, skipping duplicate per-chunk `will_need_ranges`
@@ -2026,12 +2077,24 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_overflow_locators(buckets, false, visit)
+        self.read_overflow_locators(buckets, None, false, visit)
+    }
+
+    /// `read_locator_places` of the overflow tier.
+    #[allow(dead_code, reason = "for sparse lookups of stage 2")]
+    pub(crate) fn read_overflow_places(
+        &self,
+        buckets: &[u32],
+        places: &[(u32, u32)],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_overflow_locators(buckets, Some(places), false, visit)
     }
 
     fn read_overflow_locators(
         &self,
         buckets: &[u32],
+        places: Option<&[(u32, u32)]>,
         hint: bool,
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
@@ -2048,7 +2111,7 @@ impl SeedFile {
         let check = &self.overflow_locator_pages;
         self.read_tier(
             (OVERFLOW_LOCATORS, table, check, "overflow locator"),
-            buckets,
+            (buckets, places),
             hint,
             visit,
         )?;
@@ -2064,18 +2127,17 @@ impl SeedFile {
         (self.posting_blocks.len() > 0).then_some(postings as &dyn PostingSource)
     }
 
-    /// Reads the posting blocks of `ids` that `cache` lacks, in one batch, and returns those
-    /// that its room cannot keep, by block.
+    /// Reads the posting blocks `wanted` (ascending) that `cache` lacks, in one batch, and
+    /// returns those that its room cannot keep, by block.
     fn fetch_postings(
         &self,
         cache: &PostingCache,
-        ids: &[u32],
+        wanted: &[usize],
     ) -> Result<Vec<(usize, SetBlock)>, IndexError> {
         let blocks = &self.posting_blocks;
-        let mut wanted: Vec<usize> = ids.iter().filter_map(|&id| blocks.block_of(id)).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        wanted.retain(|&block| cache.blocks[block].get().is_none());
+        let wanted: Vec<usize> = (wanted.iter().copied())
+            .filter(|&block| cache.blocks[block].get().is_none())
+            .collect();
         let section = &self.sections[POSTINGS];
         let ranges: Vec<Range<u64>> = (wanted.iter())
             .map(|&block| {
@@ -4404,6 +4466,67 @@ mod tests {
             assert_eq!(file.posting_bytes(), bytes);
         }
         assert_eq!(file.posting_reads(), 1);
+    }
+
+    /// A remote read of one seed reads only the posting block that it names, none for a simple
+    /// seed, and the bins of a full read; full reads of buckets in small windows read the same.
+    #[test]
+    fn sparse_reads_named() {
+        let mut draws = crate::test_support::rng(0x5ba5e);
+        let buckets = [
+            named_lists(&mut draws, 150),
+            named_lists(&mut draws, 60),
+            named_lists(&mut draws, 90),
+        ];
+        let entries = |bucket: usize, place: usize| buckets[bucket][place].len();
+        for cost in [ReadCost::Request, ReadCost::Network] {
+            let mut file = named_file(&buckets, cost);
+            assert!(
+                file.posting_blocks.len() >= 6,
+                "{}",
+                file.posting_blocks.len()
+            );
+            for place in [0, 1, 75, 148, 149] {
+                file.clear_postings();
+                file.posting_reads();
+                let mut read = Vec::new();
+                let wanted = [(0, place as u32)];
+                file.read_locator_places(&[0], &wanted, |_, part| {
+                    let ranks = 0..entries(0, place) as u32;
+                    part.seed_locations(place as u32, ranks, &mut Vec::new(), |_, values| {
+                        read.push(values.to_vec());
+                    })
+                })
+                .unwrap();
+                assert_eq!(read, buckets[0][place], "{cost:?} seed {place}");
+                let named = place != 0 && place != 149;
+                assert_eq!(
+                    file.posting_reads(),
+                    u64::from(named),
+                    "{cost:?} seed {place}"
+                );
+            }
+            file.clear_postings();
+            file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
+            assert!(file.posting_reads() >= 4);
+            file.set_posting_limit(0);
+            let mut read = Vec::new();
+            file.read_locator_buckets(&[0, 1, 2], |bucket, part| {
+                for place in 0..buckets[bucket as usize].len() {
+                    let ranks = 0..entries(bucket as usize, place) as u32;
+                    part.seed_locations(place as u32, ranks, &mut Vec::new(), |_, values| {
+                        read.push(values.to_vec());
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                read.iter().eq(buckets.iter().flatten().flatten()),
+                "{cost:?}"
+            );
+            assert_eq!(file.posting_bytes(), 0);
+        }
     }
 
     #[test]

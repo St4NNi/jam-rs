@@ -1648,6 +1648,15 @@ impl<'a> LocatorBucket<'a> {
         }
     }
 
+    /// The posting id that the seed at `place` names, when it names one.
+    pub(crate) fn named_id(&self, place: u32) -> Option<u32> {
+        let layer = self.layer.as_ref()?;
+        match layer.locate(place)? {
+            Layered::Named(index) => Some(layer.id(index)),
+            _ => None,
+        }
+    }
+
     /// The encoding of this bucket, for tests: named, layered, packed, modal, runs or raw.
     #[cfg(test)]
     pub(crate) fn encoding(&self) -> &'static str {
