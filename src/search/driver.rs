@@ -2762,8 +2762,8 @@ fn order_candidates(shard: &Shard, candidates: &mut [PossibleEntry], threads: us
     }
 }
 
-/// Round-robin interleaves clustered candidates in balanced batches of up to `3 * threads`
-/// (clamped to 16..=32) adjacent clusters so page-cache locality and reuse parallelism both hold.
+/// Round-robin interleaves clustered candidates in balanced batches of up to `threads`
+/// (clamped to 2..=12) adjacent clusters to bound simultaneously open packs and decoded blocks.
 fn interleave_run(
     run: &mut [PossibleEntry],
     cluster_of: impl Fn(u32) -> Option<u32>,
@@ -2783,7 +2783,7 @@ fn interleave_run(
     if groups.len() <= 1 {
         return;
     }
-    let max_width = (threads * 3).clamp(16, 32);
+    let max_width = threads.clamp(2, 12);
     let chunks = groups.len().div_ceil(max_width).max(1);
     let base_size = groups.len() / chunks;
     let extra = groups.len() % chunks;

@@ -836,6 +836,131 @@ fn partial_proofs_parity() {
     }
 }
 
+/// Shifted clustered draft contigs with forward/reverse single-tile copies, cross-tile copies,
+/// unique 1-SNP empty windows, multi-window contigs, and exact/edited hits match reuse-off and
+/// proof-off searches exactly while never inserting unique empty windows into reuse classes.
+#[test]
+fn shifted_cluster_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x541f_7e57);
+    let plain_q = random_bases(&mut random, 1_542);
+    let low_q = [
+        plain_q[..700].to_vec(),
+        vec![b'A'; 48],
+        plain_q[748..].to_vec(),
+    ]
+    .concat();
+    let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+    // 115-bp decoy mutated every 13 bp: every 25-mer has <= 2 mismatches (guaranteed Stage-2
+    // minimizer hit), while every clean run is <= 12 bp (0 15-mer anchors -> empty window).
+    let decoy = |src: &[u8], off: usize| {
+        let mut s = src[off..off + 115].to_vec();
+        for pos in (12..s.len()).step_by(13) {
+            s[pos] = flip(s[pos]);
+        }
+        s
+    };
+    let mut entries: Vec<Vec<Vec<u8>>> = Vec::new();
+    for cluster in 0..4usize {
+        // 40 kb contig spans a 32,768-bp tile boundary with decoys near 4,000 and 32,720 and a
+        // query copy near 36,000.
+        let mut long = random_bases(&mut random, 40_000);
+        long[4_000..4_115].copy_from_slice(&decoy(&plain_q, 120));
+        long[32_720..32_835].copy_from_slice(&decoy(&low_q, 300));
+        long[36_000..36_000 + plain_q.len()].copy_from_slice(&plain_q);
+        let mut hit_rc = random_bases(&mut random, 2_600);
+        hit_rc[450..450 + low_q.len()].copy_from_slice(&reverse_complement(&low_q));
+        let mut ancestor = vec![long, hit_rc];
+        for b in 0..10usize {
+            let mut by = random_bases(&mut random, 900 + (b * 137) % 500);
+            if b % 2 == 0 {
+                by[300..415].copy_from_slice(&decoy(&plain_q, 500));
+                by[500..615].copy_from_slice(&decoy(&low_q, 900));
+            }
+            if b == 3 {
+                by[200..260].fill(b'T');
+            }
+            ancestor.push(by);
+        }
+        for member in 0..12usize {
+            let mut contigs = ancestor.clone();
+            if member > 0 {
+                // Shift long contig start so tile offsets differ per member.
+                let trim = (member * 19 + cluster * 7) % 120;
+                contigs[0] = contigs[0][trim..].to_vec();
+                // Clade-shared 1-SNP edited hit on contig 1.
+                if member % 3 == 1 {
+                    let at = 900 + cluster * 23;
+                    contigs[1][at] = flip(contigs[1][at]);
+                }
+                for (b, contig) in contigs.iter_mut().enumerate().skip(2) {
+                    let shift = (member * 11 + b * 5) % 48;
+                    *contig = contig[shift..contig.len() - (shift / 2)].to_vec();
+                    match (member + b) % 4 {
+                        0 => {
+                            // Unique 1-SNP empty bystander: must NOT pollute ExactReuse::classes.
+                            let p = 120 + (member * 31 + b * 17) % (contig.len() - 240);
+                            contig[p] = flip(contig[p]);
+                        }
+                        1 => *contig = reverse_complement(contig),
+                        _ => {}
+                    }
+                }
+            }
+            entries.push(contigs);
+        }
+    }
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 2);
+    options.parameters.order = EntryOrder::Similarity;
+    // Production 16 KiB bins let hit bins spill into adjacent short shifted/edited bystanders.
+    options.parameters.bin_bits = 14;
+    let output = directory.path().join("shifted.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    assert!(!shard.manifest().clusters.is_empty());
+    for (label, query) in [("plain", &plain_q), ("low", &low_q)] {
+        for threads in [1, 4] {
+            let cfg = SearchConfig {
+                last_stage: SearchStage::Align,
+                ..search_config(threads)
+            };
+            let (with, without) = super::window::with_and_without(|| {
+                let def = Searcher::new(&shard).unwrap();
+                let (sum, ev) = search_with(&def, query, false, &cfg, false);
+                (without_times(sum), ev, def.reuse_counts())
+            });
+            let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+            let (sum_off, ev_off) = search_with(&plain, query, false, &cfg, false);
+            assert_eq!(with.1, ev_off, "{label} t={threads} def vs off");
+            assert_eq!(with.0, without_times(sum_off), "{label} t={threads} sum");
+            assert_eq!(with.1, without.1, "{label} t={threads} proofs on vs off");
+            assert_eq!(with.0, without.0, "{label} t={threads} proofs sum");
+            assert_eq!(confirmed(&with.1), entries.len(), "{label} t={threads}");
+            // Single-tile exact and unique 1-SNP empty bystanders are proven empty without classes;
+            // on `low`, bystander 3 holds a real poly-T dense walk matching the query's poly-A run.
+            let max_leads = if label == "low" { 128 } else { 72 };
+            assert!(
+                with.2.leads <= max_leads && with.2.leads * 3 < without.2.leads,
+                "{label} t={threads} with={:?} without={:?}",
+                with.2,
+                without.2
+            );
+            assert_eq!(
+                with.2.hits + with.2.busy,
+                40,
+                "{label} t={threads} {:?}",
+                with.2
+            );
+            if threads == 1 {
+                assert_eq!(with.2.hits, 40, "{label} {:?}", with.2);
+            } else {
+                assert!(with.2.hits >= 16, "{label} t={threads} {:?}", with.2);
+            }
+        }
+    }
+}
+
 /// Synthetic ATB-like clonal benchmark: 400 entries of 200 contigs in 4 delta clusters with a
 /// 1,542-bp query and ~92% empty windows, measuring `-t 1` and `-t 8` wall, CPU, ctxsw and parity.
 #[test]
