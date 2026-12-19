@@ -1660,6 +1660,9 @@ impl<'a> Searcher<'a> {
                 raising(&request.parts);
             }
         };
+        // A paused pool keeps no cluster, so the entry before holds its own until the next one
+        // opens: members of one cluster that passed a limit open it once.
+        let mut previous = None;
         for (located, first) in passed {
             let entry = located.entry;
             if !matches!(summary.completion, Completion::Complete) {
@@ -1672,7 +1675,9 @@ impl<'a> Searcher<'a> {
                 continue;
             }
             // Opened once for all tries of the entry.
-            let packed = match self.shard.packed(entry) {
+            let opened = self.shard.packed(entry);
+            drop(previous.take());
+            let packed = match opened {
                 Ok(packed) => packed,
                 Err(error) => {
                     summary.completion = SearchError::from(error).into();
@@ -1791,6 +1796,7 @@ impl<'a> Searcher<'a> {
             {
                 summary.completion = Completion::Stopped(Stopped::Asked);
             }
+            previous = Some(packed);
         }
         summary.align.add(&worker.align);
         // A stop or a failure says more than an entry left undecided, so it takes precedence.

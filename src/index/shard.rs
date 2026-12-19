@@ -80,7 +80,7 @@ impl ContigTables {
         self.shards.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Empties the tables, so their memory is free, and keeps none until `resume`.
+    /// Empties the tables and open packs, so their memory is free, and keeps none until `resume`.
     fn pause(&self) {
         self.raising.fetch_add(1, Ordering::SeqCst);
         for cache in crate::storage::lock(&self.pages).iter() {
@@ -90,11 +90,12 @@ impl ContigTables {
         }
         let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
-        self.packs.clear();
+        self.packs.pause();
     }
 
     /// Ends a `pause`.
     fn resume(&self) {
+        self.packs.resume();
         self.raising.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -241,6 +242,9 @@ impl Shares {
 /// weighted by `ClusterSequence::resident_bytes`, within one budget in bytes.
 pub(crate) struct PackPool {
     open: RwLock<OpenPacks>,
+    /// Pauses of the tables in progress, during which the pool admits nothing, so the retries
+    /// of a raise do not fill again what the pause gave back.
+    paused: AtomicUsize,
 }
 
 /// The cache of a pool and the budget it was built for: foyer reports its first capacity even
@@ -270,6 +274,7 @@ impl PackPool {
     fn new(bytes: usize) -> Self {
         Self {
             open: RwLock::new(OpenPacks::new(bytes)),
+            paused: AtomicUsize::new(0),
         }
     }
 
@@ -285,18 +290,29 @@ impl PackPool {
         (read(&self.open).cache.get(&id)).map(|open| open.value().0.clone())
     }
 
-    /// Keeps `pack` if its `weight` fits one cache shard; the cache would hold a larger one anyway.
+    /// Keeps `pack` if its `weight` fits one cache shard, unless paused; the cache would hold a
+    /// larger one anyway. A pause clears under the write lock, so it also drops this insert.
     fn keep(&self, id: u64, pack: &Arc<ClusterSequence>, weight: usize) {
         let open = read(&self.open);
-        if weight <= open.bytes / open.shards {
+        if weight <= open.bytes / open.shards && !self.is_paused() {
             open.cache.insert(id, (pack.clone(), weight));
         }
     }
 
-    /// Drops kept directories and resets foyer shard usage.
-    fn clear(&self) {
+    /// Drops kept directories, resets foyer shard usage and admits none until `resume`.
+    fn pause(&self) {
+        self.paused.fetch_add(1, Ordering::SeqCst);
         let mut open = write(&self.open);
         *open = OpenPacks::new(open.bytes);
+    }
+
+    /// Ends a `pause`.
+    fn resume(&self) {
+        self.paused.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst) > 0
     }
 
     /// Sets the budget to `bytes`; a changed one drops the kept directories, which readers that
@@ -421,6 +437,10 @@ impl SlotPacks {
     /// `OPEN_BATCH` at a time, in one batch of reads per file and checking them on all threads.
     /// A failed read or open leaves the pack to its first use, which fails as before.
     fn open_batch(&self, clusters: &[u32]) {
+        // A paused pool keeps nothing, so the packs opened here would close at once.
+        if self.pool.is_paused() {
+            return;
+        }
         // Open directories take about 8 to 14 times their stored bytes; a batch fills at most
         // half the pool, so it never evicts the packs that it opens.
         let mut room = self.pool.bytes() / 2;
@@ -786,8 +806,8 @@ impl Shard {
         checked_table(file, record, sequence).map(|(table, _)| table)
     }
 
-    /// Empties the contig tables that this shard keeps with others and keeps none until
-    /// `resume_tables`, while a limit of stage 3 is raised.
+    /// Empties the contig tables and open packs that this shard keeps with others and keeps
+    /// none until `resume_tables`, while a limit of stage 3 is raised.
     fn pause_tables(&self) {
         if let Some(tables) = &self.tables {
             tables.pause();
@@ -2321,6 +2341,44 @@ mod tests {
         }
         let kept = (shards.iter()).filter(|shard| shard.clusters[0].kept(&shard.pool).is_some());
         assert_eq!(kept.count(), 1);
+    }
+
+    /// While the tables are paused the pool admits no pack: a reader still gets it and shares
+    /// it while held, and once the pause ends the pool keeps packs again.
+    #[test]
+    fn pause_admits_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = clustered_shard(directory.path(), 0x5a3);
+        let options = ShardOptions {
+            tables: Some(Arc::new(ContigTables::new(64 << 20))),
+            ..ShardOptions::default()
+        };
+        let location = Location::File(directory.path().join("shard.jam"));
+        let shard = Shard::open_with(&location, &options).unwrap();
+        let entry = (shard.manifest().entries.iter())
+            .position(|record| record.cluster.is_some())
+            .expect("a clustered entry") as u32;
+        let record = &shard.manifest().entries[entry as usize];
+        let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+        let cluster = record.cluster.unwrap().cluster as usize;
+        let mut out = Vec::new();
+        shard.packed(entry).unwrap();
+        assert!(shard.clusters[cluster].kept(&shard.pool).is_some());
+        {
+            let _paused = shard.paused_tables();
+            assert_eq!(shard.pool.usage(), 0);
+            let packed = shard.packed(entry).unwrap();
+            packed.read_bases(0..record.bases, &mut out).unwrap();
+            assert!(out == entries[input][0]);
+            assert!(shard.clusters[cluster].kept(&shard.pool).is_none());
+            assert_eq!(shard.pool.usage(), 0);
+            let (held, again) = (shard.cluster(cluster as u32), shard.cluster(cluster as u32));
+            assert!(Arc::ptr_eq(&held.unwrap(), &again.unwrap()));
+            assert_eq!(shard.pool.usage(), 0);
+        }
+        shard.packed(entry).unwrap();
+        assert!(shard.clusters[cluster].kept(&shard.pool).is_some());
+        assert!(shard.pool.usage() > 0);
     }
 
     #[test]
