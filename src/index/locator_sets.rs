@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::buckets::{NO_POSTING, Posting, decode_joined, posting_end};
+use super::buckets::{NO_POSTING, Posting, decode_joined, posting_end, posting_stats};
 use hashbrown::HashTable;
+use rayon::prelude::*;
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::ops::Range;
@@ -13,9 +14,11 @@ use std::sync::OnceLock;
 
 /// Logical bytes of a block of postings; a longer posting fills a block of its own.
 pub(crate) const SET_BLOCK: usize = 16 << 10;
-/// A posting of at least this many bytes enters the table even when it occurs once: next to
-/// similar postings in content order it compresses well. Shorter ones enter when they repeat.
-pub(crate) const LARGE_POSTING: usize = 32;
+/// Minimum byte length for a single-use small-delta posting to enter the table.
+pub(crate) const LARGE_POSTING: usize = 64;
+/// Maximum queued blocks and total bytes per parallel zstd compression batch.
+const PACK_BATCH: usize = 64;
+const PACK_BYTES: usize = 4 << 20;
 /// The least and most bytes that the posting counters of a shard take, a quarter of the free
 /// RAM between them. Postings first seen past it keep their lists in their buckets.
 const COUNT_FLOOR: u64 = 64 << 20;
@@ -43,6 +46,21 @@ thread_local! {
 
 fn hash_of(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
+}
+
+/// Whether a posting occurring `count` times belongs in Section 9: repeated postings that beat
+/// their table-id overhead, or large single-use postings with small deltas that cluster well.
+pub(crate) fn admits(count: u32, posting: &[u8]) -> bool {
+    if count >= 3 || (count == 2 && posting.len() >= 6) {
+        return true;
+    }
+    if posting.len() < LARGE_POSTING {
+        return false;
+    }
+    let Some((pairs, values, delta_bytes)) = posting_stats(posting) else {
+        return false;
+    };
+    pairs >= 8 && values >= 24 && (delta_bytes as u64) * 4 <= values * 5
 }
 
 /// The bytes that the posting counters of a shard may take, from the free RAM.
@@ -154,9 +172,8 @@ impl SetCounter {
         }
     }
 
-    /// The table of the postings that repeat or are large, in ascending byte order. It drops
-    /// the counting index and the other postings first and keeps its own in place, so that it
-    /// never holds two indexes or two arenas.
+    /// The table of postings admitted by `admits`, in ascending byte order. Drops the counting
+    /// index and rejected postings first and compacts in place without holding two arenas.
     pub(crate) fn finish(self) -> SetTable {
         let Self {
             mut arena,
@@ -165,7 +182,10 @@ impl SetCounter {
             ..
         } = self;
         drop(index);
-        slots.retain(|slot| slot.count >= 2 || slot.length as usize >= LARGE_POSTING);
+        slots.retain(|slot| {
+            let bytes = &arena[slot.start as usize..][..slot.length as usize];
+            admits(slot.count, bytes)
+        });
         // Slots ascend by start, so each kept posting moves down to its new start.
         let mut end = 0usize;
         for slot in &mut slots {
@@ -242,6 +262,9 @@ pub(crate) struct SetRow {
 /// block is stored as a zstd frame when that saves at least a sixteenth of it, else raw.
 pub(crate) struct SetPacker {
     block: Vec<u8>,
+    pending: Vec<(u32, Vec<u8>)>,
+    pending_bytes: usize,
+    pool: Vec<Vec<u8>>,
     frame: Vec<u8>,
     compressor: zstd::bulk::Compressor<'static>,
     rows: Vec<SetRow>,
@@ -254,6 +277,9 @@ impl SetPacker {
     pub(crate) fn new() -> Result<Self, IndexError> {
         Ok(Self {
             block: Vec::with_capacity(SET_BLOCK),
+            pending: Vec::with_capacity(PACK_BATCH),
+            pending_bytes: 0,
+            pool: Vec::with_capacity(PACK_BATCH),
             frame: Vec::with_capacity(SET_BLOCK),
             compressor: zstd::bulk::Compressor::new(BLOCK_LEVEL)?,
             rows: Vec::new(),
@@ -269,7 +295,7 @@ impl SetPacker {
         mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if !self.block.is_empty() && self.block.len() + posting.len() > SET_BLOCK {
-            self.flush(&mut emit)?;
+            self.queue_block(&mut emit)?;
         }
         if self.next == NO_POSTING || u32::try_from(self.block.len() + posting.len()).is_err() {
             return Err(IndexError::Input("too many or too long postings".into()));
@@ -285,36 +311,113 @@ impl SetPacker {
         mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
     ) -> Result<Vec<SetRow>, IndexError> {
         if !self.block.is_empty() {
-            self.flush(&mut emit)?;
+            let block = std::mem::take(&mut self.block);
+            self.pending_bytes += block.len();
+            self.pending.push((self.first, block));
+            self.first = self.next;
+        }
+        if !self.pending.is_empty() {
+            self.flush_batch(&mut emit)?;
         }
         Ok(self.rows)
     }
 
-    fn flush(
+    fn queue_block(
         &mut self,
-        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+        emit: &mut impl FnMut(&[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        let logical = self.block.len();
-        let room = (logical - logical / 16).min(logical - 1);
-        self.frame.clear();
-        self.frame.reserve(logical);
-        let packed = (self.compressor)
-            .compress_to_buffer(&self.block, &mut self.frame)
-            .ok()
-            .filter(|&bytes| bytes <= room);
-        let stored = match packed {
-            Some(bytes) => &self.frame[..bytes],
-            None => &self.block[..],
-        };
-        emit(stored)?;
-        let start = self.rows.last().map_or(0, |row| row.end);
-        self.rows.push(SetRow {
-            first: self.first,
-            logical: logical as u32,
-            end: start + stored.len() as u64,
-        });
+        let next = self
+            .pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(SET_BLOCK));
+        let block = std::mem::replace(&mut self.block, next);
+        self.pending_bytes += block.len();
+        self.pending.push((self.first, block));
         self.first = self.next;
-        self.block.clear();
+        if self.pending.len() >= PACK_BATCH || self.pending_bytes >= PACK_BYTES {
+            self.flush_batch(emit)?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(
+        &mut self,
+        emit: &mut impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.pending_bytes = 0;
+        if self.pending.len() == 1 {
+            let (first, mut block) = self.pending.pop().expect("one pending posting block");
+            let logical = block.len();
+            let room = (logical - logical / 16).min(logical - 1);
+            self.frame.clear();
+            self.frame.reserve(logical);
+            let packed = (self.compressor)
+                .compress_to_buffer(&block, &mut self.frame)
+                .ok()
+                .filter(|&bytes| bytes <= room);
+            let stored = match packed {
+                Some(bytes) => &self.frame[..bytes],
+                None => &block[..],
+            };
+            emit(stored)?;
+            let start = self.rows.last().map_or(0, |row| row.end);
+            self.rows.push(SetRow {
+                first,
+                logical: logical as u32,
+                end: start + stored.len() as u64,
+            });
+            if block.capacity() <= SET_BLOCK * 2 {
+                block.clear();
+                self.pool.push(block);
+            }
+            return Ok(());
+        }
+        // Compress queued blocks in parallel and emit rows in exact deterministic order.
+        let packed: Vec<Result<Option<Vec<u8>>, IndexError>> = self
+            .pending
+            .par_iter()
+            .map_init(
+                || {
+                    (
+                        zstd::bulk::Compressor::new(BLOCK_LEVEL),
+                        Vec::with_capacity(SET_BLOCK),
+                    )
+                },
+                |(comp, frame), (_, block)| {
+                    let comp = comp.as_mut().map_err(|err| {
+                        IndexError::Io(std::io::Error::new(err.kind(), err.to_string()))
+                    })?;
+                    let logical = block.len();
+                    let room = (logical - logical / 16).min(logical - 1);
+                    frame.clear();
+                    frame.reserve(logical);
+                    let kept = comp
+                        .compress_to_buffer(block, frame)
+                        .ok()
+                        .filter(|&bytes| bytes <= room);
+                    Ok(kept.map(|bytes| frame[..bytes].to_vec()))
+                },
+            )
+            .collect();
+        for ((first, mut block), maybe_frame) in self.pending.drain(..).zip(packed) {
+            let maybe_frame = maybe_frame?;
+            let logical = block.len();
+            let stored = match &maybe_frame {
+                Some(frame) => frame.as_slice(),
+                None => block.as_slice(),
+            };
+            emit(stored)?;
+            let start = self.rows.last().map_or(0, |row| row.end);
+            self.rows.push(SetRow {
+                first,
+                logical: logical as u32,
+                end: start + stored.len() as u64,
+            });
+            if block.capacity() <= SET_BLOCK * 2 {
+                block.clear();
+                self.pool.push(block);
+            }
+        }
         Ok(())
     }
 }
@@ -600,7 +703,7 @@ mod tests {
             *counts.entry(posting.to_vec()).or_insert(0u32) += 1;
         }
         let mut wanted: Vec<Vec<u8>> = (counts.iter())
-            .filter(|(bytes, count)| **count >= 2 || bytes.len() >= LARGE_POSTING)
+            .filter(|(bytes, count)| admits(**count, bytes))
             .map(|(bytes, _)| bytes.clone())
             .collect();
         wanted.sort();
@@ -633,6 +736,40 @@ mod tests {
             counter.add(posting, 1);
             assert!(counter.held_bytes() <= budget);
         }
+    }
+
+    /// Single-use admission rejects high-entropy metagenome postings and admits clonal ones.
+    #[test]
+    fn admits_filters_entropy() {
+        let mut draws = rng(0x5e78);
+        // High-entropy uncorrelated bins across 24 samples (>= 64 B, ~3 B/val delta).
+        let lengths = vec![1u32; 24];
+        let random_bins: Vec<u32> = (0..24).map(|_| draws.random_range(0..200_000)).collect();
+        let mut noisy = Vec::new();
+        encode_posting(&lengths, &random_bins, &mut Vec::new(), &mut noisy);
+        assert!(noisy.len() >= LARGE_POSTING);
+        assert!(!admits(1, &noisy));
+        assert!(admits(2, &noisy));
+        // Clonal posting across 36 strains with small deltas (~1 B/val delta, >= 64 B).
+        let clonal_lens = vec![1u32; 36];
+        let clonal_bins: Vec<u32> = (0..36).map(|i| 500 + (i % 4)).collect();
+        let mut clonal = Vec::new();
+        encode_posting(&clonal_lens, &clonal_bins, &mut Vec::new(), &mut clonal);
+        assert!(clonal.len() >= LARGE_POSTING);
+        assert!(admits(1, &clonal));
+        // Short single-use posting (< 64 B) stays inline.
+        let short_lens = vec![1u32; 16];
+        let short_bins: Vec<u32> = (0..16).map(|i| 500 + (i % 4)).collect();
+        let mut short = Vec::new();
+        encode_posting(&short_lens, &short_bins, &mut Vec::new(), &mut short);
+        assert!(short.len() < LARGE_POSTING);
+        assert!(!admits(1, &short));
+        // Tiny 2-use posting (< 6 B) does not beat its table-id overhead, 3-use does.
+        let mut tiny = Vec::new();
+        encode_posting(&[1, 1], &[10, 11], &mut Vec::new(), &mut tiny);
+        assert!(tiny.len() < 6);
+        assert!(!admits(2, &tiny));
+        assert!(admits(3, &tiny));
     }
 
     /// Counters take a quarter of the free RAM within their floor and ceiling.
