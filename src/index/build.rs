@@ -36,7 +36,7 @@ use super::sequence_file::{
 use super::spill::{COARSE, SeedSpill, SeedTotals, SpillScratch};
 use super::{AtPath, IndexError};
 use crate::seeds::{SeedScheme, SeedScratch, Seeder};
-use crate::storage::{LocalFile, ReadAt, lock};
+use crate::storage::{LocalFile, ReadAt, SliceSource, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -181,10 +181,17 @@ pub fn build_shard(
         // A contig layout keeps positions in the records until the stored order is known.
         let positions = CONTIG_LAYOUT && similar && !options.singleton && !options.sketch_only;
         let widths = options.parameters.key_widths();
+        let slabs = (options.singleton && !options.sketch_only)
+            .then(|| {
+                let dir = pieces.as_ref().expect("pieces tempdir").path();
+                SlabStore::create(dir, options.threads.clamp(1, 32))
+            })
+            .transpose()?;
         let mut context = Context {
             seeder: Seeder::new(options.parameters.scheme)?,
             parameters: options.parameters,
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
+            slabs: slabs.as_ref(),
             spill: SeedSpill::create(temporary, widths, similar, positions)?,
             positions,
             compress_pass1,
@@ -196,6 +203,9 @@ pub fn build_shard(
             } else {
                 index_files(inputs, &context)?
             };
+            if let Some(slabs) = &slabs {
+                slabs.flush()?;
+            }
             rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
             context.spill.flush_writers()?;
             check_names(built.iter().map(|entry| entry.record.name.as_str()))?;
@@ -224,6 +234,7 @@ pub fn build_shard(
             let names = &names[..chunk_paths.len()];
             let output = Output {
                 pieces,
+                slabs: slabs.as_ref(),
                 paths: chunk_paths,
                 names,
                 maps: maps.as_ref(),
@@ -237,12 +248,13 @@ pub fn build_shard(
                 &context.seeder,
                 !context.compress_pass1,
             )?;
+            let remove_inputs = slabs.is_none();
             let parameters = options.parameters;
             let (seeds, copied) = std::thread::scope(|scope| {
                 let (paths, names) = (output.paths, output.names);
                 let copying = scope.spawn(move || {
                     let (pieces, places) = (&stored.pieces, &stored.places);
-                    let files = write_sequence_files(paths, names, pieces, places, true)?;
+                    let files = write_sequence_files(paths, names, pieces, places, remove_inputs)?;
                     Ok::<_, IndexError>((files, stored))
                 });
                 let remap = (plan.as_ref())
@@ -295,6 +307,7 @@ fn physical_entries(built: Vec<BuiltEntry>, plan: Option<&OrderPlan>) -> Vec<Ent
 /// entry.
 struct Output<'a> {
     pieces: &'a Path,
+    slabs: Option<&'a SlabStore>,
     paths: &'a [PathBuf],
     names: &'a [String],
     maps: Option<&'a ContigMaps>,
@@ -356,13 +369,25 @@ fn store_sequences(
             } = &groups[index];
             let bases = members.iter().map(|&e| entries[e as usize].bases).sum();
             let path = output.pieces.join(format!("cluster{index}"));
-            let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) = (&piece_path, &order_of);
             let options = DeltaOptions {
                 repeat_rescue: *rescue,
                 ..DeltaOptions::default()
             };
             let used = if *rescue { &dense } else { seeder };
-            let record = encode_members(&path, (members, bases), paths, (used, &options))?;
+            let record = match output.slabs {
+                Some(slabs) => {
+                    let recs: Vec<&SequenceRecord> = members
+                        .iter()
+                        .map(|&e| sequences[e as usize].as_ref().ok_or(IndexError::SketchOnly))
+                        .collect::<Result<_, _>>()?;
+                    encode_slab_members(&path, (slabs, &recs, bases), (used, &options))?
+                }
+                None => {
+                    let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) =
+                        (&piece_path, &order_of);
+                    encode_members(&path, (members, bases), paths, (used, &options))?
+                }
+            };
             Ok::<_, IndexError>((record, path, members))
         };
         let encoded = batch
@@ -405,8 +430,19 @@ fn store_sequences(
             .into_par_iter()
             .filter(|&e| refs[e].is_none() && mixed[e].is_none() && sequences[e].is_some())
             .map(|e| {
-                let path = piece_path(e);
                 let record = sequences[e].as_ref().ok_or(IndexError::SketchOnly)?;
+                if let Some(slabs) = output.slabs {
+                    if let Some(compressed) = compress_slab_piece(slabs, e, record)? {
+                        return Ok((e, Some(compressed)));
+                    }
+                    if record.sha256.is_empty() {
+                        let mut next = record.clone();
+                        next.sha256 = sha256_slab(slabs, record)?;
+                        return Ok((e, Some(next)));
+                    }
+                    return Ok((e, None));
+                }
+                let path = piece_path(e);
                 if let Some(compressed) = compress_piece(&path, record)? {
                     return Ok((e, Some(compressed)));
                 }
@@ -418,6 +454,9 @@ fn store_sequences(
                 Ok((e, None))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
+        if let Some(slabs) = output.slabs {
+            slabs.flush()?;
+        }
         for (e, next) in updated {
             if let Some(record) = next {
                 sequences[e] = Some(record);
@@ -442,7 +481,10 @@ fn store_sequences(
                 Some((path.clone(), 0..0, bases, Err(at.cluster as usize)))
             }
             (None, Some(sequence), _) => {
-                let path = piece_path(physical);
+                let path = match output.slabs {
+                    Some(slabs) => slabs.paths[sequence.file].clone(),
+                    None => piece_path(physical),
+                };
                 Some((path, sequence.meta_range(), sequence.range(), Ok(physical)))
             }
             (None, None, Some(record)) => {
@@ -1024,9 +1066,7 @@ fn partition_batches(
             if buf.is_empty() {
                 return Ok(());
             }
-            lock(&files[batch_id])
-                .write_all(buf)
-                .at(&paths[batch_id])?;
+            lock(&files[batch_id]).write_all(buf).at(&paths[batch_id])?;
             buf.clear();
             Ok(())
         };
@@ -2099,6 +2139,148 @@ type ContigOrder<'a> = dyn Fn(usize) -> Option<&'a [u32]> + 'a;
 /// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
 /// from their packed sequences of Pass 1, so no input is read again, and removes these. Each
 /// member stores its contigs in the order that `order_of` gives; `bases` are those of all.
+/// Append-only slab files storing Pass-1 singleton packed sequences without per-entry temp files.
+struct SlabStore {
+    paths: Vec<PathBuf>,
+    writers: Vec<Mutex<(std::io::BufWriter<std::fs::File>, u64)>>,
+    readers: Vec<OnceLock<Arc<LocalFile>>>,
+}
+
+impl SlabStore {
+    fn create(dir: &Path, count: usize) -> Result<Self, IndexError> {
+        let mut paths = Vec::with_capacity(count);
+        let mut writers = Vec::with_capacity(count);
+        let mut readers = Vec::with_capacity(count);
+        for i in 0..count {
+            let path = dir.join(format!("slab{i}"));
+            let file = std::fs::File::create_new(&path).at(&path)?;
+            writers.push(Mutex::new((
+                std::io::BufWriter::with_capacity(1 << 20, file),
+                0u64,
+            )));
+            paths.push(path);
+            readers.push(OnceLock::new());
+        }
+        Ok(Self {
+            paths,
+            writers,
+            readers,
+        })
+    }
+
+    fn write_packed(
+        &self,
+        entry: usize,
+        writer: PackedWriter,
+        compress: bool,
+    ) -> Result<SequenceRecord, IndexError> {
+        let packed = if compress {
+            writer.finish()?
+        } else {
+            writer.finish_raw()?
+        };
+        let table_bytes = packed.table_bytes();
+        let meta_bytes = packed.meta.len() as u64;
+        let parts = packed.parts();
+        let total: usize = parts.iter().map(|part| part.len()).sum();
+        let sha256 = if compress {
+            let mut digest = Sha256::new();
+            for part in &parts {
+                digest.update(part);
+            }
+            hex::encode(digest.finalize())
+        } else {
+            String::new()
+        };
+        let slab = entry % self.writers.len();
+        let offset = self.append_parts(slab, &parts)?;
+        Ok(SequenceRecord {
+            file: slab,
+            meta_offset: offset,
+            meta_bytes,
+            offset: offset + meta_bytes,
+            bytes: total as u64 - meta_bytes,
+            table_bytes,
+            sha256,
+        })
+    }
+
+    fn append_parts(&self, slab: usize, parts: &[&[u8]]) -> Result<u64, IndexError> {
+        let mut guard = lock(&self.writers[slab]);
+        let start = guard.1;
+        let path = &self.paths[slab];
+        for part in parts {
+            guard.0.write_all(part).at(path)?;
+            guard.1 += part.len() as u64;
+        }
+        Ok(start)
+    }
+
+    fn flush(&self) -> Result<(), IndexError> {
+        for (i, writer) in self.writers.iter().enumerate() {
+            lock(writer).0.flush().at(&self.paths[i])?;
+        }
+        Ok(())
+    }
+
+    fn reader(&self, slab: usize) -> Result<Arc<LocalFile>, IndexError> {
+        if let Some(file) = self.readers[slab].get() {
+            return Ok(Arc::clone(file));
+        }
+        let file = Arc::new(LocalFile::open(&self.paths[slab])?);
+        let _ = self.readers[slab].set(Arc::clone(&file));
+        Ok(Arc::clone(self.readers[slab].get().unwrap()))
+    }
+
+    fn slice(&self, record: &SequenceRecord) -> Result<Arc<dyn ReadAt>, IndexError> {
+        let file = self.reader(record.file)?;
+        let end = record.offset + record.bytes;
+        Ok(Arc::new(SliceSource::new(file, record.meta_offset..end)?))
+    }
+}
+
+/// Encodes a cluster whose Pass-1 singleton members live inside `slabs`.
+fn encode_slab_members(
+    path: &Path,
+    (slabs, records, bases): (&SlabStore, &[&SequenceRecord], u64),
+    (seeder, options): (&Seeder, &DeltaOptions),
+) -> Result<ClusterRecord, IndexError> {
+    let rep = PieceContigs::read_source(slabs.slice(records[0])?)?;
+    let rep_bases = rep.bases.len() as u64;
+    let others = SlabMembers {
+        slabs,
+        records: &records[1..],
+        bases: bases - rep_bases,
+    };
+    let view = rep.contigs();
+    write_cluster(path, &view, &others, seeder, options)
+}
+
+struct SlabMembers<'a> {
+    slabs: &'a SlabStore,
+    records: &'a [&'a SequenceRecord],
+    bases: u64,
+}
+
+impl Members for SlabMembers<'_> {
+    fn count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn bases(&self) -> u64 {
+        self.bases
+    }
+
+    fn with_member<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        let piece = PieceContigs::read_source(self.slabs.slice(self.records[index])?)?;
+        visit(&piece.contigs())
+    }
+}
+
 fn encode_members<'a>(
     path: &Path,
     (members, bases): (&[u32], u64),
@@ -2188,6 +2370,24 @@ struct PieceContigs {
 }
 
 impl PieceContigs {
+    fn read_source(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
+        let (table, header_names) = read_table_header(source.as_ref())?;
+        let table = Arc::new(table);
+        let mut ranges = Vec::with_capacity(table.contig_count());
+        for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
+            table.block_contigs(block, |_, range| ranges.push(range))?;
+        }
+        let mut bases = Vec::new();
+        let packed = PackedSequence::open_checked(source, table, header_names);
+        packed.read_bases(0..packed.bases(), &mut bases)?;
+        let names = packed.contig_names()?;
+        Ok(Self {
+            names,
+            bases,
+            ranges,
+        })
+    }
+
     fn read(path: &Path) -> Result<Self, IndexError> {
         let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
         let (table, header_names) = read_table_header(source.as_ref())?;
@@ -2358,12 +2558,14 @@ fn finish_index(
 }
 
 /// What every entry job needs.
-struct Context {
+struct Context<'a> {
     seeder: Seeder,
     parameters: Parameters,
     /// The directory of each entry's packed sequence until the sequence file is written; none
     /// when they are not written.
     packed: Option<PathBuf>,
+    /// Optional slab store replacing per-entry temp files in `--singleton` mode.
+    slabs: Option<&'a SlabStore>,
     spill: SeedSpill,
     /// Whether seed records hold positions in the entry instead of bins.
     positions: bool,
@@ -2373,7 +2575,7 @@ struct Context {
     waiting: AtomicU64,
 }
 
-impl Context {
+impl Context<'_> {
     /// The bits that a record drops of a seed's position: none while records hold positions.
     fn shift(&self, coarse: bool) -> u32 {
         match self.positions && !coarse {
@@ -2391,7 +2593,10 @@ struct BuiltEntry {
 
 /// One entry per file: files run in parallel, in the order of `spread_by_size`. Threads read files
 /// ahead of the ones that index them, so these find small files in the page cache.
-fn index_files(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntry>, IndexError> {
+fn index_files(
+    inputs: &[EntryInput],
+    context: &Context<'_>,
+) -> Result<Vec<BuiltEntry>, IndexError> {
     let sizes: Vec<Result<u64, IndexError>> = (inputs.par_iter())
         .map(|input| Ok(std::fs::metadata(&input.path).at(&input.path)?.len()))
         .collect();
@@ -2526,7 +2731,10 @@ fn read_ahead(
 }
 
 /// One entry per record: records are read in order and indexed in parallel rounds.
-fn index_records(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntry>, IndexError> {
+fn index_records(
+    inputs: &[EntryInput],
+    context: &Context<'_>,
+) -> Result<Vec<BuiltEntry>, IndexError> {
     let mut built = Vec::new();
     let mut round: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut round_bytes = 0usize;
@@ -2579,7 +2787,7 @@ struct BatchError(Mutex<Option<IndexError>>);
 
 /// Collects the contigs of one entry: its packed sequence and its current seed batch.
 struct EntryBuilder<'a> {
-    context: &'a Context,
+    context: &'a Context<'a>,
     entry: u32,
     packed: PackedWriter,
     records: Vec<(u64, u32)>,
@@ -2592,7 +2800,7 @@ struct EntryBuilder<'a> {
 }
 
 impl<'a> EntryBuilder<'a> {
-    fn new(context: &'a Context, entry: usize) -> Self {
+    fn new(context: &'a Context<'a>, entry: usize) -> Self {
         Self {
             context,
             entry: entry as u32,
@@ -2707,8 +2915,13 @@ impl<'a> EntryBuilder<'a> {
             self.packed.bases(),
             self.packed.shortest_contig(),
         );
-        let sequence = match &self.context.packed {
-            Some(pieces) => {
+        let sequence = match (&self.context.slabs, &self.context.packed) {
+            (Some(slabs), _) => Some(slabs.write_packed(
+                self.entry as usize,
+                self.packed,
+                self.context.compress_pass1,
+            )?),
+            (None, Some(pieces)) => {
                 let path = pieces.join(self.entry.to_string());
                 Some(write_packed(
                     self.packed,
@@ -2716,7 +2929,7 @@ impl<'a> EntryBuilder<'a> {
                     self.context.compress_pass1,
                 )?)
             }
-            None => None,
+            (None, None) => None,
         };
         let record = EntryRecord {
             name,
@@ -2734,7 +2947,7 @@ impl<'a> EntryBuilder<'a> {
 }
 
 /// Adds the seed records of the contigs of a batch, their positions shifted by `shift`.
-fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>, shift: u32) {
+fn seed_batch(context: &Context<'_>, batch: &Batch, records: &mut Vec<(u64, u32)>, shift: u32) {
     let mut at = 0;
     for &(start, length) in &batch.contigs {
         let sequence = &batch.bases[at..at + length];
@@ -2752,7 +2965,7 @@ thread_local! {
 /// Adds the seed records of a contig that starts at `start` in the entry: its seed positions in
 /// the entry shifted by `shift`, so bins or positions.
 fn seed_contig(
-    context: &Context,
+    context: &Context<'_>,
     start: u64,
     sequence: &[u8],
     records: &mut Vec<(u64, u32)>,
@@ -2805,6 +3018,68 @@ fn write_packed(
         table_bytes,
         sha256: digest.map_or_else(String::new, |d| hex::encode(d.finalize())),
     })
+}
+
+/// Streams the bytes of `record` inside `slabs` into SHA-256 and returns the lowercase hex digest.
+fn sha256_slab(slabs: &SlabStore, record: &SequenceRecord) -> Result<String, IndexError> {
+    let source = slabs.slice(record)?;
+    let mut digest = Sha256::new();
+    let total = source.size();
+    let mut buf = vec![0u8; (total as usize).min(256 << 10)];
+    let mut at = 0u64;
+    while at < total {
+        let len = ((total - at) as usize).min(buf.len());
+        source.read_exact_at(at, &mut buf[..len])?;
+        digest.update(&buf[..len]);
+        at += len as u64;
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+/// Compresses a standalone raw singleton piece inside `slabs`, appending the compressed bytes to
+/// the slab if Markov-rANS saves at least `1/16`.
+fn compress_slab_piece(
+    slabs: &SlabStore,
+    entry: usize,
+    record: &SequenceRecord,
+) -> Result<Option<SequenceRecord>, IndexError> {
+    let source = slabs.slice(record)?;
+    let (table, header_names) = read_table_header(source.as_ref())?;
+    if header_names.base_bytes.is_some() {
+        return Ok(None);
+    }
+    let bases = table.bases();
+    let Some(model) = train_raw_frames(source.as_ref(), record.meta_bytes, bases)? else {
+        return Ok(None);
+    };
+    let packed = unpack_raw_frames(source.as_ref(), record.meta_bytes, bases)?;
+    let Some(comp_bytes) = encode_superblocks(&packed, bases, &model)? else {
+        return Ok(None);
+    };
+    let mut meta = vec![0; record.meta_bytes as usize];
+    source.read_exact_at(0, &mut meta)?;
+    let meta = patch_meta_frames(&meta, true, comp_bytes.len() as u64)?;
+    let names_at = record.meta_bytes + frame_bytes(bases);
+    let mut names = vec![0; (source.size() - names_at) as usize];
+    if !names.is_empty() {
+        source.read_exact_at(names_at, &mut names)?;
+    }
+    let mut digest = Sha256::new();
+    for part in [&meta[..], &comp_bytes[..], &names[..]] {
+        digest.update(part);
+    }
+    let slab = entry % slabs.writers.len();
+    let offset = slabs.append_parts(slab, &[&meta, &comp_bytes, &names])?;
+    let meta_bytes = meta.len() as u64;
+    Ok(Some(SequenceRecord {
+        file: slab,
+        meta_offset: offset,
+        meta_bytes,
+        offset: offset + meta_bytes,
+        bytes: (comp_bytes.len() + names.len()) as u64,
+        sha256: hex::encode(digest.finalize()),
+        ..record.clone()
+    }))
 }
 
 /// Streams the full file at `path` into SHA-256 and returns the lowercase hex digest.

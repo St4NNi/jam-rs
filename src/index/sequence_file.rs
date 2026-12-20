@@ -261,12 +261,14 @@ fn write_chunk<'a>(
     members: impl Iterator<Item = (&'a Piece, &'a Place)> + Clone,
     remove: bool,
 ) -> Result<FileRecord, IndexError> {
+    use std::os::unix::fs::FileExt;
     let file = std::fs::File::create_new(path).at(path)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
     let mut prefix = None;
+    let mut open_files: crate::FastMap<&Path, std::fs::File> = crate::FastMap::default();
     for (piece, range, offset, bases) in regions(members) {
         let padding = &ZERO_BLOCK[..(offset - written) as usize];
         digest.update(padding);
@@ -276,16 +278,39 @@ fn write_chunk<'a>(
         }
         let mut left = range.end - range.start;
         if left > 0 {
-            let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
-            if range.start > 0 {
-                source.seek(SeekFrom::Start(range.start)).at(&piece.path)?;
-            }
-            while left > 0 {
-                let length = left.min(buffer.len() as u64) as usize;
-                source.read_exact(&mut buffer[..length]).at(&piece.path)?;
-                digest.update(&buffer[..length]);
-                out.write_all(&buffer[..length]).at(path)?;
-                left -= length as u64;
+            if !remove {
+                if open_files.len() >= 64 && !open_files.contains_key(piece.path.as_path()) {
+                    open_files.clear();
+                }
+                let source = match open_files.entry(piece.path.as_path()) {
+                    hashbrown::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    hashbrown::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(std::fs::File::open(&piece.path).at(&piece.path)?)
+                    }
+                };
+                let mut at = range.start;
+                while left > 0 {
+                    let length = left.min(buffer.len() as u64) as usize;
+                    source
+                        .read_exact_at(&mut buffer[..length], at)
+                        .at(&piece.path)?;
+                    digest.update(&buffer[..length]);
+                    out.write_all(&buffer[..length]).at(path)?;
+                    at += length as u64;
+                    left -= length as u64;
+                }
+            } else {
+                let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
+                if range.start > 0 {
+                    source.seek(SeekFrom::Start(range.start)).at(&piece.path)?;
+                }
+                while left > 0 {
+                    let length = left.min(buffer.len() as u64) as usize;
+                    source.read_exact(&mut buffer[..length]).at(&piece.path)?;
+                    digest.update(&buffer[..length]);
+                    out.write_all(&buffer[..length]).at(path)?;
+                    left -= length as u64;
+                }
             }
         }
         written = offset + (range.end - range.start);
