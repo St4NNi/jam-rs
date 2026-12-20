@@ -36,12 +36,17 @@ const SHORT_CONTIG: u64 = 1_024;
 const SHORT_FLOOR: usize = 3;
 const LONG_FLOOR: usize = 8;
 /// Bytes of postings or votes sorted in memory across all buckets before spilling to disk.
-const RUN_BYTES: usize = 128 << 20;
+const RUN_BYTES: usize = 256 << 20;
 /// Fixed hash buckets for parallel posting merge, voting, and election; deterministic across
 /// thread counts.
-const BUCKETS: usize = 16;
+const BUCKETS: usize = 64;
 /// Postings a thread gathers per bucket before handing them to the shared bucket run.
-const LOCAL_RECORDS: usize = 4_096;
+const LOCAL_RECORDS: usize = 2_048;
+/// Minimum run length for LSD radix sort of `[u64; 2]` records.
+const RADIX_MIN: usize = 512;
+/// 2-way sets in each worker's vote pre-aggregator (`8_192 * 2 * 16 B = 256 KiB` L2-resident).
+const VOTE_SETS: usize = 8_192;
+const VOTE_SHIFT: u32 = 64 - 13;
 /// Telemetry threshold for hot keys; keys past this are partitioned into strata instead of
 /// dropped so abundant gut species and mobile elements still co-pack.
 const HOT_OWNERS: usize = 4_096;
@@ -279,7 +284,26 @@ fn route_unit(
         .collect();
     let vote_counts = postings
         .into_par_iter()
-        .map(|bucket| vote_bucket(bucket, &starts, &length, &vote_buckets))
+        .map_init(
+            || {
+                (
+                    VoteCache::new(),
+                    std::array::from_fn::<Vec<[u64; 2]>, BUCKETS, _>(|_| Vec::new()),
+                    Vec::new(),
+                )
+            },
+            |(cache, local, sort_scratch), bucket| {
+                vote_bucket(
+                    bucket,
+                    &starts,
+                    &length,
+                    &vote_buckets,
+                    cache,
+                    local,
+                    sort_scratch,
+                )
+            },
+        )
         .collect::<Result<Vec<_>, IndexError>>()?;
     for count in vote_counts {
         routes.counts.hot_keys += count.hot_keys;
@@ -304,8 +328,8 @@ fn route_unit(
         routes.counts.followers += local.followers;
         routes.counts.weak += local.weak;
     }
-    leaders.sort_unstable();
-    links.sort_unstable();
+    crate::radix::sort_u64(&mut leaders);
+    crate::radix::sort_u64(&mut links);
     drop(directory);
     let (members, bounds) = flattened_groups(leaders, links, &length, &mut routes.counts);
     let offset = routes.members.len();
@@ -398,36 +422,130 @@ fn order_pack(groups: &[Vec<Owner>], routes: &Routes) -> Vec<Owner> {
     pack
 }
 
-/// Merges one posting bucket and pushes its votes into follower-partitioned vote buckets.
+/// Bounded 2-way set-associative table summing repeated `(follower, leader)` votes via
+/// `add_votes` before pushing to `vote_buckets`, with a bitset for sparse `drain`.
+struct VoteCache {
+    slots: Vec<[[u64; 2]; 2]>,
+    dirty: [u64; VOTE_SETS / 64],
+}
+
+impl VoteCache {
+    fn new() -> Self {
+        Self {
+            slots: vec![[[0, 0]; 2]; VOTE_SETS],
+            dirty: [0; VOTE_SETS / 64],
+        }
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        pair: u64,
+        word: u64,
+        local: &mut [Vec<[u64; 2]>; BUCKETS],
+        buckets: &[Mutex<Runs>],
+        scratch: &mut Vec<[u64; 2]>,
+    ) -> Result<(), IndexError> {
+        let set = (pair.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> VOTE_SHIFT) as usize;
+        let ways = &mut self.slots[set];
+        if ways[0][1] != 0 && ways[0][0] == pair {
+            ways[0][1] = add_votes(ways[0][1], word);
+            return Ok(());
+        }
+        if ways[1][1] != 0 && ways[1][0] == pair {
+            ways[1][1] = add_votes(ways[1][1], word);
+            ways.swap(0, 1);
+            return Ok(());
+        }
+        if ways[0][1] == 0 {
+            ways[0] = [pair, word];
+            self.dirty[set >> 6] |= 1u64 << (set & 63);
+            return Ok(());
+        }
+        if ways[1][1] == 0 {
+            ways[1] = ways[0];
+            ways[0] = [pair, word];
+            return Ok(());
+        }
+        let evicted = ways[1];
+        ways[1] = ways[0];
+        ways[0] = [pair, word];
+        push_vote(evicted, local, buckets, scratch)
+    }
+
+    fn drain(
+        &mut self,
+        local: &mut [Vec<[u64; 2]>; BUCKETS],
+        buckets: &[Mutex<Runs>],
+        scratch: &mut Vec<[u64; 2]>,
+    ) -> Result<(), IndexError> {
+        for (word_idx, bits) in self.dirty.iter_mut().enumerate() {
+            let mut mask = std::mem::take(bits);
+            while mask != 0 {
+                let tz = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let ways = &mut self.slots[(word_idx << 6) | tz];
+                for slot in ways.iter_mut() {
+                    if slot[1] != 0 {
+                        let record = *slot;
+                        *slot = [0, 0];
+                        push_vote(record, local, buckets, scratch)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn push_vote(
+    record: [u64; 2],
+    local: &mut [Vec<[u64; 2]>; BUCKETS],
+    buckets: &[Mutex<Runs>],
+    scratch: &mut Vec<[u64; 2]>,
+) -> Result<(), IndexError> {
+    let b = ((record[0] >> 32) as usize) & (BUCKETS - 1);
+    local[b].push(record);
+    if local[b].len() >= LOCAL_RECORDS {
+        extend_unlocked(&buckets[b], &mut local[b], scratch)?;
+    }
+    Ok(())
+}
+
+/// Merges one posting bucket and pushes pre-aggregated votes into follower-partitioned buckets.
 fn vote_bucket(
     postings: Runs,
     starts: &[u64],
     length: &(impl Fn(u32) -> u32 + Sync),
     vote_buckets: &[Mutex<Runs>],
+    cache: &mut VoteCache,
+    local: &mut [Vec<[u64; 2]>; BUCKETS],
+    scratch: &mut Vec<[u64; 2]>,
 ) -> Result<RouteCounts, IndexError> {
     let mut counts = RouteCounts::default();
     let mut owners: Vec<u32> = Vec::with_capacity(HOT_OWNERS);
-    let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
     let (mut current, mut count) = (None, 0usize);
-    let flush_local =
-        |local: &mut [Vec<[u64; 2]>; BUCKETS], force: bool| -> Result<(), IndexError> {
-            for (b, buf) in local.iter_mut().enumerate() {
-                if !buf.is_empty() && (force || buf.len() >= LOCAL_RECORDS) {
-                    extend_unlocked(&vote_buckets[b], buf)?;
+    let mut emit = |owners: &[u32], count: usize| -> Result<(), IndexError> {
+        let mut err = None;
+        vote_each(
+            (owners, count, starts),
+            length,
+            &mut counts,
+            |pair, word| {
+                if err.is_none()
+                    && let Err(e) = cache.push(pair, word, local, vote_buckets, scratch)
+                {
+                    err = Some(e);
                 }
-            }
-            Ok(())
-        };
+            },
+        );
+        err.map_or(Ok(()), Err)
+    };
     for posting in postings.merge()? {
         let [key, ordinal] = posting?;
         if current != Some(key) {
-            emit_votes(
-                (&owners[..], count, starts),
-                length,
-                &mut local,
-                &mut counts,
-            );
-            flush_local(&mut local, false)?;
+            emit(&owners, count)?;
             (current, count) = (Some(key), 0);
             owners.clear();
         }
@@ -436,25 +554,29 @@ fn vote_bucket(
             owners.push(ordinal as u32);
         }
     }
-    emit_votes(
-        (&owners[..], count, starts),
-        length,
-        &mut local,
-        &mut counts,
-    );
-    flush_local(&mut local, true)?;
+    emit(&owners, count)?;
+    cache.drain(local, vote_buckets, scratch)?;
+    for (b, buf) in local.iter_mut().enumerate() {
+        if !buf.is_empty() {
+            extend_unlocked(&vote_buckets[b], buf, scratch)?;
+        }
+    }
     Ok(counts)
 }
 
 /// Appends `records` into `shared`, sorting and writing any full run outside the mutex.
-fn extend_unlocked(shared: &Mutex<Runs>, records: &mut Vec<[u64; 2]>) -> Result<(), IndexError> {
+fn extend_unlocked(
+    shared: &Mutex<Runs>,
+    records: &mut Vec<[u64; 2]>,
+    scratch: &mut Vec<[u64; 2]>,
+) -> Result<(), IndexError> {
     let spilled = {
         let mut runs = lock(shared);
         runs.buffer.append(records);
         runs.take_full()
     };
     if let Some((path, buf, coalesce)) = spilled {
-        let kept = write_run(&path, buf, coalesce)?;
+        let kept = write_run(&path, buf, coalesce, scratch)?;
         let mut runs = lock(shared);
         if let Some(remaining) = kept {
             runs.buffer.extend(remaining);
@@ -477,49 +599,56 @@ fn sketch_samples(
     let first = unit.start;
     let sketched = unit
         .into_par_iter()
-        .map(|sample| {
-            let start = starts[sample - first];
-            let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
-            let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
-            let mut keys = Vec::new();
-            let mut scratch = KeyScratch::new();
-            samples.with_contigs(sample, &mut |contig, sequence| {
-                lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
-                let length = sequence.len() as u64;
-                bases += length;
-                if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
-                    let floor = if length < SHORT_CONTIG {
-                        SHORT_FLOOR
-                    } else {
-                        LONG_FLOOR
-                    };
-                    fill_keys(sequence, k, floor, &mut keys, &mut scratch);
-                    let ordinal = start + contig as u64;
-                    for &key in &keys {
-                        let b = (key as usize) & (BUCKETS - 1);
-                        local[b].push([key, ordinal]);
-                        if local[b].len() >= LOCAL_RECORDS {
-                            extend_unlocked(&buckets[b], &mut local[b])?;
+        .map_init(
+            || {
+                (
+                    std::array::from_fn::<Vec<[u64; 2]>, BUCKETS, _>(|_| Vec::new()),
+                    Vec::new(),
+                    KeyScratch::new(),
+                    Vec::new(),
+                )
+            },
+            |(local, keys, scratch, sort_scratch), sample| {
+                let start = starts[sample - first];
+                let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
+                samples.with_contigs(sample, &mut |contig, sequence| {
+                    lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
+                    let length = sequence.len() as u64;
+                    bases += length;
+                    if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
+                        let floor = if length < SHORT_CONTIG {
+                            SHORT_FLOOR
+                        } else {
+                            LONG_FLOOR
+                        };
+                        fill_keys(sequence, k, floor, keys, scratch);
+                        let ordinal = start + contig as u64;
+                        for &key in keys.iter() {
+                            let b = (key as usize) & (BUCKETS - 1);
+                            local[b].push([key, ordinal]);
+                            if local[b].len() >= LOCAL_RECORDS {
+                                extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
+                            }
                         }
+                        count += keys.len() as u64;
                     }
-                    count += keys.len() as u64;
+                    Ok(())
+                })?;
+                for (b, buf) in local.iter_mut().enumerate() {
+                    if !buf.is_empty() {
+                        extend_unlocked(&buckets[b], buf, sort_scratch)?;
+                    }
                 }
-                Ok(())
-            })?;
-            for (b, buf) in local.iter_mut().enumerate() {
-                if !buf.is_empty() {
-                    extend_unlocked(&buckets[b], buf)?;
+                let extent = Extent {
+                    contigs: lengths.len() as u64,
+                    bases,
+                };
+                match extent == extents[sample - first] {
+                    true => Ok((lengths, count)),
+                    false => Err(IndexError::format("routed sample extent")),
                 }
-            }
-            let extent = Extent {
-                contigs: lengths.len() as u64,
-                bases,
-            };
-            match extent == extents[sample - first] {
-                true => Ok((lengths, count)),
-                false => Err(IndexError::format("routed sample extent")),
-            }
-        })
+            },
+        )
         .collect::<Result<Vec<_>, IndexError>>()?;
     let mut lengths = Vec::with_capacity(starts[starts.len() - 1] as usize);
     for (sample, count) in sketched {
@@ -726,21 +855,6 @@ const fn add_votes(one: u64, other: u64) -> u64 {
         vote_keys(one).saturating_add(vote_keys(other)),
         vote_weight(one).saturating_add(vote_weight(other)),
     )
-}
-
-/// Emits votes for one key's `owners` (sorted, `count` total) into `emit`. Hot keys past
-/// `PACK_SLOTS` partition followers deterministically across top longest leaders instead of
-/// dropping; intra-sample duplicates vote with copy downweighting.
-fn emit_votes(
-    (owners, count, starts): (&[u32], usize, &[u64]),
-    length: &impl Fn(u32) -> u32,
-    local: &mut [Vec<[u64; 2]>; BUCKETS],
-    counts: &mut RouteCounts,
-) {
-    vote_each((owners, count, starts), length, counts, |pair, word| {
-        let b = ((pair >> 32) as usize) & (BUCKETS - 1);
-        local[b].push([pair, word]);
-    });
 }
 
 #[cfg(test)]
@@ -968,7 +1082,7 @@ fn flattened_groups(
     for pair in &mut pairs {
         *pair = pair.rotate_left(32);
     }
-    pairs.sort_unstable();
+    crate::radix::sort_u64(&mut pairs);
     let mut roots = Vec::new();
     let mut spans = Vec::new();
     for chunk in pairs.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
@@ -1018,7 +1132,7 @@ fn linked_order(
             edges.extend([from << 32 | to, to << 32 | from]);
         }
     }
-    edges.sort_unstable();
+    crate::radix::sort_u64(&mut edges);
     edges.dedup();
     counts.links += edges.len() as u64 / 2;
     let mut seeds: Vec<usize> = (0..roots.len()).collect();
@@ -1104,8 +1218,8 @@ impl Runs {
     }
 
     /// Sorts the buffer, summing vote words of one first word when the runs coalesce.
-    fn settle(&mut self) {
-        settle_records(&mut self.buffer, self.coalesce);
+    fn settle(&mut self, scratch: &mut Vec<[u64; 2]>) {
+        settle_records(&mut self.buffer, self.coalesce, scratch);
     }
 
     /// Writes a full buffer as one run; a coalesced buffer that shrank to half stays in memory.
@@ -1114,7 +1228,8 @@ impl Runs {
         let Some((path, buf, coalesce)) = self.take_full() else {
             return Ok(());
         };
-        if let Some(remaining) = write_run(&path, buf, coalesce)? {
+        let mut scratch = Vec::new();
+        if let Some(remaining) = write_run(&path, buf, coalesce, &mut scratch)? {
             self.buffer = remaining;
         } else {
             self.files.push(path);
@@ -1163,13 +1278,27 @@ impl Runs {
             }
             (self.files, pass) = (longer, pass + 1);
         }
-        self.settle();
+        let mut scratch = Vec::new();
+        self.settle(&mut scratch);
         Merged::open(&self.files, std::mem::take(&mut self.buffer))
     }
 }
 
-fn settle_records(records: &mut Vec<[u64; 2]>, coalesce: bool) {
-    records.sort_unstable();
+fn settle_records(records: &mut Vec<[u64; 2]>, coalesce: bool, scratch: &mut Vec<[u64; 2]>) {
+    if records.len() < RADIX_MIN || records.len() >= u32::MAX as usize {
+        records.sort_unstable();
+    } else {
+        crate::radix::sort_keys(records, scratch, |record| record[0]);
+        if !coalesce {
+            for run in records.chunk_by_mut(|a, b| a[0] == b[0]) {
+                match run {
+                    [a, b] if a[1] > b[1] => std::mem::swap(a, b),
+                    [_, _, _, ..] => run.sort_unstable_by_key(|r| r[1]),
+                    _ => {}
+                }
+            }
+        }
+    }
     if coalesce {
         records.dedup_by(|next, kept| {
             let same = next[0] == kept[0];
@@ -1187,9 +1316,10 @@ fn write_run(
     path: &Path,
     mut records: Vec<[u64; 2]>,
     coalesce: bool,
+    scratch: &mut Vec<[u64; 2]>,
 ) -> Result<Option<Vec<[u64; 2]>>, IndexError> {
     let before = records.len();
-    settle_records(&mut records, coalesce);
+    settle_records(&mut records, coalesce, scratch);
     if coalesce && records.len() <= before / 2 {
         return Ok(Some(records));
     }
@@ -1504,5 +1634,49 @@ mod merge_tests {
             fast_sec * 1e3,
             ref_sec / fast_sec,
         );
+    }
+
+    /// `VoteCache` pre-aggregation and radix `settle_records` preserve exact vote sums.
+    #[test]
+    fn vote_cache_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut random = crate::test_support::rng(0x707e_cac4);
+        let buckets: Vec<Mutex<Runs>> = (0..BUCKETS)
+            .map(|b| Mutex::new(Runs::new(dir.path().join(format!("v_{b}")), 2_048, true)))
+            .collect();
+        let mut cache = VoteCache::new();
+        let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
+        let mut scratch = Vec::new();
+        let mut expected = std::collections::BTreeMap::<u64, u64>::new();
+        for _ in 0..20_000 {
+            let follower = random.random_range(0..500u64);
+            let leader = follower + 1 + random.random_range(0..20u64);
+            let pair = (follower << 32) | leader;
+            let word = vote_word(1, random.random_range(1..1_000));
+            expected
+                .entry(pair)
+                .and_modify(|sum| *sum = add_votes(*sum, word))
+                .or_insert(word);
+            cache
+                .push(pair, word, &mut local, &buckets, &mut scratch)
+                .unwrap();
+        }
+        cache.drain(&mut local, &buckets, &mut scratch).unwrap();
+        for (b, buf) in local.iter_mut().enumerate() {
+            if !buf.is_empty() {
+                extend_unlocked(&buckets[b], buf, &mut scratch).unwrap();
+            }
+        }
+        let mut got = std::collections::BTreeMap::new();
+        for bucket in buckets {
+            let runs = bucket.into_inner().unwrap();
+            for rec in runs.merge().unwrap() {
+                let [pair, word] = rec.unwrap();
+                got.entry(pair)
+                    .and_modify(|sum| *sum = add_votes(*sum, word))
+                    .or_insert(word);
+            }
+        }
+        assert_eq!(got, expected);
     }
 }
