@@ -2065,6 +2065,7 @@ impl ClusterSequence {
     /// Lends the clean bases `range` of a slot or entry to `visit` as 2-bit codes when they copy
     /// contiguous reference tiles forward without a change, reading no tile and slices only when
     /// local. `None` for reverse, edited, literal, undecoded, or >4-tile spans.
+    #[allow(dead_code)]
     pub(crate) fn lend_copy<T>(
         &self,
         slot: usize,

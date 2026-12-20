@@ -1509,11 +1509,11 @@ fn encode_tile_inner(
 
 /// Borrows the raw 2-bit payload of `stored` when tagged `BLOCK_RAW` (`Ok(None)` for compressed
 /// tiles), verifying the trailing CRC-32 unless `verified` is already set.
-pub(crate) fn raw_tile_payload<'a>(
-    stored: &'a [u8],
+pub(crate) fn raw_tile_payload(
+    stored: &[u8],
     bases: usize,
     verified: bool,
-) -> Result<Option<&'a [u8]>, IndexError> {
+) -> Result<Option<&[u8]>, IndexError> {
     let damaged = || IndexError::Checksum("stored block".into());
     let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
     let (&tag, payload) = body.split_last().ok_or_else(damaged)?;

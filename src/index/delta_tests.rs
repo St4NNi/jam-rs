@@ -1696,10 +1696,9 @@ fn unpacked(view: CleanPackedView<'_>) -> Vec<u8> {
     out
 }
 
-/// Windows that copy contiguous reference tiles without edits lend those tiles directly: cold
-/// mapped `BLOCK_RAW` tiles without caching, up to 4 contiguous tiles, and both strands via
-/// `lend_copy_oriented` / `visit_copied_oriented`. Unmapped cold tiles, edited/ambiguous windows,
-/// and >4-tile spans lend nothing; `lend_copy` stays forward-only.
+/// Windows copying up to 4 contiguous reference tiles without edits lend directly (including cold
+/// mapped `BLOCK_RAW` tiles without caching and both strands via `lend_copy_oriented`). Unmapped
+/// cold tiles, edited/ambiguous windows, and >4-tile spans lend nothing; `lend_copy` stays forward.
 #[test]
 fn copies_lend_tiles() {
     let tile = 4_096u64;
@@ -1818,7 +1817,11 @@ fn copies_lend_tiles() {
     // Local literal reads (both raw and compressed) never insert Block::Literal into DecodedCache.
     let rep_lit = random_bases(&mut random, 16_000);
     let lit_only = one_contig("lit", b"AAAATTTT".repeat(4_000));
-    let lit_enc = encode_entries(&one_contig("rep", rep_lit), &[lit_only.clone()], &options);
+    let lit_enc = encode_entries(
+        &one_contig("rep", rep_lit),
+        std::slice::from_ref(&lit_only),
+        &options,
+    );
     let lit_cache = DecodedCache::new(CACHE_BYTES);
     let lit_cluster = ClusterSequence::open_in(
         Arc::new(lit_enc.bytes),
