@@ -17,12 +17,12 @@ use super::order::{
 };
 use super::packed::{
     BLOCK_BYTES, PackedSequence, PackedWriter, encode_superblocks, frame_bytes, patch_meta_frames,
-    read_table_header, train_raw_frames, unpack_raw_frames,
+    read_table_header, train_raw_frames, unpack_2bit_slice, unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
-    ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, RouteCounts, Routes, Samples, owner,
-    pack_group_lists, parts, route,
+    ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, PackedVisit, RouteCounts, Routes, Samples,
+    owner, pack_group_lists, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -37,7 +37,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1275,12 +1275,132 @@ fn write_mixed(
     }))
 }
 
+/// Packed base bytes per raw 4 KiB frame (excluding the trailing CRC-32) and bases per frame.
+const BLOCK_DATA: u64 = BLOCK_BYTES - 4;
+const FRAME_BASES: u64 = 4 * BLOCK_DATA;
+/// Raw 4 KiB frames buffered per sequential read (256 KiB per reader).
+const READER_FRAMES: usize = 64;
+/// High bit marking a compressed piece in `Pieces::frames_at`.
+const COMP_BIT: u64 = 1 << 63;
+
+/// Computes the byte offset where base frames begin in a standalone piece file.
+fn piece_frames_at(source: &dyn ReadAt) -> Result<u64, IndexError> {
+    let mut head = [0u8; 72];
+    source.read_exact_at(0, &mut head)?;
+    let table_at = u64::from(u32::from_le_bytes(head[20..24].try_into().unwrap()));
+    let raw_inline = u32::from_le_bytes(head[52..56].try_into().unwrap());
+    let inline = u64::from(raw_inline & !(1 << 31));
+    let extra = if (raw_inline & (1 << 31)) != 0 { 8 } else { 0 };
+    let table_bytes = u64::from_le_bytes(head[56..64].try_into().unwrap());
+    table_at
+        .checked_add(table_bytes)
+        .and_then(|end| end.checked_add(inline))
+        .and_then(|end| end.checked_add(extra))
+        .filter(|&end| end <= source.size())
+        .ok_or_else(|| IndexError::format("packed sequence layout"))
+}
+
+/// Sequential reader over raw 4 KiB base frames of a self-written Pass-1 piece, skipping
+/// redundant per-frame CRC-32 checks and per-contig `pread` syscalls.
+struct RawFrameReader {
+    file: std::fs::File,
+    path: PathBuf,
+    frames_at: u64,
+    total_frames: u64,
+    file_pos: u64,
+    buf: Vec<u8>,
+    first_frame: u64,
+    loaded: usize,
+}
+
+impl RawFrameReader {
+    fn open(path: &Path, frames_at: u64, bases: u64) -> Result<Self, IndexError> {
+        let mut file = std::fs::File::open(path).at(path)?;
+        let total_frames = bases.div_ceil(FRAME_BASES);
+        if total_frames > 0 {
+            file.seek(SeekFrom::Start(frames_at)).at(path)?;
+        }
+        let cap_frames = (total_frames as usize).min(READER_FRAMES);
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            frames_at,
+            total_frames,
+            file_pos: if total_frames > 0 { frames_at } else { 0 },
+            buf: vec![0u8; cap_frames * BLOCK_BYTES as usize],
+            first_frame: 0,
+            loaded: 0,
+        })
+    }
+
+    fn frame(&mut self, frame_idx: u64) -> Result<&[u8], IndexError> {
+        if frame_idx >= self.first_frame && (frame_idx - self.first_frame) < self.loaded as u64 {
+            let off = (frame_idx - self.first_frame) as usize * BLOCK_BYTES as usize;
+            return Ok(&self.buf[off..off + BLOCK_DATA as usize]);
+        }
+        let count = (self.total_frames - frame_idx).min(READER_FRAMES as u64) as usize;
+        let bytes = count * BLOCK_BYTES as usize;
+        let offset = self.frames_at + frame_idx * BLOCK_BYTES;
+        if self.file_pos != offset {
+            self.file.seek(SeekFrom::Start(offset)).at(&self.path)?;
+            self.file_pos = offset;
+        }
+        self.file
+            .read_exact(&mut self.buf[..bytes])
+            .at(&self.path)?;
+        self.file_pos += bytes as u64;
+        self.first_frame = frame_idx;
+        self.loaded = count;
+        Ok(&self.buf[..BLOCK_DATA as usize])
+    }
+
+    fn visit_span(
+        &mut self,
+        range: Range<u64>,
+        mut visit: impl FnMut(&[u8], usize, usize),
+    ) -> Result<(), IndexError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut pos = range.start;
+        while pos < range.end {
+            let frame_idx = pos / FRAME_BASES;
+            let in_frame = (pos % FRAME_BASES) as usize;
+            let take = ((range.end - pos).min(FRAME_BASES - in_frame as u64)) as usize;
+            let data = self.frame(frame_idx)?;
+            visit(data, in_frame, take);
+            pos += take as u64;
+        }
+        Ok(())
+    }
+
+    fn unpack_contig(
+        &mut self,
+        table: &ContigTable,
+        range: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        out.clear();
+        out.reserve((range.end - range.start) as usize);
+        self.visit_span(range.clone(), |data, in_frame, take| {
+            unpack_2bit_slice(data, 0, in_frame as u64..(in_frame + take) as u64, out);
+        })?;
+        for run in table.runs_in(range.clone()) {
+            let from = (run.start.max(range.start) - range.start) as usize;
+            let to = ((run.start + u64::from(run.length)).min(range.end) - range.start) as usize;
+            out[from..to].fill(run.byte);
+        }
+        Ok(())
+    }
+}
+
 /// The pieces of Pass 1 of routed samples, read one contig at a time, with the contig tables
 /// that fit `TABLE_BYTES` kept once read.
 struct Pieces<'a> {
     paths: &'a [PathBuf],
     tables: Vec<OnceLock<Arc<ContigTable>>>,
     base_bytes: Vec<AtomicU64>,
+    frames_at: Vec<AtomicU64>,
     held: AtomicU64,
 }
 
@@ -1290,36 +1410,43 @@ impl<'a> Pieces<'a> {
             paths,
             tables: (0..paths.len()).map(|_| OnceLock::new()).collect(),
             base_bytes: (0..paths.len()).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            frames_at: (0..paths.len()).map(|_| AtomicU64::new(u64::MAX)).collect(),
             held: AtomicU64::new(0),
         }
     }
 
-    /// The piece of `sample` and its contig table.
-    fn open(&self, sample: usize) -> Result<(Arc<dyn ReadAt>, Arc<ContigTable>), IndexError> {
-        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&self.paths[sample])?);
+    /// The contig table and `(frames_at, compressed)` of `sample`, avoiding `LocalFile::open`
+    /// when the table is already cached.
+    fn table_info(&self, sample: usize) -> Result<(Arc<ContigTable>, u64, bool), IndexError> {
         if let Some(table) = self.tables[sample].get() {
-            return Ok((source, table.clone()));
+            let tagged = self.frames_at[sample].load(Ordering::Acquire);
+            return Ok((table.clone(), tagged & !COMP_BIT, (tagged & COMP_BIT) != 0));
         }
-        let (table, header_names) = read_table_header(source.as_ref())?;
+        let source = LocalFile::open(&self.paths[sample])?;
+        let (table, header_names) = read_table_header(&source)?;
         let stored = header_names.stored_base_bytes(table.bases());
-        self.base_bytes[sample].store(stored, Ordering::Relaxed);
+        let frames_at = piece_frames_at(&source)?;
+        let compressed = header_names.base_bytes.is_some();
+        let tagged = frames_at | if compressed { COMP_BIT } else { 0 };
+        self.base_bytes[sample].store(stored, Ordering::Release);
+        self.frames_at[sample].store(tagged, Ordering::Release);
         let table = Arc::new(table);
         let bytes = table.memory_bytes() as u64;
         let fits = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes <= TABLE_BYTES;
         if !(fits && self.tables[sample].set(table.clone()).is_ok()) {
             self.held.fetch_sub(bytes, Ordering::Relaxed);
         }
-        Ok((source, table))
+        Ok((table, frames_at, compressed))
     }
 
     /// Stored base-frame bytes of the Pass 1 piece of `sample`.
     fn base_bytes(&self, sample: usize) -> Result<u64, IndexError> {
-        let cached = self.base_bytes[sample].load(Ordering::Relaxed);
+        let cached = self.base_bytes[sample].load(Ordering::Acquire);
         if cached != u64::MAX {
             return Ok(cached);
         }
-        self.open(sample)?;
-        Ok(self.base_bytes[sample].load(Ordering::Relaxed))
+        self.table_info(sample)?;
+        Ok(self.base_bytes[sample].load(Ordering::Acquire))
     }
 
     /// Calls `visit(contig, bases)` for the contigs `wanted`, sorted, of the piece of `sample`,
@@ -1330,7 +1457,35 @@ impl<'a> Pieces<'a> {
         wanted: Option<&[usize]>,
         visit: &mut ContigVisit<'_>,
     ) -> Result<(), IndexError> {
-        let (source, table) = self.open(sample)?;
+        let (table, frames_at, compressed) = self.table_info(sample)?;
+        if !compressed {
+            let mut reader = RawFrameReader::open(&self.paths[sample], frames_at, table.bases())?;
+            let blocks = table.contig_count().div_ceil(CONTIG_BLOCK);
+            let (mut ranges, mut bases) = (Vec::with_capacity(CONTIG_BLOCK), Vec::new());
+            let (mut block, mut next) = (0, 0);
+            while block < blocks {
+                if let Some(wanted) = wanted {
+                    let Some(&contig) = wanted.get(next) else {
+                        break;
+                    };
+                    block = block.max(contig / CONTIG_BLOCK);
+                }
+                table.block_contigs(block, |contig, range| ranges.push((contig, range)))?;
+                for (contig, range) in ranges.drain(..) {
+                    if let Some(wanted) = wanted {
+                        if wanted.get(next) != Some(&contig) {
+                            continue;
+                        }
+                        next += 1;
+                    }
+                    reader.unpack_contig(&table, range, &mut bases)?;
+                    visit(contig, &bases)?;
+                }
+                block += 1;
+            }
+            return Ok(());
+        }
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&self.paths[sample])?);
         read_contigs(source, table, wanted, visit)
     }
 }
@@ -1341,7 +1496,7 @@ impl Samples for Pieces<'_> {
     }
 
     fn extent(&self, sample: usize) -> Result<Extent, IndexError> {
-        let (_, table) = self.open(sample)?;
+        let (table, _, _) = self.table_info(sample)?;
         let contigs = table.contig_count() as u64;
         Ok(Extent {
             contigs,
@@ -1351,6 +1506,44 @@ impl Samples for Pieces<'_> {
 
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError> {
         self.read(sample, None, visit)
+    }
+
+    fn with_packed(&self, sample: usize, visit: &mut PackedVisit<'_>) -> Result<bool, IndexError> {
+        let (table, frames_at, compressed) = self.table_info(sample)?;
+        if compressed {
+            return Ok(false);
+        }
+        let mut reader = RawFrameReader::open(&self.paths[sample], frames_at, table.bases())?;
+        let blocks = table.contig_count().div_ceil(CONTIG_BLOCK);
+        let mut ranges = Vec::with_capacity(CONTIG_BLOCK);
+        for block in 0..blocks {
+            table.block_contigs(block, |contig, range| ranges.push((contig, range)))?;
+            for (contig, range) in ranges.drain(..) {
+                let len = range.end - range.start;
+                let mut feed = |hasher: &mut super::router::ContigHasher<'_>| {
+                    let mut pos = range.start;
+                    for run in table.runs_in(range.clone()) {
+                        let run_start = run.start.max(range.start);
+                        let run_end = (run.start + u64::from(run.length)).min(range.end);
+                        if run_start > pos {
+                            reader.visit_span(pos..run_start, |data, off, take| {
+                                hasher.push_packed(data, off, take);
+                            })?;
+                        }
+                        hasher.reset();
+                        pos = pos.max(run_end);
+                    }
+                    if pos < range.end {
+                        reader.visit_span(pos..range.end, |data, off, take| {
+                            hasher.push_packed(data, off, take);
+                        })?;
+                    }
+                    Ok(())
+                };
+                visit(contig, len, &mut feed)?;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1590,13 +1783,26 @@ struct PieceContigs {
 impl PieceContigs {
     fn read(path: &Path) -> Result<Self, IndexError> {
         let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
-        let table = PackedSequence::read_contig_table(source.as_ref())?;
-        let packed = PackedSequence::open(source, table);
+        let (table, header_names) = read_table_header(source.as_ref())?;
+        let table = Arc::new(table);
+        let mut ranges = Vec::with_capacity(table.contig_count());
+        for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
+            table.block_contigs(block, |_, range| ranges.push(range))?;
+        }
         let mut bases = Vec::new();
-        packed.read_bases(0..packed.bases(), &mut bases)?;
-        let ranges = (0..packed.contig_count())
-            .map(|contig| packed.contig_range(contig))
-            .collect::<Result<_, _>>()?;
+        let raw = header_names.base_bytes.is_none();
+        let frames_at = if raw {
+            Some(piece_frames_at(source.as_ref())?)
+        } else {
+            None
+        };
+        let packed = PackedSequence::open_checked(source, table.clone(), header_names);
+        if let Some(frames_at) = frames_at {
+            let mut reader = RawFrameReader::open(path, frames_at, table.bases())?;
+            reader.unpack_contig(&table, 0..table.bases(), &mut bases)?;
+        } else {
+            packed.read_bases(0..packed.bases(), &mut bases)?;
+        }
         let names = packed.contig_names()?;
         Ok(Self {
             names,

@@ -2648,3 +2648,52 @@ fn deferred_raw_digests() {
     assert!(got.values().all(|hex| hex.len() == 64));
     assert_eq!(got, expected);
 }
+
+/// Unchecked Pass-1 `PieceContigs::read` and `Pieces::read` match `PackedSequence::read_bases`
+/// across multi-block (>256 contigs) raw pieces with N runs.
+#[test]
+fn piece_read_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0x91ec_e101);
+    let contigs: Vec<Vec<u8>> = (0..320)
+        .map(|i| {
+            let len = if i % 29 == 0 {
+                0
+            } else {
+                random.random_range(10..400)
+            };
+            let mut seq = random_bases(&mut random, len);
+            if len > 25 && i % 7 == 0 {
+                seq[10..18].fill(b'N');
+            }
+            seq
+        })
+        .collect();
+    let path = dir.path().join("p0");
+    let mut writer = PackedWriter::new();
+    for (i, seq) in contigs.iter().enumerate() {
+        writer.add_contig(format!("k{i}").as_bytes(), seq).unwrap();
+    }
+    let _rec = write_packed(writer, &path, false).unwrap();
+    let whole = PieceContigs::read(&path).unwrap();
+    assert_eq!(whole.contigs().len(), contigs.len());
+    for (i, (name, bases)) in whole.contigs().into_iter().enumerate() {
+        assert_eq!(name, format!("k{i}").as_bytes());
+        assert_eq!(bases, contigs[i].as_slice());
+    }
+    let paths = [path];
+    let pieces = Pieces::new(&paths);
+    let wanted = [0, 7, 128, 255, 256, 257, 319];
+    let mut got = Vec::new();
+    pieces
+        .read(0, Some(&wanted), &mut |c, b| {
+            got.push((c, b.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(got.len(), wanted.len());
+    for ((c, b), &idx) in got.into_iter().zip(&wanted) {
+        assert_eq!(c, idx);
+        assert_eq!(b, contigs[idx]);
+    }
+}
