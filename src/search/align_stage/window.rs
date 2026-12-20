@@ -632,7 +632,7 @@ pub(super) fn probe_literal(
     range: &Range<u64>,
     query: &PreparedQuery,
     config: &AlignStageConfig,
-    mut out: Option<&mut Vec<u8>>,
+    out: Option<&mut Vec<u8>>,
 ) -> PackedProbe {
     if proofs_disabled() {
         return PackedProbe::Missed;
@@ -648,7 +648,7 @@ pub(super) fn probe_literal(
             {
                 return PackedProbe::Empty(anchors);
             }
-            if let Some(buf) = out.as_deref_mut()
+            if let Some(buf) = out
                 && v.len as u64 == expected_len
             {
                 decode_packed_view(v.chunks, v.first_base_offset, v.len, false, buf);

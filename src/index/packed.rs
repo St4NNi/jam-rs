@@ -6,7 +6,7 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::{ClusterSequence, DecodedCache, ExactKey};
+use super::delta::{ClusterSequence, DecodedCache, ExactKey, LitTiles};
 use super::placement::Placement;
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
@@ -1786,6 +1786,8 @@ pub struct PackedSequence {
     cluster: Option<ClusterMember>,
     /// The placement and packs of a mixed sample, whose frames hold only its own contigs.
     pub(super) mixed: Option<Arc<MixedSample>>,
+    /// Per-entry prefetched literal tiles populated on CephFS before aligning, dropped with self.
+    lits: OnceLock<Arc<LitTiles>>,
 }
 
 /// Opens the slot packs of a shard by their place in its list of clusters.
@@ -1906,7 +1908,12 @@ impl Clone for ClusterMember {
 impl ClusterMember {
     /// Bases `range` (entry coordinates) from the bases read ahead when they hold all of them,
     /// else from the cluster.
-    fn read(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+    fn read(
+        &self,
+        range: Range<u64>,
+        lits: Option<&LitTiles>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
         if let Some((&start, bases)) = self.spans.range(..=range.start).next_back()
             && range.end <= start + bases.len() as u64
         {
@@ -1916,7 +1923,7 @@ impl ClusterMember {
             );
             return Ok(());
         }
-        self.cluster.read_bases(self.local, range, out)
+        self.cluster.read_bases_lits(self.local, range, lits, out)
     }
 }
 
@@ -1946,6 +1953,7 @@ impl PackedSequence {
             advised: false,
             cluster: None,
             mixed: None,
+            lits: OnceLock::new(),
         }
     }
 
@@ -1969,6 +1977,7 @@ impl PackedSequence {
             advised: false,
             cluster: None,
             mixed: None,
+            lits: OnceLock::new(),
         }
     }
 
@@ -1997,6 +2006,7 @@ impl PackedSequence {
                 order: OnceLock::new(),
             }),
             mixed: None,
+            lits: OnceLock::new(),
         })
     }
 
@@ -2219,6 +2229,9 @@ impl PackedSequence {
             found.ok()?;
         }
         self.check_header().ok()?;
+        if self.is_compressed() {
+            let _ = self.load_super();
+        }
         Some(self.split_mixed(mixed, parts.into_iter()))
     }
 
@@ -2286,7 +2299,7 @@ impl PackedSequence {
             for span in spans {
                 let mut bases = Vec::new();
                 let range = start + span.start..start + span.end;
-                member.read(range.clone(), &mut bases)?;
+                member.read(range.clone(), self.lits.get().map(Arc::as_ref), &mut bases)?;
                 read.spans.insert(range.start, bases.into());
             }
             return Ok(Self {
@@ -2331,7 +2344,100 @@ impl PackedSequence {
             advised: self.advised,
             cluster: None,
             mixed: self.mixed.clone(),
+            lits: OnceLock::new(),
         })
+    }
+
+    /// Stores per-entry prefetched literal tiles for subsequent network window reads.
+    pub(crate) fn set_lits(&self, lits: LitTiles) {
+        if !lits.is_empty() {
+            let _ = self.lits.set(Arc::new(lits));
+        }
+    }
+
+    /// Cluster and local member index when this sequence is backed by a whole-entry cluster.
+    pub(crate) fn cluster_member(&self) -> Option<(&Arc<ClusterSequence>, usize)> {
+        self.cluster
+            .as_ref()
+            .map(|member| (&member.cluster, member.local))
+    }
+
+    /// Batch-reads own frames (raw or compressed superblocks) of `windows` on CephFS into the
+    /// entry's caches up to `max_bytes`, avoiding serial per-window reads.
+    pub(crate) fn warm_own_network(&self, windows: &[(u32, &[Range<u64>])], max_bytes: u64) {
+        if self.cluster.is_some() || windows.is_empty() || self.check_header().is_err() {
+            return;
+        }
+        let mut local_ranges: Vec<Range<u64>> = Vec::new();
+        let mut next_local: Option<(usize, u64)> = None;
+        for &(contig, ranges) in windows {
+            let contig = contig as usize;
+            let Ok(bounds) = self.contig_range(contig) else {
+                continue;
+            };
+            let len = bounds.end - bounds.start;
+            let base = match &self.mixed {
+                None => bounds.start,
+                Some(mixed) => {
+                    if mixed.placement.slot(contig).is_some() {
+                        if let Some((expected, loc)) = next_local {
+                            next_local = (expected == contig).then_some((contig + 1, loc));
+                        }
+                        continue;
+                    }
+                    let start = match next_local {
+                        Some((expected, loc)) if expected == contig => Ok(loc),
+                        _ => mixed.placement.local_start(&self.table, contig),
+                    };
+                    let Ok(start) = start else {
+                        next_local = None;
+                        continue;
+                    };
+                    next_local = Some((contig + 1, start + len));
+                    start
+                }
+            };
+            for r in ranges {
+                let end = r.end.min(len);
+                if r.start < end {
+                    local_ranges.push(base + r.start..base + end);
+                }
+            }
+        }
+        if local_ranges.is_empty() {
+            return;
+        }
+        if self.is_compressed() {
+            let mut sbs = Vec::new();
+            for r in local_ranges {
+                let first = (r.start / SUB_BASES) as usize;
+                let last = ((r.end - 1) / SUB_BASES) as usize;
+                for sb in first..=last {
+                    sbs.push(sb);
+                }
+            }
+            sbs.sort_unstable();
+            sbs.dedup();
+            let cap = (max_bytes / (SUB_PACKED as u64)).max(1) as usize;
+            sbs.truncate(cap);
+            let _ = self.read_super_blocks(sbs.into_iter());
+            return;
+        }
+        let mut stored = Vec::new();
+        let mut total = 0u64;
+        for r in local_ranges {
+            if let Some(span) = self.stored_range(r) {
+                let bytes = span.end - span.start;
+                if total.saturating_add(bytes) > max_bytes {
+                    break;
+                }
+                total += bytes;
+                stored.push(span);
+            }
+        }
+        if !stored.is_empty() {
+            let _ = self.read_blocks(stored.into_iter());
+        }
     }
 
     fn read_blocks(
@@ -2993,7 +3099,7 @@ impl PackedSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         if let Some((pack, slot)) = mixed.slot_of(contig, length)? {
-            return pack.read_slot(slot, inner, out);
+            return pack.read_slot_lits(slot, inner, self.lits.get().map(Arc::as_ref), out);
         }
         let start = mixed.placement.local_start(&self.table, contig)?;
         self.read_frames(start + inner.start..start + inner.end, out)?;
@@ -3023,7 +3129,7 @@ impl PackedSequence {
             )));
         }
         if let Some(member) = &self.cluster {
-            return member.read(range, out);
+            return member.read(range, self.lits.get().map(Arc::as_ref), out);
         }
         self.check_header()?;
         match &self.mixed {
@@ -3291,7 +3397,7 @@ impl PackedSequence {
             let inner = range.start.max(bounds.start) - bounds.start
                 ..range.end.min(bounds.end) - bounds.start;
             if let Some((pack, slot)) = mixed.slot_of(contig, bounds.end - bounds.start)? {
-                pack.read_slot(slot, inner, &mut slot_bases)?;
+                pack.read_slot_lits(slot, inner, self.lits.get().map(Arc::as_ref), &mut slot_bases)?;
                 out.extend_from_slice(&slot_bases);
                 continue;
             }

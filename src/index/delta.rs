@@ -103,6 +103,9 @@ const PIECE_BYTES: u64 = 16;
 const FANOUT_BYTES: u64 = 32;
 /// Most contiguous reference tiles lent at once in a zero-copy borrowed view.
 const LEND_TILES: usize = 4;
+/// Temporary per-entry decoded literal tiles `(cluster_id, tile_index)` populated by network batch
+/// prefetch so one-shot CephFS reads avoid serial RPCs without polluting `DecodedCache::tiles`.
+pub(crate) type LitTiles = FastMap<(u64, usize), Arc<[u8]>>;
 /// Maximum RAM spent stashing unmapped literal codes across Pass A to skip Pass B disk rereads.
 pub(crate) const STASH_CAP: usize = 64 << 20;
 
@@ -2468,13 +2471,25 @@ impl ClusterSequence {
 
     /// Replaces `out` with bases `range` of an entry (entry coordinates) as upper case ASCII.
     /// Every block is checked against its CRC-32, and every base must be rebuilt.
+    #[cfg(test)]
     pub(crate) fn read_bases(
         &self,
         entry: usize,
         range: Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        self.read_slot(entry, range.clone(), out)?;
+        self.read_bases_lits(entry, range, None, out)
+    }
+
+    /// As `read_bases`, consulting optional per-entry prefetched literal tiles before I/O.
+    pub(crate) fn read_bases_lits(
+        &self,
+        entry: usize,
+        range: Range<u64>,
+        lits: Option<&LitTiles>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        self.read_slot_lits(entry, range.clone(), lits, out)?;
         if let ClusterDir::Contigs(c) = &self.dir
             && let Some(table) = c.tables.get(entry)
         {
@@ -2509,10 +2524,22 @@ impl ClusterSequence {
     /// Replaces `out` with the clean bases `range` of a slot (from zero in the slot) as upper
     /// case ASCII. Bytes of ambiguity runs read as A: the sample that owns a slot overlays its
     /// runs once. Every block is checked against its CRC-32, and every base must be rebuilt.
+    #[cfg(test)]
     pub(crate) fn read_slot(
         &self,
         slot: usize,
         range: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        self.read_slot_lits(slot, range, None, out)
+    }
+
+    /// As `read_slot`, consulting optional per-entry prefetched literal tiles before I/O.
+    pub(crate) fn read_slot_lits(
+        &self,
+        slot: usize,
+        range: Range<u64>,
+        lits: Option<&LitTiles>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         out.clear();
@@ -2536,7 +2563,7 @@ impl ClusterSequence {
         if let Some(Decoded::Whole(blocks)) = whole {
             unpack_blocks(&blocks, range.clone(), out);
         } else {
-            self.rebuild(slot, page.as_deref(), &range, out)?;
+            self.rebuild_with(slot, page.as_deref(), &range, lits, out)?;
         }
         if out.len() as u64 != range.end - range.start {
             return Err(coverage_wrong());
@@ -2613,6 +2640,17 @@ impl ClusterSequence {
         range: &Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
+        self.rebuild_with(entry, page, range, None, out)
+    }
+
+    fn rebuild_with(
+        &self,
+        entry: usize,
+        page: Option<&SlotPage>,
+        range: &Range<u64>,
+        lits: Option<&LitTiles>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
         if range.is_empty() {
             return Ok(());
         }
@@ -2635,8 +2673,56 @@ impl ClusterSequence {
             return Ok(());
         }
         let (index, literals, local) = self.member_tables(entry, page)?;
+        // When every slice for `range` is already cached (e.g. after network batch prefetch),
+        // load only the exact referenced `Rep` and `Literal` tiles instead of all row candidates.
+        let slices = self.slice_blocks_in(index, literals, local, entry, range);
+        let cached_slices: Option<Vec<Arc<SliceIndex>>> = slices
+            .iter()
+            .map(|&block| self.cached_slice(block))
+            .collect();
+        if let Some(decoded_slices) = cached_slices {
+            let mut blocks = Vec::with_capacity(slices.len() + 4);
+            let mut found = Vec::with_capacity(slices.len() + 4);
+            let mut need_rep = Vec::new();
+            for (&block, slice) in slices.iter().zip(decoded_slices) {
+                if let Block::Slice(t, _) = block
+                    && slice.pieces_of(entry, range).next().is_some()
+                {
+                    need_rep.push(t);
+                }
+                blocks.push(block);
+                found.push(Some(Decoded::Slice(slice)));
+            }
+            need_rep.sort_unstable();
+            need_rep.dedup();
+            for t in need_rep {
+                let block = Block::Rep(t);
+                blocks.push(block);
+                found.push(self.decoded.get_block(self.id, block));
+            }
+            for t in self.literal_tiles_in(literals, local, range) {
+                let block = Block::Literal(t);
+                let hit = lits
+                    .and_then(|map| map.get(&(self.id, t)).cloned().map(Decoded::Tile))
+                    .or_else(|| self.decoded.get_block(self.id, block));
+                blocks.push(block);
+                found.push(hit);
+            }
+            let mut order: Vec<usize> = (0..blocks.len()).collect();
+            order.sort_unstable_by_key(|&i| blocks[i]);
+            let blocks: Vec<Block> = order.iter().map(|&i| blocks[i]).collect();
+            let mut found: Vec<Option<Decoded>> = order.iter().map(|&i| found[i].take()).collect();
+            if found.iter().any(Option::is_none) {
+                self.fill_with(&blocks, &mut found, page, |_| true)?;
+            }
+            let decoded: Vec<Decoded> = found
+                .into_iter()
+                .map(|d| d.ok_or_else(layout_wrong))
+                .collect::<Result<_, _>>()?;
+            return self.copy_parts(literals, local, entry, range, &blocks, &decoded, out);
+        }
         let blocks = self.blocks_in(index, literals, local, entry, range);
-        let (blocks, decoded) = self.decode_member(entry, page, range, blocks)?;
+        let (blocks, decoded) = self.decode_member_lits(entry, page, range, blocks, lits)?;
         self.copy_parts(literals, local, entry, range, &blocks, &decoded, out)
     }
 
@@ -2995,14 +3081,24 @@ impl ClusterSequence {
     /// The blocks of a member read with their data, in block order, from one lookup in the
     /// cache. Only when all cluster bytes are local and a candidate tile is not decoded, it reads
     /// the slices first, then the tiles their pieces copy. Other reads stay one round.
-    fn decode_member(
+    fn decode_member_lits(
         &self,
         entry: usize,
         page: Option<&SlotPage>,
         range: &Range<u64>,
         blocks: Vec<Block>,
+        lits: Option<&LitTiles>,
     ) -> Result<(Vec<Block>, Vec<Decoded>), IndexError> {
-        let mut found = self.cached(&blocks);
+        let mut found: Vec<Option<Decoded>> = (blocks.iter())
+            .map(|&block| {
+                if let (Block::Literal(t), Some(map)) = (block, lits)
+                    && let Some(tile) = map.get(&(self.id, t))
+                {
+                    return Some(Decoded::Tile(Arc::clone(tile)));
+                }
+                self.decoded.get_block(self.id, block)
+            })
+            .collect();
         let rep = |block: &Block| matches!(block, Block::Rep(_));
         let missing = (blocks.iter().zip(&found)).any(|(block, data)| rep(block) && data.is_none());
         if !(self.local && missing) {
@@ -3825,6 +3921,167 @@ impl ClusterSequence {
         if self.source.read_exact_at(range.start, &mut buf).is_ok() {
             self.install_page(page, &buf);
         }
+    }
+
+    /// Uncached slice blocks touched by `requests`: `(tile, group, page_idx, stored_range)`.
+    pub(crate) fn missing_slices(
+        &self,
+        requests: &[(usize, Range<u64>)],
+    ) -> Vec<(usize, usize, Option<usize>, Range<u64>)> {
+        let mut items = Vec::new();
+        for &(entry, ref range) in requests {
+            if entry == 0 || entry >= self.entry_count || range.is_empty() {
+                continue;
+            }
+            let (page_idx, page) = match &self.dir {
+                ClusterDir::Contigs(_) => (None, None),
+                ClusterDir::Slots(_) => {
+                    let p = (entry - 1) / SLOT_PAGE;
+                    let Some(page) = self.cached_page(p) else {
+                        continue;
+                    };
+                    (Some(p), Some(page))
+                }
+            };
+            let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
+                continue;
+            };
+            let range = range.start..range.end.min(bases);
+            if range.is_empty() {
+                continue;
+            }
+            let Ok((index, literals, local)) = self.member_tables(entry, page.as_deref()) else {
+                continue;
+            };
+            for block in self.slice_blocks_in(index, literals, local, entry, &range) {
+                if let Block::Slice(t, g) = block
+                    && self.cached_slice(block).is_none()
+                {
+                    let stored = self.stored_in(block, page.as_deref());
+                    if !stored.is_empty() {
+                        items.push((t, g, page_idx, stored));
+                    }
+                }
+            }
+        }
+        items.sort_unstable_by_key(|&(t, g, _, _)| (t, g));
+        items.dedup_by_key(|item| (item.0, item.1));
+        items
+    }
+
+    /// Decodes a pre-fetched slice block into `DecodedCache::meta`; ignores errors for demand reads.
+    pub(crate) fn install_slice(
+        &self,
+        tile: usize,
+        group: usize,
+        page_idx: Option<usize>,
+        stored: &[u8],
+    ) {
+        let block = Block::Slice(tile, group);
+        if self.cached_slice(block).is_some() {
+            return;
+        }
+        let page = match page_idx {
+            Some(p) => match self.cached_page(p) {
+                Some(page) => Some(page),
+                None => return,
+            },
+            None => None,
+        };
+        if let Ok(slice) = SliceIndex::decode(self, (tile, group), stored, page.as_deref()) {
+            self.decoded.insert((self.id, block), Decoded::Slice(slice));
+        }
+    }
+
+    /// Exact uncached `Rep` (`is_lit == false`) and `Literal` (`is_lit == true`) tiles referenced
+    /// by `requests` from resident `SlotPage` and `SliceIndex` metadata: `(is_lit, tile, range)`.
+    pub(crate) fn needed_tiles(
+        &self,
+        requests: &[(usize, Range<u64>)],
+    ) -> Vec<(bool, usize, Range<u64>)> {
+        let mut tiles = Vec::new();
+        for &(entry, ref range) in requests {
+            if entry >= self.entry_count || range.is_empty() {
+                continue;
+            }
+            let page = match &self.dir {
+                ClusterDir::Contigs(_) => None,
+                ClusterDir::Slots(_) if entry == 0 => None,
+                ClusterDir::Slots(_) => match self.cached_page((entry - 1) / SLOT_PAGE) {
+                    Some(page) => Some(page),
+                    None => continue,
+                },
+            };
+            let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
+                continue;
+            };
+            let range = range.start..range.end.min(bases);
+            if range.is_empty() {
+                continue;
+            }
+            if entry == 0 {
+                for t in range.start / self.tile..=(range.end - 1) / self.tile {
+                    let t = t as usize;
+                    if !self.decoded.contains(self.id, Block::Rep(t)) {
+                        tiles.push((false, t, self.rep_at.get(t)));
+                    }
+                }
+                continue;
+            }
+            let Ok((index, literals, local)) = self.member_tables(entry, page.as_deref()) else {
+                continue;
+            };
+            for block in self.slice_blocks_in(index, literals, local, entry, &range) {
+                if let (Block::Slice(t, _), Some(slice)) = (block, self.cached_slice(block))
+                    && slice.pieces_of(entry, &range).next().is_some()
+                    && !self.decoded.contains(self.id, Block::Rep(t))
+                {
+                    tiles.push((false, t, self.rep_at.get(t)));
+                }
+            }
+            for t in self.literal_tiles_in(literals, local, &range) {
+                if !self.decoded.contains(self.id, Block::Literal(t)) {
+                    tiles.push((true, t, self.lit_tiles.get(t)));
+                }
+            }
+        }
+        tiles.sort_unstable_by_key(|&(is_lit, t, _)| (is_lit, t));
+        tiles.dedup_by_key(|item| (item.0, item.1));
+        tiles
+    }
+
+    /// Decodes one pre-fetched `Rep` or `Literal` tile; caches `Rep` (and repeat `Literal`) tiles
+    /// in `DecodedCache::tiles`, returning decoded `Literal` tiles for temporary entry holding.
+    pub(crate) fn decode_tile_block(
+        &self,
+        is_lit: bool,
+        tile: usize,
+        stored: &[u8],
+    ) -> Option<Arc<[u8]>> {
+        let block = if is_lit {
+            Block::Literal(tile)
+        } else {
+            Block::Rep(tile)
+        };
+        if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, block) {
+            return is_lit.then_some(packed);
+        }
+        let bases = if is_lit {
+            (self.lit_total - tile as u64 * self.tile).min(self.tile)
+        } else {
+            self.tile_bases(tile)
+        };
+        let models = self.models().ok()?;
+        let packed = decode_tile_models(stored, bases as usize, models).ok()?;
+        if packed.len() as u64 != bases.div_ceil(4) {
+            return None;
+        }
+        let arc: Arc<[u8]> = packed.into();
+        if !is_lit || self.decoded.touch_super(self.id, 1, tile) {
+            self.decoded
+                .insert((self.id, block), Decoded::Tile(Arc::clone(&arc)));
+        }
+        is_lit.then_some(arc)
     }
 
     /// The blocks of one entry range, sorted, found in the resident directory alone.
@@ -5653,7 +5910,11 @@ impl SliceIndex {
             {
                 return Err(layout_wrong());
             }
-            let member_bases = cluster.slot_bases(member, page)?;
+            let member_bases = match (&cluster.dir, page) {
+                (ClusterDir::Contigs(c), _) => c.lengths.at(member),
+                (ClusterDir::Slots(_), Some(p)) => p.member_len(member)?,
+                (ClusterDir::Slots(_), None) => return Err(layout_wrong()),
+            };
             let start = piece.offset;
             let end = start.checked_add(u64::from(piece.length));
             let rep_end = u64::from(piece.rep_start) + u64::from(piece.rep_length);
