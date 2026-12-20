@@ -95,6 +95,11 @@ pub(crate) fn parts(owner: Owner) -> (usize, usize) {
 
 /// A visitor of the contigs of a sample: their place and ASCII bases.
 pub(crate) type ContigVisit<'a> = dyn FnMut(usize, &[u8]) -> Result<(), IndexError> + 'a;
+/// Feeds clean 2-bit packed slices of one contig into a `ContigHasher`.
+pub(crate) type PackedFeed<'a> = dyn FnMut(&mut ContigHasher<'_>) -> Result<(), IndexError> + 'a;
+/// A visitor of one contig's place, length, and optional 2-bit feeder.
+pub(crate) type PackedVisit<'a> =
+    dyn FnMut(usize, u64, &mut PackedFeed<'_>) -> Result<(), IndexError> + 'a;
 
 /// The contigs and bases of a sample.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -110,6 +115,12 @@ pub(crate) trait Samples: Sync {
     fn extent(&self, sample: usize) -> Result<Extent, IndexError>;
     /// Calls `visit(contig, bases)` for every contig of `sample` in order, bases as ASCII.
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError>;
+    /// Streams raw 2-bit frames of `sample` into `visit` when available; returns `Ok(false)` to
+    /// fall back to `with_contigs`.
+    fn with_packed(&self, sample: usize, visit: &mut PackedVisit<'_>) -> Result<bool, IndexError> {
+        let _ = (sample, visit);
+        Ok(false)
+    }
 }
 
 /// Slots and bases of one slot pack at most.
@@ -611,9 +622,8 @@ fn sketch_samples(
             |(local, keys, scratch, sort_scratch), sample| {
                 let start = starts[sample - first];
                 let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
-                samples.with_contigs(sample, &mut |contig, sequence| {
-                    lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
-                    let length = sequence.len() as u64;
+                let used_packed = samples.with_packed(sample, &mut |contig, length, feed| {
+                    lengths.push(u32::try_from(length).unwrap_or(u32::MAX));
                     bases += length;
                     if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
                         let floor = if length < SHORT_CONTIG {
@@ -621,7 +631,9 @@ fn sketch_samples(
                         } else {
                             LONG_FLOOR
                         };
-                        fill_keys(sequence, k, floor, keys, scratch);
+                        let mut hasher = ContigHasher::new(k, floor, keys, scratch);
+                        feed(&mut hasher)?;
+                        hasher.finish();
                         let ordinal = start + contig as u64;
                         for &key in keys.iter() {
                             let b = (key as usize) & (BUCKETS - 1);
@@ -634,6 +646,31 @@ fn sketch_samples(
                     }
                     Ok(())
                 })?;
+                if !used_packed {
+                    samples.with_contigs(sample, &mut |contig, sequence| {
+                        lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
+                        let length = sequence.len() as u64;
+                        bases += length;
+                        if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
+                            let floor = if length < SHORT_CONTIG {
+                                SHORT_FLOOR
+                            } else {
+                                LONG_FLOOR
+                            };
+                            fill_keys(sequence, k, floor, keys, scratch);
+                            let ordinal = start + contig as u64;
+                            for &key in keys.iter() {
+                                let b = (key as usize) & (BUCKETS - 1);
+                                local[b].push([key, ordinal]);
+                                if local[b].len() >= LOCAL_RECORDS {
+                                    extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
+                                }
+                            }
+                            count += keys.len() as u64;
+                        }
+                        Ok(())
+                    })?;
+                }
                 for (b, buf) in local.iter_mut().enumerate() {
                     if !buf.is_empty() {
                         extend_unlocked(&buckets[b], buf, sort_scratch)?;
@@ -733,6 +770,153 @@ fn insert_spare(spare: &mut [u64; LONG_FLOOR], floor: usize, key: u64) -> u64 {
         spare[at] = key;
     }
     spare[floor - 1]
+}
+
+/// Streaming canonical k-mer key extractor accepting clean 2-bit packed slices with explicit
+/// gap resets, producing bit-identical keys to `fill_keys` on ASCII bases.
+pub(crate) struct ContigHasher<'a> {
+    k: u32,
+    mask: u64,
+    rev_shift: u32,
+    floor: usize,
+    spare: [u64; LONG_FLOOR],
+    spare_max: u64,
+    forward: u64,
+    reverse: u64,
+    valid: u32,
+    dry_len: usize,
+    last_dry: u64,
+    head: usize,
+    tail: usize,
+    keys: &'a mut Vec<u64>,
+    scratch: &'a mut KeyScratch,
+}
+
+impl<'a> ContigHasher<'a> {
+    fn new(k: u32, floor: usize, keys: &'a mut Vec<u64>, scratch: &'a mut KeyScratch) -> Self {
+        keys.clear();
+        Self {
+            k,
+            mask: (1u64 << (2 * k)) - 1,
+            rev_shift: 2 * (k - 1),
+            floor: floor.clamp(1, LONG_FLOOR),
+            spare: [u64::MAX; LONG_FLOOR],
+            spare_max: u64::MAX,
+            forward: 0,
+            reverse: 0,
+            valid: 0,
+            dry_len: 0,
+            last_dry: u64::MAX,
+            head: 0,
+            tail: 0,
+            keys,
+            scratch,
+        }
+    }
+
+    /// Resets k-mer and dry-window state across an ambiguity run, matching `base_code == None`.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.valid = 0;
+        self.dry_len = 0;
+        self.last_dry = u64::MAX;
+    }
+
+    #[inline(always)]
+    fn push_ready(&mut self, code: u64) {
+        self.forward = ((self.forward << 2) | code) & self.mask;
+        self.reverse = (self.reverse >> 2) | ((3 - code) << self.rev_shift);
+        let key = mix(self.forward.min(self.reverse));
+        if key < KEY_LIMIT {
+            self.keys.push(key);
+            self.dry_len = 0;
+            return;
+        }
+        if key < self.spare_max {
+            self.spare_max = insert_spare(&mut self.spare, self.floor, key);
+        }
+        if self.dry_len < DRY_WINDOW - 1 {
+            self.scratch.dry[self.dry_len] = key;
+            self.dry_len += 1;
+        } else {
+            let min_h = if self.dry_len == DRY_WINDOW - 1 {
+                self.scratch.seed_ring(key, &mut self.head, &mut self.tail)
+            } else {
+                self.scratch
+                    .step_ring(self.dry_len, key, &mut self.head, &mut self.tail)
+            };
+            self.dry_len += 1;
+            if min_h != self.last_dry {
+                self.keys.push(min_h);
+                self.last_dry = min_h;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn push_code(&mut self, code: u64) {
+        if self.valid + 1 < self.k {
+            self.forward = ((self.forward << 2) | code) & self.mask;
+            self.reverse = (self.reverse >> 2) | ((3 - code) << self.rev_shift);
+            self.valid += 1;
+            return;
+        }
+        self.valid = self.k;
+        self.push_ready(code);
+    }
+
+    /// Feeds `len` clean LSB-first 2-bit bases starting at base index `offset` in `packed`.
+    pub(crate) fn push_packed(&mut self, packed: &[u8], offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let mut pos = offset;
+        let end = offset + len;
+        while pos < end && (pos & 3) != 0 {
+            let code = u64::from((packed[pos >> 2] >> (2 * (pos & 3))) & 3);
+            self.push_code(code);
+            pos += 1;
+        }
+        while pos + 4 <= end && self.valid + 1 < self.k {
+            let byte = packed[pos >> 2];
+            self.push_code(u64::from(byte & 3));
+            self.push_code(u64::from((byte >> 2) & 3));
+            self.push_code(u64::from((byte >> 4) & 3));
+            self.push_code(u64::from(byte >> 6));
+            pos += 4;
+        }
+        let full_end = end & !3;
+        if pos < full_end {
+            self.valid = self.k;
+            for &byte in &packed[pos >> 2..full_end >> 2] {
+                self.push_ready(u64::from(byte & 3));
+                self.push_ready(u64::from((byte >> 2) & 3));
+                self.push_ready(u64::from((byte >> 4) & 3));
+                self.push_ready(u64::from(byte >> 6));
+            }
+            pos = full_end;
+        }
+        while pos < end {
+            let code = u64::from((packed[pos >> 2] >> (2 * (pos & 3))) & 3);
+            self.push_code(code);
+            pos += 1;
+        }
+    }
+
+    fn finish(self) {
+        self.keys.sort_unstable();
+        self.keys.dedup();
+        let existing = self.keys.len();
+        for key in self.spare.into_iter().filter(|&key| key != u64::MAX) {
+            if self.keys.len() >= self.floor {
+                break;
+            }
+            if self.keys[..existing].binary_search(&key).is_err() {
+                self.keys.push(key);
+            }
+        }
+        self.keys.sort_unstable();
+    }
 }
 
 /// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT` plus dry
@@ -1633,6 +1817,115 @@ mod merge_tests {
             mbp / fast_sec,
             fast_sec * 1e3,
             ref_sec / fast_sec,
+        );
+    }
+
+    /// 2-bit `ContigHasher` produces bit-identical keys to ASCII `fill_keys` across all bit
+    /// offsets, arbitrary chunk splits, ambiguity resets, homopolymers, and dry boundaries.
+    #[test]
+    fn packed_matches_ascii() {
+        let mut random = crate::test_support::rng(0x2b17_c0de);
+        let mut scratch = KeyScratch::new();
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        let check = |seq: &[u8],
+                     floor: usize,
+                     lead: usize,
+                     chunk: usize,
+                     got: &mut Vec<u64>,
+                     want: &mut Vec<u64>,
+                     scratch: &mut KeyScratch| {
+            fill_keys(seq, KEY_BASES, floor, want, scratch);
+            let mut packed = vec![0u8; (lead + seq.len()).div_ceil(4)];
+            for (i, &b) in seq.iter().enumerate() {
+                if let Some(code) = base_code(b) {
+                    let at = lead + i;
+                    packed[at >> 2] |= code << (2 * (at & 3));
+                }
+            }
+            let mut hasher = ContigHasher::new(KEY_BASES, floor, got, scratch);
+            let mut pos = 0usize;
+            while pos < seq.len() {
+                if base_code(seq[pos]).is_none() {
+                    while pos < seq.len() && base_code(seq[pos]).is_none() {
+                        pos += 1;
+                    }
+                    hasher.reset();
+                    continue;
+                }
+                let start = pos;
+                while pos < seq.len() && base_code(seq[pos]).is_some() {
+                    pos += 1;
+                }
+                let mut cur = start;
+                while cur < pos {
+                    let take = chunk.min(pos - cur);
+                    hasher.push_packed(&packed, lead + cur, take);
+                    cur += take;
+                }
+            }
+            hasher.finish();
+            assert_eq!(got, want, "len={} lead={lead} chunk={chunk}", seq.len());
+        };
+        for lead in 0..4 {
+            for len in [0, 1, 20, 21, 22, 224, 244, 512, 1_024, 4_096] {
+                let seq = crate::test_support::random_bases(&mut random, len);
+                check(
+                    &seq,
+                    SHORT_FLOOR,
+                    lead,
+                    17,
+                    &mut got,
+                    &mut want,
+                    &mut scratch,
+                );
+                check(
+                    &seq,
+                    LONG_FLOOR,
+                    lead,
+                    4_092 * 4,
+                    &mut got,
+                    &mut want,
+                    &mut scratch,
+                );
+            }
+        }
+        for _ in 0..120 {
+            let len = random.random_range(240..3_000);
+            let mut seq = crate::test_support::random_bases(&mut random, len);
+            for _ in 0..random.random_range(0..6) {
+                let at = random.random_range(0..seq.len());
+                let run = random.random_range(1..12).min(seq.len() - at);
+                seq[at..at + run].fill(b'N');
+            }
+            let lead = random.random_range(0..4);
+            let chunk = [1, 3, 19, 64, 513][random.random_range(0..5)];
+            check(
+                &seq,
+                LONG_FLOOR,
+                lead,
+                chunk,
+                &mut got,
+                &mut want,
+                &mut scratch,
+            );
+        }
+        check(
+            &vec![b'A'; 1_500],
+            LONG_FLOOR,
+            3,
+            257,
+            &mut got,
+            &mut want,
+            &mut scratch,
+        );
+        check(
+            &b"ACGTACGT".repeat(300),
+            LONG_FLOOR,
+            2,
+            13,
+            &mut got,
+            &mut want,
+            &mut scratch,
         );
     }
 
