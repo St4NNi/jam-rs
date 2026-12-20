@@ -2014,6 +2014,34 @@ impl ClusterSequence {
         {
             return Ok(None);
         }
+        let mut single: Option<u32> = None;
+        let mut multi = false;
+        'scan: for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
+            for t in self.index.list(slot, k).iter() {
+                match single {
+                    None => single = Some(t),
+                    Some(prev) if prev == t => {}
+                    Some(_) => {
+                        multi = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if !multi {
+            let Some(tile) = single else {
+                return Ok(None);
+            };
+            let t = tile as usize;
+            let block = Block::Slice(t, (slot - 1) / self.group);
+            let slice = match self.cached_slice(block) {
+                Some(slice) => slice,
+                None if !read => return Ok(None),
+                None => self.decode_slice(block)?,
+            };
+            let pieces = slice.pieces_of(slot, &range);
+            return Ok(exact_tile_span(pieces, t as u64 * self.tile, &range));
+        }
         let blocks = self.slice_blocks(slot, &range);
         let decoded = match read {
             true => self.decode(&blocks)?,
@@ -2369,6 +2397,24 @@ impl ClusterSequence {
         }
     }
 
+    /// Looks up one decoded slice directly without allocating.
+    fn cached_slice(&self, block: Block) -> Option<Arc<SliceIndex>> {
+        let entry = self.decoded.get().get(&(self.id, block))?;
+        match entry.value() {
+            Decoded::Slice(slice) => Some(slice.clone()),
+            _ => None,
+        }
+    }
+
+    /// Decodes one missing slice through `flights` and `DecodedCache`.
+    fn decode_slice(&self, block: Block) -> Result<Arc<SliceIndex>, IndexError> {
+        let decoded = self.decode(&[block])?;
+        match decoded.into_iter().next() {
+            Some(Decoded::Slice(slice)) => Ok(slice),
+            _ => Err(layout_wrong()),
+        }
+    }
+
     /// The decoded blocks, from the cache or read in one request of joined ranges and decoded.
     fn decode(&self, blocks: &[Block]) -> Result<Vec<Decoded>, IndexError> {
         let mut found = self.cached(blocks);
@@ -2702,6 +2748,64 @@ fn decoded_with(bytes: usize) -> foyer::Cache<(u64, Block), Decoded> {
         .with_shards(DECODED_SHARDS)
         .with_weighter(|_: &(u64, Block), data: &Decoded| decoded_weight(data))
         .build()
+}
+
+/// Like `exact_chain`, over sorted pieces of one reference tile starting at `tile_start`.
+fn exact_tile_span<'a>(
+    mut pieces: impl Iterator<Item = &'a Placed>,
+    tile_start: u64,
+    range: &Range<u64>,
+) -> Option<ExactSpan> {
+    let first = pieces.next()?;
+    if first.script != 0 || first.start > range.start {
+        return None;
+    }
+    let reverse = first.flags & REVERSE != 0;
+    let pos = |piece: &Placed, at: u64| {
+        let rep = tile_start + u64::from(piece.rep_start);
+        match reverse {
+            true => rep + u64::from(piece.rep_length) - 1 - (at - piece.start),
+            false => rep + (at - piece.start),
+        }
+    };
+    let start_rep = pos(first, range.start);
+    let end = (first.start + u64::from(first.length)).min(range.end);
+    let mut expect = end;
+    let mut last = pos(first, end - 1);
+    if expect != range.end {
+        for piece in pieces {
+            let p_end = piece.start + u64::from(piece.length);
+            let ends = (piece.start.max(range.start), p_end.min(range.end));
+            if piece.script != 0 || (piece.flags & REVERSE != 0) != reverse || ends.0 != expect {
+                return None;
+            }
+            let here = pos(piece, ends.0);
+            let next = if reverse {
+                last.wrapping_sub(1)
+            } else {
+                last + 1
+            };
+            if next != here {
+                return None;
+            }
+            (expect, last) = (ends.1, pos(piece, ends.1 - 1));
+        }
+        if expect != range.end {
+            return None;
+        }
+    }
+    Some(match reverse {
+        true => ExactSpan {
+            reverse,
+            start: last,
+            end: start_rep + 1,
+        },
+        false => ExactSpan {
+            reverse,
+            start: start_rep,
+            end: last + 1,
+        },
+    })
 }
 
 /// The reference bases that a chain of pieces (sorted, with the start of their tile) copies
@@ -3471,22 +3575,120 @@ struct Parsed {
     inserted: Vec<u8>,
 }
 
-/// One decoded edit of a script, `skip` bases after the one before: a substitution by code
-/// `value`, a deletion of `length` reference bases, or an insertion of `length` bases packed in
-/// the inserted bytes of its slice from byte `value`.
+/// Compact 8-byte decoded edit step stored in `SliceIndex::steps`. Top 2 bits of `head` encode
+/// kind (`0` = Snp, `1` = Del, `2` = compact Ins with 20b skip/10b len, `3` = 2-word wide Ins).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Step {
-    skip: u32,
-    length: u32,
-    value: u32,
-    kind: StepKind,
+    head: u32,
+    val: u32,
 }
 
+const STEP_SNP: u32 = 0 << 30;
+const STEP_DEL: u32 = 1 << 30;
+const STEP_INS: u32 = 2 << 30;
+const STEP_WIDE: u32 = 3 << 30;
+const STEP_KIND: u32 = 3 << 30;
+const STEP_SKIP_MAX: u32 = (1 << 30) - 1;
+const INS_SKIP_MAX: u32 = (1 << 20) - 1;
+const INS_LEN_MAX: u32 = (1 << 10) - 1;
+
+/// Unpacked edit operation yielded by iterating compact `Step` records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StepKind {
-    Snp,
-    Del,
-    Ins,
+enum StepOp {
+    Snp { skip: u32, xor: u8 },
+    Del { skip: u32, length: u32 },
+    Ins { skip: u32, length: u32, at: u32 },
+}
+
+impl Step {
+    fn push_snp(out: &mut Vec<Self>, skip: u32, xor: u8) -> Result<(), IndexError> {
+        if skip > STEP_SKIP_MAX {
+            return Err(layout_wrong());
+        }
+        out.push(Self {
+            head: STEP_SNP | skip,
+            val: u32::from(xor),
+        });
+        Ok(())
+    }
+
+    fn push_del(out: &mut Vec<Self>, skip: u32, length: u32) -> Result<(), IndexError> {
+        if skip > STEP_SKIP_MAX {
+            return Err(layout_wrong());
+        }
+        out.push(Self {
+            head: STEP_DEL | skip,
+            val: length,
+        });
+        Ok(())
+    }
+
+    fn push_ins(out: &mut Vec<Self>, skip: u32, length: u32, at: u32) -> Result<(), IndexError> {
+        if skip > STEP_SKIP_MAX {
+            return Err(layout_wrong());
+        }
+        if skip <= INS_SKIP_MAX && length <= INS_LEN_MAX {
+            out.push(Self {
+                head: STEP_INS | (length << 20) | skip,
+                val: at,
+            });
+        } else {
+            out.push(Self {
+                head: STEP_WIDE | skip,
+                val: length,
+            });
+            out.push(Self { head: 0, val: at });
+        }
+        Ok(())
+    }
+}
+
+/// Iterator decoding 8-byte `Step` records into `StepOp` values.
+struct StepIter<'a> {
+    steps: &'a [Step],
+    at: usize,
+}
+
+impl Iterator for StepIter<'_> {
+    type Item = StepOp;
+
+    #[inline]
+    fn next(&mut self) -> Option<StepOp> {
+        let step = *self.steps.get(self.at)?;
+        self.at += 1;
+        Some(match step.head & STEP_KIND {
+            STEP_SNP => StepOp::Snp {
+                skip: step.head & STEP_SKIP_MAX,
+                xor: step.val as u8,
+            },
+            STEP_DEL => StepOp::Del {
+                skip: step.head & STEP_SKIP_MAX,
+                length: step.val,
+            },
+            STEP_INS => StepOp::Ins {
+                skip: step.head & INS_SKIP_MAX,
+                length: (step.head >> 20) & INS_LEN_MAX,
+                at: step.val,
+            },
+            _ => {
+                let next = self
+                    .steps
+                    .get(self.at)
+                    .copied()
+                    .unwrap_or(Step { head: 0, val: 0 });
+                self.at += 1;
+                StepOp::Ins {
+                    skip: step.head & STEP_SKIP_MAX,
+                    length: step.val,
+                    at: next.val,
+                }
+            }
+        })
+    }
+}
+
+fn step_ops(steps: &[Step]) -> StepIter<'_> {
+    StepIter { steps, at: 0 }
 }
 
 /// Reads the stored form of `Slice::encode`, all of its bytes, into its pieces and flat parts.
@@ -3572,33 +3774,23 @@ fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexE
     let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
     for _ in 0..count {
         let head = values.long()?;
-        let (kind, skip, value) = if head & 1 == 0 {
-            (StepKind::Snp, head >> 1, 2u32)
-        } else {
-            match head & 7 {
-                HEAD_TV1 => (StepKind::Snp, head >> 3, 1u32),
-                HEAD_TV3 => (StepKind::Snp, head >> 3, 3u32),
-                HEAD_DEL => (StepKind::Del, head >> 3, 0u32),
-                _ => (StepKind::Ins, head >> 3, 0u32),
-            }
-        };
-        let (length, value) = match kind {
-            StepKind::Snp => (0, value),
-            StepKind::Del => (values.short()?, 0),
-            StepKind::Ins => {
+        if head & 1 == 0 {
+            Step::push_snp(&mut parsed.steps, short(head >> 1)?, 2)?;
+            continue;
+        }
+        let skip = short(head >> 3)?;
+        match head & 7 {
+            HEAD_TV1 => Step::push_snp(&mut parsed.steps, skip, 1)?,
+            HEAD_TV3 => Step::push_snp(&mut parsed.steps, skip, 3)?,
+            HEAD_DEL => Step::push_del(&mut parsed.steps, skip, values.short()?)?,
+            _ => {
                 let length = values.short()?;
                 let at = short(parsed.inserted.len() as u64)?;
                 let packed = values.take((length as usize).div_ceil(4))?;
                 parsed.inserted.extend_from_slice(packed);
-                (length, at)
+                Step::push_ins(&mut parsed.steps, skip, length, at)?;
             }
-        };
-        parsed.steps.push(Step {
-            skip: short(skip)?,
-            length,
-            value,
-            kind,
-        });
+        }
     }
     parsed.ends.push(short(parsed.steps.len() as u64)?);
     Ok(())
@@ -3779,13 +3971,20 @@ fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
     let mut from = 0;
     for &end in ends {
         let (mut passed, mut made) = (0u64, 0u64);
-        for step in &steps[from..end as usize] {
-            let skip = u64::from(step.skip);
-            passed += skip;
-            match step.kind {
-                StepKind::Snp => (passed, made) = (passed + 1, made + skip + 1),
-                StepKind::Del => (passed, made) = (passed + u64::from(step.length), made + skip),
-                StepKind::Ins => made += skip + u64::from(step.length),
+        for op in step_ops(&steps[from..end as usize]) {
+            match op {
+                StepOp::Snp { skip, .. } => {
+                    let skip = u64::from(skip);
+                    (passed, made) = (passed + skip + 1, made + skip + 1);
+                }
+                StepOp::Del { skip, length } => {
+                    let skip = u64::from(skip);
+                    (passed, made) = (passed + skip + u64::from(length), made + skip);
+                }
+                StepOp::Ins { skip, length, .. } => {
+                    let skip = u64::from(skip);
+                    (passed, made) = (passed + skip, made + skip + u64::from(length));
+                }
             }
         }
         sums.push((passed, made));
@@ -3838,18 +4037,22 @@ fn append_piece(
     out: &mut Vec<u8>,
 ) {
     let (mut member, mut oriented) = (0u64, 0u64);
-    for step in script {
+    for op in step_ops(script) {
         if member >= window.end {
             return;
         }
-        let skip = u64::from(step.skip);
+        let skip = match op {
+            StepOp::Snp { skip, .. } | StepOp::Del { skip, .. } | StepOp::Ins { skip, .. } => {
+                u64::from(skip)
+            }
+        };
         // A window deep in a long piece passes many edits before it: they only move on.
         if member + skip > window.start {
             append_oriented(tile, piece, (member, oriented, skip), &window, out);
         }
         (member, oriented) = (member + skip, oriented + skip);
-        match step.kind {
-            StepKind::Snp => {
+        match op {
+            StepOp::Snp { xor, .. } => {
                 if window.contains(&member) {
                     let rep_start = u64::from(piece.rep_start);
                     let pos = if piece.flags & REVERSE == 0 {
@@ -3863,17 +4066,17 @@ fn append_piece(
                     } else {
                         3 - raw
                     };
-                    let alt_code = ref_code ^ (step.value as u8);
+                    let alt_code = ref_code ^ xor;
                     out.push(b"ACGT"[alt_code as usize]);
                 }
                 (member, oriented) = (member + 1, oriented + 1);
             }
-            StepKind::Del => oriented += u64::from(step.length),
-            StepKind::Ins => {
-                let end = member + u64::from(step.length);
+            StepOp::Del { length, .. } => oriented += u64::from(length),
+            StepOp::Ins { length, at, .. } => {
+                let end = member + u64::from(length);
                 let (from, to) = (member.max(window.start), end.min(window.end));
                 if from < to {
-                    let packed = &inserted[step.value as usize..];
+                    let packed = &inserted[at as usize..];
                     unpack_2bit_slice(packed, 0, from - member..to - member, out);
                 }
                 member = end;

@@ -2386,31 +2386,24 @@ impl Slice {
     /// The slice that `parse_slice` reads, its scripts as edits again.
     fn decode(bytes: &[u8], slot_pack: bool) -> Result<Self, IndexError> {
         let parsed = parse_slice(bytes, slot_pack)?;
-        let edit = |step: &Step| match step.kind {
-            StepKind::Snp => Edit::Snp {
-                skip: step.skip,
-                xor: step.value as u8,
-            },
-            StepKind::Del => Edit::Del {
-                skip: step.skip,
-                length: step.length,
-            },
-            StepKind::Ins => {
-                let at = step.value as usize;
-                let packed = parsed.inserted[at..at + (step.length as usize).div_ceil(4)].to_vec();
+        let edit = |op: StepOp| match op {
+            StepOp::Snp { skip, xor } => Edit::Snp { skip, xor },
+            StepOp::Del { skip, length } => Edit::Del { skip, length },
+            StepOp::Ins { skip, length, at } => {
+                let at = at as usize;
+                let packed = parsed.inserted[at..at + (length as usize).div_ceil(4)].to_vec();
                 Edit::Ins {
-                    skip: step.skip,
-                    length: step.length,
+                    skip,
+                    length,
                     packed,
                 }
             }
         };
         let scripts = (1..=parsed.ends.len() as u32)
             .map(|id| {
-                (script_steps(&parsed.steps, &parsed.ends, id)
-                    .iter()
-                    .map(edit))
-                .collect()
+                step_ops(script_steps(&parsed.steps, &parsed.ends, id))
+                    .map(edit)
+                    .collect()
             })
             .collect();
         Ok(Self {
@@ -2479,14 +2472,26 @@ fn decoded_zero_empty() {
 /// The member bases of an edit script applied step by step to `rep_length` reference bases.
 fn rebuilt_bases(script: &[Step], rep_length: u64) -> Option<u64> {
     let (mut at, mut bases) = (0u64, 0u64);
-    for step in script {
-        let skip = u64::from(step.skip);
-        at += skip;
-        match step.kind {
-            StepKind::Snp if at >= rep_length => return None,
-            StepKind::Snp => (at, bases) = (at + 1, bases + skip + 1),
-            StepKind::Del => (at, bases) = (at + u64::from(step.length), bases + skip),
-            StepKind::Ins => bases += skip + u64::from(step.length),
+    for op in step_ops(script) {
+        match op {
+            StepOp::Snp { skip, .. } => {
+                let skip = u64::from(skip);
+                at += skip;
+                if at >= rep_length {
+                    return None;
+                }
+                (at, bases) = (at + 1, bases + skip + 1);
+            }
+            StepOp::Del { skip, length } => {
+                let skip = u64::from(skip);
+                at += skip;
+                (at, bases) = (at + u64::from(length), bases + skip);
+            }
+            StepOp::Ins { skip, length, .. } => {
+                let skip = u64::from(skip);
+                at += skip;
+                bases += skip + u64::from(length);
+            }
         }
         if at > rep_length {
             return None;
@@ -2496,20 +2501,22 @@ fn rebuilt_bases(script: &[Step], rep_length: u64) -> Option<u64> {
 }
 
 /// The sums of a script fit exactly the reference lengths that a step by step rebuild fits,
-/// and give the member bases it makes.
+/// and give the member bases it makes; `Step` stays 8 bytes and supports wide insertions.
 #[test]
 fn script_sums_rebuild() {
+    assert_eq!(size_of::<Step>(), 8);
     let mut random = rng(0x5c7);
-    let kinds = [StepKind::Snp, StepKind::Del, StepKind::Ins];
     for _ in 0..2_000 {
-        let script: Vec<Step> = (0..random.random_range(0..6))
-            .map(|_| Step {
-                skip: random.random_range(0..8),
-                length: random.random_range(1..6),
-                value: 0,
-                kind: kinds[random.random_range(0..3)],
-            })
-            .collect();
+        let mut script = Vec::new();
+        for _ in 0..random.random_range(0..6) {
+            let skip = random.random_range(0..8);
+            let length = random.random_range(1..6);
+            match random.random_range(0..3) {
+                0 => Step::push_snp(&mut script, skip, 2).unwrap(),
+                1 => Step::push_del(&mut script, skip, length).unwrap(),
+                _ => Step::push_ins(&mut script, skip, length, 0).unwrap(),
+            }
+        }
         let sums = script_sums(&script, &[script.len() as u32]);
         let (passed, made) = sums[1];
         assert_eq!(sums[0], (0, 0));
@@ -2518,6 +2525,35 @@ fn script_sums_rebuild() {
             assert_eq!(summed, rebuilt_bases(&script, rep_length), "{script:?}");
         }
     }
+    // Wide insertion (length >= 1024 and skip >= 1<<20) round-trips through put_script/read_steps.
+    let wide = vec![
+        Edit::Ins {
+            skip: 5,
+            length: 1_500,
+            packed: vec![0xab; 1_500usize.div_ceil(4)],
+        },
+        Edit::Ins {
+            skip: (1 << 20) + 17,
+            length: 12,
+            packed: vec![0x1b; 3],
+        },
+        Edit::Snp { skip: 3, xor: 1 },
+    ];
+    let slice = Slice {
+        scripts: vec![wide.clone()],
+        pieces: vec![Piece {
+            member: 1,
+            contig: 0,
+            offset: 0,
+            length: 2_000,
+            rep_start: 0,
+            rep_length: 2_000,
+            flags: 0,
+            script: 1,
+        }],
+    };
+    let decoded = Slice::decode(&slice.encode(true), true).unwrap();
+    assert_eq!(decoded.scripts, vec![wide]);
 }
 
 /// A source that lends every range mapped and counts the reads it serves besides.

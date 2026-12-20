@@ -595,8 +595,8 @@ const MIXED_RECORD_BYTES: u64 = 32;
 const PACK_SHARE: (u64, u64) = (19, 20);
 /// Bytes of the contig tables of pieces that the encodes keep in memory at most.
 const TABLE_BYTES: u64 = 256 << 20;
-/// Slots whose pieces share one delta slice; halves slice metadata while sharing strain scripts.
-const SLOT_GROUP: u32 = 48;
+/// Slots whose pieces share one delta slice; keeps slice decode fast and slice RAM lean.
+const SLOT_GROUP: u32 = 24;
 
 /// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
 struct KeptPack {
