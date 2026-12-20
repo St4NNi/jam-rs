@@ -3857,24 +3857,29 @@ impl BucketScan<'_> {
             next,
             found,
         } = self;
+        use super::buckets::ZeroCursor;
         #[inline(always)]
         fn lookup(
             seeds: &SketchBucket<'_>,
             bucket: u32,
             check: u64,
             overflow: bool,
+            cursor: &mut ZeroCursor,
         ) -> Option<StoredSeed> {
-            seeds.find(check).map(|(place, id)| StoredSeed {
-                bucket,
-                place,
-                color_set: ColorSetId(id),
-                overflow,
-            })
+            seeds
+                .find_with(check, cursor)
+                .map(|(place, id)| StoredSeed {
+                    bucket,
+                    place,
+                    color_set: ColorSetId(id),
+                    overflow,
+                })
         }
+        let mut cursor = ZeroCursor::default();
         match keys {
             BucketKeys::Main(keys) => {
                 while let Some(&key) = keys.get(*next).filter(|&&key| file.bucket(key) == bucket) {
-                    found[*next] = lookup(&seeds, bucket, file.check(key), false);
+                    found[*next] = lookup(&seeds, bucket, file.check(key), false, &mut cursor);
                     *next += 1;
                 }
             }
@@ -3883,7 +3888,8 @@ impl BucketScan<'_> {
                     .get(*next)
                     .filter(|&&(_, raw)| file.overflow_bucket(raw) == bucket)
                 {
-                    found[index] = lookup(&seeds, bucket, file.overflow_check(raw), true);
+                    found[index] =
+                        lookup(&seeds, bucket, file.overflow_check(raw), true, &mut cursor);
                     *next += 1;
                 }
             }

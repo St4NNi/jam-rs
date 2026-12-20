@@ -911,6 +911,12 @@ impl<'a> SketchBucket<'a> {
     /// set id.
     #[inline(always)]
     pub fn find(&self, check: u64) -> Option<(u32, u32)> {
+        self.find_with(check, &mut ZeroCursor::default())
+    }
+
+    /// As `find`, reusing `cursor` across ascending check values in the same bucket.
+    #[inline(always)]
+    pub(crate) fn find_with(&self, check: u64, cursor: &mut ZeroCursor) -> Option<(u32, u32)> {
         if self.seeds == 0 {
             return None;
         }
@@ -920,7 +926,7 @@ impl<'a> SketchBucket<'a> {
         if group >= self.upper_bits - u64::from(self.seeds) {
             return None;
         }
-        let (start_place, group_len) = select_zero_run(bits, self.upper_bits, group)?;
+        let (start_place, group_len) = zero_run_from(bits, self.upper_bits, group, cursor)?;
         let wanted = check & ((1u64 << low_bits) - 1);
         let low_stride = u64::from(low_bits);
         let found = if group_len < BISECT_GROUP {
@@ -5207,23 +5213,61 @@ fn mask_bits(width: u32) -> u64 {
     }
 }
 
-/// The first seed and length of a nonempty unary group.
+/// Monotonic cursor across Elias-Fano upper-bit zero runs within one `SketchBucket`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZeroCursor {
+    offset: u64,
+    zeros: u64,
+    last_group: u64,
+    last_run: Option<(u64, u64)>,
+}
+
+impl Default for ZeroCursor {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            zeros: 0,
+            last_group: u64::MAX,
+            last_run: None,
+        }
+    }
+}
+
+/// Finds the start place and length of Elias-Fano `group`, resuming from `cursor` on sorted keys.
 #[inline(always)]
-fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+fn zero_run_from(
+    bits: &[u8],
+    upper_bits: u64,
+    group: u64,
+    cursor: &mut ZeroCursor,
+) -> Option<(u64, u64)> {
+    if group == cursor.last_group {
+        return cursor.last_run;
+    }
     if group == 0 {
         let length = count_ones_run(bits, 0, upper_bits);
-        return (length > 0).then_some((0, length));
+        let run = (length > 0).then_some((0, length));
+        cursor.last_group = 0;
+        cursor.last_run = run;
+        return run;
     }
-    let mut left = group;
-    let mut offset = 0;
-    while offset < upper_bits {
-        let raw = read_word_padded(bits, (offset / 8) as usize);
-        let width = (upper_bits - offset).min(64) as u32;
-        let zeros = !raw & mask_bits(width);
+    if group <= cursor.zeros {
+        cursor.offset = 0;
+        cursor.zeros = 0;
+    }
+    let mut left = group - cursor.zeros;
+    let mut offset = cursor.offset;
+    let full_end = upper_bits & !63;
+    while offset < full_end {
+        let at = (offset >> 3) as usize;
+        let raw = u64::from_le_bytes(bits[at..at + 8].try_into().unwrap());
+        let zeros = !raw;
         let count = u64::from(zeros.count_ones());
         if left > count {
             left -= count;
+            cursor.zeros += count;
             offset += 64;
+            cursor.offset = offset;
             continue;
         }
         let bit = if left == 1 {
@@ -5232,11 +5276,13 @@ fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64
             select_in_word(zeros, (left - 1) as u32)
         };
         let start = offset + u64::from(bit + 1);
-        let available = width - bit - 1;
+        let available = 63 - bit;
         let mut length = 0;
         if available > 0 {
             let tail = raw >> (bit + 1);
             if tail & 1 == 0 {
+                cursor.last_group = group;
+                cursor.last_run = None;
                 return None;
             }
             length = u64::from(tail.trailing_ones().min(available));
@@ -5244,9 +5290,48 @@ fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64
         if length == u64::from(available) && start + length < upper_bits {
             length += count_ones_run(bits, start + length, upper_bits);
         }
-        return (length > 0).then_some((start - group, length));
+        let run = (length > 0).then_some((start - group, length));
+        cursor.last_group = group;
+        cursor.last_run = run;
+        return run;
     }
+    if offset < upper_bits {
+        let raw = read_word_padded(bits, (offset >> 3) as usize);
+        let width = (upper_bits - offset) as u32;
+        let zeros = !raw & mask_bits(width);
+        let count = u64::from(zeros.count_ones());
+        if left <= count {
+            let bit = if left == 1 {
+                zeros.trailing_zeros()
+            } else {
+                select_in_word(zeros, (left - 1) as u32)
+            };
+            let start = offset + u64::from(bit + 1);
+            let available = width - bit - 1;
+            let mut length = 0;
+            if available > 0 {
+                let tail = raw >> (bit + 1);
+                if tail & 1 == 0 {
+                    cursor.last_group = group;
+                    cursor.last_run = None;
+                    return None;
+                }
+                length = u64::from(tail.trailing_ones().min(available));
+            }
+            let run = (length > 0).then_some((start - group, length));
+            cursor.last_group = group;
+            cursor.last_run = run;
+            return run;
+        }
+    }
+    cursor.last_group = group;
+    cursor.last_run = None;
     None
+}
+
+#[cfg(test)]
+fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+    zero_run_from(bits, upper_bits, group, &mut ZeroCursor::default())
 }
 
 /// Number of consecutive 1-bits starting at bit `start` before `end`, using word-level scans.
@@ -5803,6 +5888,7 @@ mod tests {
             }
             writer.push(u64::MAX, 57);
             writer.finish();
+            let mut cursor = ZeroCursor::default();
             for group in 0..=lengths.len() as u64 {
                 let position = if group == 0 {
                     0
@@ -5812,6 +5898,8 @@ mod tests {
                 let length = count_ones_run(&bits, position, upper);
                 let expected = (length > 0).then_some((position - group, length));
                 assert_eq!(select_zero_run(&bits, upper, group), expected);
+                assert_eq!(zero_run_from(&bits, upper, group, &mut cursor), expected);
+                assert_eq!(zero_run_from(&bits, upper, group, &mut cursor), expected);
                 #[cfg(target_arch = "x86_64")]
                 if std::arch::is_x86_feature_detected!("popcnt") {
                     // SAFETY: the CPU supports popcnt.
