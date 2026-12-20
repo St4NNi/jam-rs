@@ -181,12 +181,14 @@ fn empty_fits(table: &QueryTable, max_examined: u64, count: usize) -> bool {
         && pairs < STOP_CHECK
 }
 
-/// The anchors of a window whose clean packed `bases` provably give no chain in
-/// `chains_with_anchors` and no dense walk of `table` or `low`; `None` when not proven.
-pub(crate) fn packed_empty(
+/// The anchors of a window whose clean packed `bases` (read as reverse complement when `reverse`)
+/// provably give no chain in `chains_with_anchors` and no dense walk of `table` or `low`; `None`
+/// when not proven.
+pub(crate) fn packed_empty_oriented(
     table: &QueryTable,
     low: Option<&QueryTable>,
     bases: PackedBases<'_>,
+    reverse: bool,
     dense_bytes: usize,
     max_examined: u64,
 ) -> Option<usize> {
@@ -199,9 +201,37 @@ pub(crate) fn packed_empty(
     {
         return None;
     }
-    let count = packed_count(table, bases, |count| empty_fits(table, max_examined, count))?;
-    low.is_none_or(|low| packed_low_free(low, bases))
+    let a = usize::from(table.anchors().a);
+    let stride = usize::from(table.anchors().stride);
+    // Strided offsets `0, stride, ...` of `rc(R)` visit the same canonical k-mers as forward
+    // offsets `phase, phase + stride, ...` where `phase = (len - a) % stride`.
+    let oriented = if reverse && bases.len >= a {
+        let phase = (bases.len - a) & (stride - 1);
+        PackedBases {
+            chunks: bases.chunks,
+            first: bases.first + phase,
+            len: bases.len - phase,
+        }
+    } else {
+        bases
+    };
+    let count = packed_count(table, oriented, |count| {
+        empty_fits(table, max_examined, count)
+    })?;
+    low.is_none_or(|low| packed_low_free(low, bases, reverse))
         .then_some(count)
+}
+
+/// The anchors of a window whose clean packed `bases` provably give no chain in
+/// `chains_with_anchors` and no dense walk of `table` or `low`; `None` when not proven.
+pub(crate) fn packed_empty(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    bases: PackedBases<'_>,
+    dense_bytes: usize,
+    max_examined: u64,
+) -> Option<usize> {
+    packed_empty_oriented(table, low, bases, false, dense_bytes, max_examined)
 }
 
 /// Rolling base-count step table: adds incoming 2-bit base (high 2 bits) and removes leaving
@@ -1817,6 +1847,167 @@ mod tile_tests {
                                 "a={a} stride={stride} start={start} len={len}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_oriented_exact() {
+        let mut random = rng(0x01e4_7ed1);
+        let plain = random_bases(&mut random, 1_542);
+        let low_q = [
+            random_bases(&mut random, 600),
+            vec![b'A'; 48],
+            b"AT".repeat(24),
+            b"CG".repeat(20),
+            random_bases(&mut random, 600),
+        ]
+        .concat();
+        // Contig with exact, reverse, single-anchor, and low-complexity islands.
+        let mut contig = random_bases(&mut random, 400);
+        contig[40..57].copy_from_slice(&plain[100..117]);
+        contig[90..107].copy_from_slice(&reverse_complement(&plain[300..317]));
+        contig[140..172].fill(b'T');
+        contig[200..232].copy_from_slice(&b"TA".repeat(16));
+        contig[260..340].copy_from_slice(&plain[500..580]);
+        let packed = pack_tile(&contig);
+        // Uneven multi-chunk split stresses cross-chunk phase shifting and 4-base reading.
+        let multi = [&packed[..7], &packed[7..23], &packed[23..53], &packed[53..]];
+        let single = [packed.as_slice()];
+        let (dense, examined) = (CHAINING_BYTES, MAX_EXAMINED);
+        let (mut fwd_proven, mut rev_proven, mut rev_unproven) = (0usize, 0usize, 0usize);
+        for &a in &[8u8, 15, 21, 31] {
+            for &stride in &[1u8, 2, 4, 8, 16, 32] {
+                let anchors = AnchorConfig {
+                    a,
+                    stride,
+                    ..AnchorConfig::default()
+                };
+                for query in [&plain, &low_q] {
+                    let (table, low_all) =
+                        QueryTable::split(query, false, anchors, ChainConfig::default()).unwrap();
+                    let low_opt = (low_all.max_occurrences() > 0).then_some(&low_all);
+                    let max_len = (usize::from(a) + 200).min(contig.len() - 7);
+                    for len in [0usize, 1, usize::from(a) - 1]
+                        .into_iter()
+                        .chain(usize::from(a)..=max_len)
+                    {
+                        let first = (len * 3) % 8;
+                        let slice = &contig[first..first + len];
+                        let rc_slice = reverse_complement(slice);
+                        let chunks: &[&[u8]] = if len.is_multiple_of(2) {
+                            &multi
+                        } else {
+                            &single
+                        };
+                        let bases = PackedBases { chunks, first, len };
+                        for low in [low_opt, None] {
+                            let fwd =
+                                packed_empty_oriented(&table, low, bases, false, dense, examined);
+                            let fwd_ascii = ascii_empty(&table, low, slice, dense, examined);
+                            assert_eq!(
+                                fwd, fwd_ascii,
+                                "fwd a={a} stride={stride} first={first} len={len}"
+                            );
+                            let rev =
+                                packed_empty_oriented(&table, low, bases, true, dense, examined);
+                            let rev_ascii = ascii_empty(&table, low, &rc_slice, dense, examined);
+                            assert_eq!(
+                                rev, rev_ascii,
+                                "rev a={a} stride={stride} first={first} len={len}"
+                            );
+                            if let Some(count) = fwd {
+                                fwd_proven += 1;
+                                if len % 29 == 0 {
+                                    assert_eq!(
+                                        read_empty(&table, low, slice, (dense, examined)),
+                                        Some(count)
+                                    );
+                                }
+                            }
+                            if let Some(count) = rev {
+                                rev_proven += 1;
+                                if len % 29 == 0 {
+                                    assert_eq!(
+                                        read_empty(&table, low, &rc_slice, (dense, examined)),
+                                        Some(count)
+                                    );
+                                }
+                            } else {
+                                rev_unproven += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            fwd_proven > 10_000 && rev_proven > 10_000 && rev_unproven > 500,
+            "{fwd_proven} {rev_proven} {rev_unproven}"
+        );
+    }
+
+    #[test]
+    fn packed_oriented_entropy() {
+        let mut random = rng(0xe472_0b01);
+        let a = 15usize;
+        let motif = b"AAAAAAAAACCCCGG";
+        let rc_motif = reverse_complement(motif);
+        let mut counts = [0usize; 4];
+        for &b in motif {
+            counts[clean_base_code(b) as usize] += 1;
+        }
+        let exact_ent: f64 = counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| {
+                let p = c as f64 / a as f64;
+                -p * p.log2()
+            })
+            .sum();
+        let query = [
+            random_bases(&mut random, 400),
+            motif.to_vec(),
+            rc_motif.clone(),
+            random_bases(&mut random, 400),
+        ]
+        .concat();
+        for delta in [-1e-12, 0.0, 1e-15, 1e-12] {
+            let anchors = AnchorConfig {
+                a: a as u8,
+                stride: 4,
+                min_entropy: exact_ent + delta,
+            };
+            let (table, low) =
+                QueryTable::split(&query, false, anchors, ChainConfig::default()).unwrap();
+            let low_opt = (low.max_occurrences() > 0).then_some(&low);
+            for window_body in [motif.as_slice(), rc_motif.as_slice()] {
+                let win = [
+                    random_bases(&mut random, 37),
+                    window_body.to_vec(),
+                    random_bases(&mut random, 41),
+                ]
+                .concat();
+                let rc_win = reverse_complement(&win);
+                let packed = pack_tile(&win);
+                let chunks = [&packed[..5], &packed[5..]];
+                let bases = PackedBases {
+                    chunks: &chunks,
+                    first: 0,
+                    len: win.len(),
+                };
+                for dense in [win.len() - 1, win.len(), CHAINING_BYTES] {
+                    let rev =
+                        packed_empty_oriented(&table, low_opt, bases, true, dense, MAX_EXAMINED);
+                    let asc = ascii_empty(&table, low_opt, &rc_win, dense, MAX_EXAMINED);
+                    assert_eq!(rev, asc, "delta={delta:e} dense={dense}");
+                    if let Some(count) = rev {
+                        assert_eq!(
+                            read_empty(&table, low_opt, &rc_win, (dense, MAX_EXAMINED)),
+                            Some(count)
+                        );
                     }
                 }
             }

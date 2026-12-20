@@ -904,20 +904,19 @@ pub(super) fn packed_count(
     within.then_some(count)
 }
 
-/// Whether no k-mer of a packed window occurs in `low` on either strand at any position whose
-/// base counts `low` could hold, so that its dense walks find no match start there.
-pub(super) fn packed_low_free(low: &QueryTable, bases: PackedBases<'_>) -> bool {
+/// Whether no k-mer of a packed window (read as reverse complement when `reverse`) occurs in
+/// `low` on either strand at any position whose oriented base counts `low` could hold.
+pub(super) fn packed_low_free(low: &QueryTable, bases: PackedBases<'_>, reverse: bool) -> bool {
     let a = usize::from(low.anchors.a);
-    let held = |forward: u64| {
-        let reverse = crate::seeds::reverse_code(forward, a);
-        low.has_kmer(forward) || low.has_kmer(reverse)
-    };
-    // As `low_kmers`: a table with an entropy limit starts walks only below it.
-    match low.below.as_ref() {
-        Some(limit) => kmers_free(bases, a, |counts, kmer| {
-            limit.below_limit(counts) && held(kmer)
+    // QueryTable stores canonical k-mers, so `has_kmer` checks both strands at once.
+    match (low.below.as_ref(), reverse) {
+        (Some(limit), false) => kmers_free(bases, a, |counts, kmer| {
+            limit.below_limit(counts) && low.has_kmer(kmer)
         }),
-        None => kmers_free(bases, a, |_, kmer| held(kmer)),
+        (Some(limit), true) => kmers_free(bases, a, |counts, kmer| {
+            limit.below_reverse(counts) && low.has_kmer(kmer)
+        }),
+        (None, _) => kmers_free(bases, a, |_, kmer| low.has_kmer(kmer)),
     }
 }
 
@@ -1854,15 +1853,29 @@ impl EntropyLimit {
         Self { a, passes, bias }
     }
 
+    #[inline(always)]
+    fn below_passes(&self, counts: u32) -> bool {
+        let [adenine, cytosine, guanine, _] = counts.to_le_bytes().map(usize::from);
+        let side = self.a + 1;
+        !self.passes[(adenine * side + cytosine) * side + guanine]
+    }
+
     // Counts fit in five bits. Adding the bias sets a high bit exactly above the safe maximum.
     #[inline(always)]
     pub(super) fn below_limit(&self, counts: u32) -> bool {
         if (counts + self.bias) & 0x8080_8080 == 0 {
             return false;
         }
-        let [adenine, cytosine, guanine, _] = counts.to_le_bytes().map(usize::from);
-        let side = self.a + 1;
-        !self.passes[(adenine * side + cytosine) * side + guanine]
+        self.below_passes(counts)
+    }
+
+    /// Whether the reverse-complement base counts of `counts` fall below the entropy limit.
+    #[inline(always)]
+    pub(super) fn below_reverse(&self, counts: u32) -> bool {
+        if (counts + self.bias) & 0x8080_8080 == 0 {
+            return false;
+        }
+        self.below_passes(counts.swap_bytes())
     }
 
     /// Whether the 2-bit k-mer `kmer` reaches the limit.
