@@ -12,7 +12,9 @@ use super::manifest::{
     choose_bucket_bits, sha256_hex,
 };
 use super::order::OrderPlan;
-use super::seed_file::{ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters};
+use super::seed_file::{
+    ColorSetId, OverflowFilter, PinnedColors, PostingRoom, SeedFile, check_parameters,
+};
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, regions, sequence_file_names,
@@ -64,6 +66,8 @@ const PREFETCH_BG_LIMIT: usize = 16;
 /// Maximum main-tier slice bits (`8,192` slices halve per-slice RAM for wide parallel windows).
 const MAIN_SLICE_BITS: u32 = 13;
 const OVERFLOW_SLICE_BITS: u32 = 10;
+/// Shared LRU posting-block budget across all reshard input shards (instead of `SHARED_ROOM`).
+const INPUT_POSTING_CAP: u64 = 16 << 20;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
 /// The most bytes that pinned color sets of all inputs of one reshard take together while they
@@ -1026,10 +1030,11 @@ fn open_input_locations(
             }
         }
     }
+    let posting_room = Arc::new(PostingRoom::new(INPUT_POSTING_CAP));
     let shards = expanded
         .into_par_iter()
         .map(|(location, expected_digest)| {
-            open_one_input(location, expected_digest.as_deref(), gate)
+            open_one_input(location, expected_digest.as_deref(), gate, &posting_room)
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
@@ -1090,6 +1095,7 @@ fn open_one_input(
     location: Location,
     expected_digest: Option<&str>,
     gate: &Arc<PrefetchGate>,
+    posting_room: &Arc<PostingRoom>,
 ) -> Result<InputShard, IndexError> {
     let head = location.head()?;
     if let Some(expected) = expected_digest
@@ -1101,7 +1107,7 @@ fn open_one_input(
         )));
     }
     let manifest = head.manifest;
-    let (origin, seeds, prefetch) = match location {
+    let (origin, mut seeds, prefetch) = match location {
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
@@ -1128,6 +1134,7 @@ fn open_one_input(
             (InputOrigin::S3 { location, url }, seeds, Some(prefetch))
         }
     };
+    seeds.set_posting_room(Arc::clone(posting_room));
     let packed = manifest
         .entries
         .iter()
@@ -1562,7 +1569,7 @@ fn write_shard(
         let tiers = std::iter::once(main).chain((overflow_bucket_bits > 0).then_some(overflow));
         // Half the budget for the table, half for the slices that wait to merge.
         let budget = count_budget() / 2;
-        let mut counter = SetCounter::new(budget);
+        let mut counter = SetCounter::with_seen(budget);
         let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
         for tier in tiers.clone() {
             for input in &active {
@@ -3373,9 +3380,10 @@ mod tests {
         let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
         let _guard = GateGuard(Arc::clone(&gate));
         let open = || -> Vec<InputShard> {
-            let opened = parts
-                .iter()
-                .map(|part| open_one_input(Location::File(part.clone()), None, &gate).unwrap());
+            let room = Arc::new(PostingRoom::new(INPUT_POSTING_CAP));
+            let opened = parts.iter().map(|part| {
+                open_one_input(Location::File(part.clone()), None, &gate, &room).unwrap()
+            });
             opened.collect()
         };
         let (partial, whole) = (open(), open());
@@ -3439,12 +3447,13 @@ mod tests {
         let inputs = write_entries(directory.path(), &sample_entries(6));
         let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
         let _guard = GateGuard(Arc::clone(&gate));
+        let room = Arc::new(PostingRoom::new(INPUT_POSTING_CAP));
         let shards: Vec<InputShard> = (0..2)
             .map(|at| {
                 let part = directory.path().join(format!("part{at}.jam"));
                 let options = build_options(directory.path(), 2);
                 build_shard(&inputs[3 * at..3 * at + 3], &part, &options).unwrap();
-                open_one_input(Location::File(part), None, &gate).unwrap()
+                open_one_input(Location::File(part), None, &gate, &room).unwrap()
             })
             .collect();
         let part: Vec<EntrySource> = (0..6)

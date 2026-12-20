@@ -2340,6 +2340,18 @@ impl SeedFile {
         (Arc::downgrade(&self.posting_cache), blocks)
     }
 
+    /// Switches this seeds file to a dedicated [`PostingRoom`] (used by reshard to cap inputs).
+    pub(crate) fn set_posting_room(&mut self, room: Arc<PostingRoom>) {
+        let fresh = Arc::new(PostingCache::new(room, None));
+        let mut slot = self
+            .posting_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *slot, fresh);
+        drop(slot);
+        drop(old);
+    }
+
     /// Drops the kept posting blocks in `slot`, clearing its shared room while preserving pause.
     pub(super) fn clear_posting_slot(slot: &RwLock<Arc<PostingCache>>, _blocks: usize) {
         let current = Arc::clone(&slot.read().unwrap_or_else(PoisonError::into_inner));

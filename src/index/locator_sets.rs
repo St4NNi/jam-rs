@@ -21,7 +21,10 @@ const PACK_BYTES: usize = 4 << 20;
 /// The least and most bytes that the posting counters of a shard take, a quarter of the free
 /// RAM between them. Postings first seen past it keep their lists in their buckets.
 const COUNT_FLOOR: u64 = 64 << 20;
-const COUNT_CEILING: u64 = 2 << 30;
+const COUNT_CEILING: u64 = 384 << 20;
+/// Minimum and maximum bytes of the split-block Bloom gate in [`SetTable`].
+const BLOOM_MIN_BYTES: usize = 4 << 10;
+const BLOOM_MAX_BYTES: usize = 4 << 20;
 /// Bytes of one directory row: the first posting id and the logical bytes of a block (u32
 /// each), then its stored end (u64).
 pub(crate) const ROW_BYTES: usize = 16;
@@ -44,7 +47,9 @@ thread_local! {
     pub(crate) static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn hash_of(bytes: &[u8]) -> u64 {
+/// 64-bit content hash of an encoded posting slice.
+#[inline]
+pub(crate) fn hash_posting(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
 }
 
@@ -96,6 +101,8 @@ pub(crate) struct SetCounter {
     arena: Vec<u8>,
     slots: Vec<Slot>,
     index: HashTable<u32>,
+    /// Optional 64-bit hash pre-filter for count-1 postings not admitted on first sight.
+    seen: Option<HashTable<u64>>,
     /// Bytes past which new postings are not counted.
     budget: usize,
 }
@@ -106,14 +113,25 @@ impl SetCounter {
             arena: Vec::new(),
             slots: Vec::new(),
             index: HashTable::new(),
+            seen: None,
             budget,
         }
     }
 
-    /// Bytes that the counter allocated: its arena, slots and index with their spare room.
+    /// Counter with a compact 64-bit `seen_once` pre-filter so single-use postings occupy 8-byte
+    /// hashes instead of arena bytes and slots until a second occurrence promotes them.
+    pub(crate) fn with_seen(budget: usize) -> Self {
+        Self {
+            seen: Some(HashTable::new()),
+            ..Self::new(budget)
+        }
+    }
+
+    /// Bytes that the counter allocated: its arena, slots, index and optional pre-filter.
     pub(crate) fn held_bytes(&self) -> usize {
         let slots = self.slots.capacity() * size_of::<Slot>();
-        self.arena.capacity() + slots + self.index.allocation_size()
+        let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
+        self.arena.capacity() + slots + self.index.allocation_size() + seen
     }
 
     /// Whether a new posting of `bytes` keeps the counter within its budget, with each of its
@@ -125,7 +143,8 @@ impl SetCounter {
             true => self.index.allocation_size(),
             false => (2 * self.index.allocation_size()).max(64),
         };
-        arena + slots + index <= self.budget
+        let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
+        arena + slots + index + seen <= self.budget
     }
 
     fn bytes(&self, slot: &Slot) -> &[u8] {
@@ -135,7 +154,7 @@ impl SetCounter {
     /// Counts `posting` `count` more times; a new posting only while the counter holds fewer
     /// bytes than its budget and fewer postings than ids exist.
     pub(crate) fn add(&mut self, posting: &[u8], count: u32) {
-        let hash = hash_of(posting);
+        let hash = hash_posting(posting);
         let (arena, slots) = (&self.arena, &self.slots);
         let same = |&slot: &u32| {
             let slot = slots[slot as usize];
@@ -146,6 +165,29 @@ impl SetCounter {
             slot.count = slot.count.saturating_add(count);
             return;
         }
+        let mut effective = count;
+        if let Some(seen) = self.seen.as_mut()
+            && count == 1
+            && !admits(1, posting)
+        {
+            if let Ok(entry) = seen.find_entry(hash, |&h| h == hash) {
+                entry.remove();
+                effective = 2;
+            } else {
+                // Cap `seen` at half the budget so single-use hashes cannot starve repeated sets.
+                let next_seen = match seen.len() < seen.capacity() {
+                    true => seen.allocation_size(),
+                    false => (2 * seen.allocation_size()).max(64),
+                };
+                let base = self.arena.capacity()
+                    + self.slots.capacity() * size_of::<Slot>()
+                    + self.index.allocation_size();
+                if next_seen <= self.budget / 2 && base + next_seen <= self.budget {
+                    seen.insert_unique(hash, hash, |&h| h);
+                }
+                return;
+            }
+        }
         if !self.fits(posting.len()) || self.slots.len() >= NO_POSTING as usize - 1 {
             return;
         }
@@ -153,13 +195,13 @@ impl SetCounter {
         self.slots.push(Slot {
             start: self.arena.len() as u64,
             length: posting.len() as u32,
-            count,
+            count: effective,
         });
         self.arena.extend_from_slice(posting);
         let (arena, slots) = (&self.arena, &self.slots);
         let rehash = |&slot: &u32| {
             let slot = slots[slot as usize];
-            hash_of(&arena[slot.start as usize..][..slot.length as usize])
+            hash_posting(&arena[slot.start as usize..][..slot.length as usize])
         };
         self.index.insert_unique(hash, slot, rehash);
     }
@@ -179,9 +221,11 @@ impl SetCounter {
             mut arena,
             mut slots,
             index,
+            seen,
             ..
         } = self;
         drop(index);
+        drop(seen);
         slots.retain(|slot| {
             let bytes = &arena[slot.start as usize..][..slot.length as usize];
             admits(slot.count, bytes)
@@ -198,17 +242,83 @@ impl SetCounter {
         arena.shrink_to_fit();
         slots.shrink_to_fit();
         let bytes = |slot: &Slot| &arena[slot.start as usize..][..slot.length as usize];
-        slots.sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
+        // All kept postings are distinct, so parallel unstable sort is strictly deterministic.
+        slots.par_sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
+        let hashes: Vec<u64> = slots
+            .par_iter()
+            .map(|slot| hash_posting(bytes(slot)))
+            .collect();
+        let mut bloom = SetBloom::with_capacity(slots.len());
         let mut index = HashTable::with_capacity(slots.len());
-        for (id, slot) in slots.iter().enumerate() {
-            let rehash = |&id: &u32| hash_of(bytes(&slots[id as usize]));
-            index.insert_unique(hash_of(bytes(slot)), id as u32, rehash);
+        for (id, &hash) in hashes.iter().enumerate() {
+            bloom.insert(hash);
+            index.insert_unique(hash, id as u32, |&id| hashes[id as usize]);
         }
         SetTable {
             arena,
             slots,
             index,
+            bloom,
         }
+    }
+}
+
+/// Cache-line split-block Bloom filter (up to 4 MiB) gating Pass-2 posting lookups in L3.
+#[derive(Clone, Debug, Default)]
+struct SetBloom {
+    blocks: Vec<[u64; 8]>,
+    mask: usize,
+}
+
+impl SetBloom {
+    fn with_capacity(count: usize) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        let blocks = count
+            .div_ceil(32)
+            .next_power_of_two()
+            .clamp(BLOOM_MIN_BYTES / 64, BLOOM_MAX_BYTES / 64);
+        Self {
+            blocks: vec![[0u64; 8]; blocks],
+            mask: blocks - 1,
+        }
+    }
+
+    #[inline]
+    fn bits(hash: u64) -> [u64; 4] {
+        let mix = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        [
+            1u64 << (hash & 63),
+            1u64 << ((hash >> 16) & 63),
+            1u64 << ((hash >> 32) & 63),
+            1u64 << ((mix >> 48) & 63),
+        ]
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u64) {
+        let block = &mut self.blocks[(hash as usize) & self.mask];
+        let lane = ((hash >> 48) as usize) & 4;
+        let [b0, b1, b2, b3] = Self::bits(hash);
+        block[lane] |= b0;
+        block[lane + 1] |= b1;
+        block[lane + 2] |= b2;
+        block[lane + 3] |= b3;
+    }
+
+    #[inline]
+    fn may_contain(&self, hash: u64) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let block = &self.blocks[(hash as usize) & self.mask];
+        let lane = ((hash >> 48) as usize) & 4;
+        let [b0, b1, b2, b3] = Self::bits(hash);
+        (block[lane] & b0) != 0
+            && (block[lane + 1] & b1) != 0
+            && (block[lane + 2] & b2) != 0
+            && (block[lane + 3] & b3) != 0
     }
 }
 
@@ -219,6 +329,7 @@ pub(crate) struct SetTable {
     /// Where each posting lies in the arena, by id.
     slots: Vec<Slot>,
     index: HashTable<u32>,
+    bloom: SetBloom,
 }
 
 impl SetTable {
@@ -236,11 +347,28 @@ impl SetTable {
         &self.arena[slot.start as usize..][..slot.length as usize]
     }
 
+    /// Fast L3-resident Bloom check before probing the posting hash table.
+    #[inline]
+    pub(crate) fn may_contain_hash(&self, hash: u64) -> bool {
+        self.bloom.may_contain(hash)
+    }
+
+    /// The id of `posting` with precomputed `hash`, or `NO_POSTING` when absent.
+    #[inline]
+    pub(crate) fn id_of_hashed(&self, posting: &[u8], hash: u64) -> u32 {
+        if !self.may_contain_hash(hash) {
+            return NO_POSTING;
+        }
+        let same = |&id: &u32| self.get(id as usize) == posting;
+        self.index.find(hash, same).copied().unwrap_or(NO_POSTING)
+    }
+
     /// The id of `posting`, or `NO_POSTING` when the table lacks it.
     pub(crate) fn id_of(&self, posting: &[u8]) -> u32 {
-        let same = |&id: &u32| self.get(id as usize) == posting;
-        let found = self.index.find(hash_of(posting), same);
-        found.copied().unwrap_or(NO_POSTING)
+        if self.slots.is_empty() {
+            return NO_POSTING;
+        }
+        self.id_of_hashed(posting, hash_posting(posting))
     }
 
     /// The postings in id order.
@@ -751,10 +879,52 @@ mod tests {
     #[test]
     fn budgets_follow_ram() {
         let gib = 1u64 << 30;
-        assert_eq!(budget_of(None), 2 << 30);
-        assert_eq!(budget_of(Some(16 * gib)), 2 << 30);
+        assert_eq!(budget_of(None), 384 << 20);
+        assert_eq!(budget_of(Some(16 * gib)), 384 << 20);
         assert_eq!(budget_of(Some(gib)), 256 << 20);
         assert_eq!(budget_of(Some(100 << 20)), 64 << 20);
+    }
+
+    /// The 64-bit `seen_once` pre-filter shrinks arena usage on single-use postings while keeping
+    /// the exact same admitted table and 4 MiB Bloom filter lookups.
+    #[test]
+    fn seen_filter_exact() {
+        let mut draws = rng(0x5ee1);
+        let repeated = postings(&mut draws, 200, 12);
+        let singles = postings(&mut draws, 1_500, 3);
+        let mut plain = SetCounter::new(usize::MAX);
+        let mut filtered = SetCounter::with_seen(usize::MAX);
+        for posting in &singles {
+            plain.add(posting, 1);
+            filtered.add(posting, 1);
+        }
+        for _ in 0..3 {
+            for posting in &repeated {
+                plain.add(posting, 1);
+                filtered.add(posting, 1);
+            }
+        }
+        assert!(filtered.arena.len() < plain.arena.len());
+        let plain_table = plain.finish();
+        let filtered_table = filtered.finish();
+        assert!(plain_table.postings().eq(filtered_table.postings()));
+        for (id, posting) in filtered_table.postings().enumerate() {
+            let hash = hash_posting(posting);
+            assert!(filtered_table.may_contain_hash(hash));
+            assert_eq!(filtered_table.id_of_hashed(posting, hash), id as u32);
+        }
+        let misses = singles
+            .iter()
+            .filter(|p| filtered_table.id_of(p) == NO_POSTING)
+            .filter(|p| !filtered_table.may_contain_hash(hash_posting(p)))
+            .count();
+        assert!(misses > singles.len() / 2);
+        // Tight budget stays strictly respected with `seen_once`.
+        let mut tight = SetCounter::with_seen(4 << 10);
+        for posting in singles.iter().chain(repeated.iter()) {
+            tight.add(posting, 1);
+            assert!(tight.held_bytes() <= 4 << 10);
+        }
     }
 
     /// Postings packed into blocks decode back by id, a long one alone in its block; damaged
