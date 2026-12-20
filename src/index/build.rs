@@ -61,7 +61,7 @@ const READ_AHEAD: usize = 64;
 const READ_AHEAD_BYTES: u64 = 64 << 20;
 /// Bases that the clusters encoded at once hold as bytes: each reads its representative and one
 /// batch of members at a time. A cluster that holds more is encoded alone.
-const CLUSTER_BASES: u64 = 128 << 20;
+const CLUSTER_BASES: u64 = 256 << 20;
 /// Entries of at most this many bases, plasmids and small genomes, are packed; larger ones, such
 /// as metagenome assemblies, keep a file of their own, as do the clusters they lead.
 const SMALL_BASES: u64 = 256_000;
@@ -962,6 +962,185 @@ fn bases_gc(bases: &[u8]) -> u16 {
     ((gc * 1_000) / bases.len()) as u16
 }
 
+/// Maximum open batch files kept at once when partitioning routed contigs sequentially.
+const GATHER_FILES: usize = 256;
+
+/// Splits `packs` into contiguous ranges each totaling at least `CLUSTER_BASES` bases.
+fn pack_batches(packs: &[(usize, PackInput)], routes: &Routes) -> Vec<Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < packs.len() {
+        let mut end = start;
+        let mut bases = 0;
+        while end < packs.len() && (end == start || bases < CLUSTER_BASES) {
+            bases += packs[end].1.bases(routes);
+            end += 1;
+        }
+        batches.push(start..end);
+        start = end;
+    }
+    batches
+}
+
+/// Writes all routed contigs of `batches` in one sequential pass per sample into per-batch 2-bit
+/// temp files under `dir`, eliminating repeated random seeks across batches.
+fn partition_batches(
+    packs: &[(usize, PackInput)],
+    batches: &[Range<usize>],
+    pieces: &Pieces<'_>,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, IndexError> {
+    let mut per_sample: Vec<Vec<(usize, u16)>> = vec![Vec::new(); pieces.paths.len()];
+    let mut owners = Vec::new();
+    for (batch_idx, range) in batches.iter().enumerate() {
+        let batch_id = batch_idx as u16;
+        owners.clear();
+        for (_, input) in &packs[range.clone()] {
+            input.extend_owners(&mut owners);
+        }
+        for &own in &owners {
+            let (sample, contig) = parts(own);
+            per_sample[sample].push((contig, batch_id));
+        }
+    }
+    let paths: Vec<PathBuf> = (0..batches.len())
+        .map(|i| dir.join(format!("b{i}.bin")))
+        .collect();
+    let files: Vec<Mutex<std::fs::File>> = paths
+        .iter()
+        .map(|p| std::fs::File::create_new(p).at(p).map(Mutex::new))
+        .collect::<Result<_, _>>()?;
+    let active: Vec<(usize, Vec<(usize, u16)>)> = per_sample
+        .into_iter()
+        .enumerate()
+        .filter(|(_, list)| !list.is_empty())
+        .collect();
+    active.into_par_iter().try_for_each(|(sample, mut list)| {
+        list.sort_unstable();
+        list.dedup();
+        let (table, frames_at, compressed) = pieces.table_info(sample)?;
+        let mut bufs: Vec<Vec<u8>> = (0..batches.len()).map(|_| Vec::new()).collect();
+        let flush = |batch_id: usize, buf: &mut Vec<u8>| -> Result<(), IndexError> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            lock(&files[batch_id])
+                .write_all(buf)
+                .at(&paths[batch_id])?;
+            buf.clear();
+            Ok(())
+        };
+        let mut push_packed = |contig: usize, batch_id: u16, len: u32, bytes: &[u8]| {
+            let b = batch_id as usize;
+            let buf = &mut bufs[b];
+            buf.extend_from_slice(&owner(sample, contig).to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(bytes);
+            if buf.len() >= 64 << 10 {
+                flush(b, buf)?;
+            }
+            Ok::<_, IndexError>(())
+        };
+        if !compressed {
+            let mut reader = RawFrameReader::open(&pieces.paths[sample], frames_at, table.bases())?;
+            let mut cursor = 0usize;
+            let mut packed = Vec::new();
+            for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
+                if cursor >= list.len() {
+                    break;
+                }
+                let block_end = (block + 1) * CONTIG_BLOCK;
+                if list[cursor].0 >= block_end {
+                    continue;
+                }
+                let mut ranges = Vec::new();
+                table.block_contigs(block, |contig, range| {
+                    if cursor < list.len() && list[cursor].0 == contig {
+                        ranges.push((contig, range));
+                        while cursor < list.len() && list[cursor].0 == contig {
+                            cursor += 1;
+                        }
+                    }
+                })?;
+                let mut item_at = list.partition_point(|&(c, _)| c < block * CONTIG_BLOCK);
+                for (contig, range) in ranges {
+                    let len = (range.end - range.start) as u32;
+                    packed.clear();
+                    let mut bits = 0u64;
+                    reader.visit_span(range, |data, off, take| {
+                        append_packed_bits(&mut packed, &mut bits, data, off, take);
+                    })?;
+                    while item_at < list.len() && list[item_at].0 < contig {
+                        item_at += 1;
+                    }
+                    while item_at < list.len() && list[item_at].0 == contig {
+                        push_packed(contig, list[item_at].1, len, &packed)?;
+                        item_at += 1;
+                    }
+                }
+            }
+        } else {
+            let mut contigs: Vec<usize> = list.iter().map(|&(c, _)| c).collect();
+            contigs.dedup();
+            let mut item_at = 0usize;
+            let mut packed = Vec::new();
+            pieces.read(sample, Some(&contigs), &mut |contig, bases| {
+                packed.clear();
+                packed.resize(bases.len().div_ceil(4), 0);
+                for (i, &b) in bases.iter().enumerate() {
+                    let code = crate::seeds::base_code(b).unwrap_or(0);
+                    packed[i >> 2] |= code << (2 * (i & 3));
+                }
+                while item_at < list.len() && list[item_at].0 < contig {
+                    item_at += 1;
+                }
+                while item_at < list.len() && list[item_at].0 == contig {
+                    push_packed(contig, list[item_at].1, bases.len() as u32, &packed)?;
+                    item_at += 1;
+                }
+                Ok(())
+            })?;
+        }
+        for (b, buf) in bufs.iter_mut().enumerate() {
+            flush(b, buf)?;
+        }
+        Ok::<_, IndexError>(())
+    })?;
+    Ok(paths)
+}
+
+/// Reads and deletes one partitioned 2-bit batch file into sorted `(Owner, ASCII)` entries.
+fn load_batch_file(path: &Path) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
+    let raw = std::fs::read(path).at(path)?;
+    let _ = std::fs::remove_file(path);
+    let mut records = Vec::new();
+    let mut at = 0usize;
+    while at < raw.len() {
+        if at + 12 > raw.len() {
+            return Err(IndexError::format("batch file header"));
+        }
+        let own = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
+        let bytes = len.div_ceil(4);
+        at += 12;
+        if at + bytes > raw.len() {
+            return Err(IndexError::format("batch file payload"));
+        }
+        records.push((own, at..at + bytes, len));
+        at += bytes;
+    }
+    let mut held: Vec<(Owner, Vec<u8>)> = records
+        .into_par_iter()
+        .map(|(own, span, len)| {
+            let mut bases = Vec::with_capacity(len);
+            unpack_2bit_slice(&raw[span], 0, 0..len as u64, &mut bases);
+            (own, bases)
+        })
+        .collect();
+    held.sort_unstable_by_key(|(own, _)| *own);
+    Ok(held)
+}
+
 /// Encodes the slot packs `packs` (place, contigs) in batches of about `CLUSTER_BASES` bases
 /// from the pieces of `sources`, into files in `directory` named by their place and `round`, and
 /// gives each the pack that the guard of `encode_pack` keeps.
@@ -972,18 +1151,12 @@ fn encode_packs(
     counts: &mut ShareCounts,
 ) -> Result<Vec<(usize, Option<KeptPack>)>, IndexError> {
     let (routes, pieces, dense) = sources;
+    let batches = pack_batches(&packs, routes);
     let mut encoded = Vec::with_capacity(packs.len());
-    let mut batch = 0..0;
-    while batch.end < packs.len() {
-        let mut bases = 0;
-        batch = batch.end..batch.end;
-        while batch.end < packs.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += packs[batch.end].1.bases(routes);
-            batch.end += 1;
-        }
-        let held = gather_contigs(&packs[batch.clone()], pieces)?;
+    let encode_batch = |slice: &[(usize, PackInput)], held: &[(Owner, Vec<u8>)]| {
         let stash_left = std::sync::atomic::AtomicUsize::new(STASH_CAP);
-        let records = (packs[batch.clone()].par_iter())
+        slice
+            .par_iter()
             .map(|(at, input)| {
                 let path = match round {
                     0 => directory.join(format!("slots{at}")),
@@ -991,15 +1164,32 @@ fn encode_packs(
                 };
                 let (owners, leaders) = match input {
                     PackInput::Grouped(groups) => {
-                        (order_gc_pack(groups, &held, routes), groups.len())
+                        (order_gc_pack(groups, held, routes), groups.len())
                     }
                     PackInput::Ordered(owners) => (owners.clone(), 0),
                 };
-                encode_pack(&owners, &held, (routes, &path), dense, &stash_left, leaders)
+                encode_pack(&owners, held, (routes, &path), dense, &stash_left, leaders)
                     .map(|guard| (guard, path, owners))
             })
-            .collect::<Result<Vec<_>, IndexError>>()?;
-        encoded.extend(records);
+            .collect::<Result<Vec<_>, IndexError>>()
+    };
+    if batches.len() <= 1 {
+        for batch in batches {
+            let held = gather_contigs(&packs[batch.clone()], pieces)?;
+            encoded.extend(encode_batch(&packs[batch], &held)?);
+        }
+    } else {
+        for chunk in batches.chunks(GATHER_FILES) {
+            let gather_dir = tempfile::Builder::new()
+                .prefix("gather")
+                .tempdir_in(directory)
+                .at(directory)?;
+            let batch_paths = partition_batches(&packs, chunk, pieces, gather_dir.path())?;
+            for (batch, path) in chunk.iter().zip(batch_paths) {
+                let held = load_batch_file(&path)?;
+                encoded.extend(encode_batch(&packs[batch.clone()], &held)?);
+            }
+        }
     }
     counts.encodes += packs.len() as u64;
     for (guard, _, _) in encoded.iter().filter(|(guard, _, _)| guard.kept.is_none()) {
