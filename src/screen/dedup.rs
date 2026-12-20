@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ const MAX_REP_BYTES: usize = 256 << 20;
 /// Pass-1 window anchors cached across concurrent batches at the least, the fixed cap of 0.11.
 /// A window without cached anchors is scanned again in stage 3.
 const MIN_ANCHOR_BYTES: usize = 64 << 20;
-const MAX_ANCHOR_BYTES: usize = 2 << 30;
+const MAX_ANCHOR_BYTES: usize = 192 << 20;
 
 /// Chain alignments cached by one batch at the least, the fixed cap of 0.11.
 const MIN_CHAIN_BYTES: usize = 8 << 20;
@@ -1570,47 +1570,110 @@ enum WindowScan {
 }
 
 type CoreBucketKey = (usize, bool, bool, u8, u64);
+type ExactSpanKey = (u64, bool, u64, u64, bool, bool, bool);
 
-/// A hash only nominates an earlier scan. Identical phase-normalized 2-bit bases, length and
-/// cut flags imply the same clean bases, anchor phases and trimming decisions.
+/// Lock-free 32 KiB 2-probe atomic bitset skipping `core_bases` clones on singleton cores.
+struct SeenCores {
+    bits: Box<[AtomicU64]>,
+}
+
+const SEEN_WORDS: usize = 4_096;
+const SEEN_BIT_MASK: usize = SEEN_WORDS * 64 - 1;
+
+impl SeenCores {
+    fn new() -> Self {
+        let bits: Vec<AtomicU64> = (0..SEEN_WORDS).map(|_| AtomicU64::new(0)).collect();
+        Self {
+            bits: bits.into_boxed_slice(),
+        }
+    }
+
+    /// Marks `hash` as seen and returns whether both probes were already set (2nd+ occurrence).
+    fn mark_seen(&self, hash: u64) -> bool {
+        let b0 = (hash as usize) & SEEN_BIT_MASK;
+        let b1 = ((hash >> 24) as usize) & SEEN_BIT_MASK;
+        let m0 = 1u64 << (b0 & 63);
+        let m1 = 1u64 << (b1 & 63);
+        let had0 = (self.bits[b0 >> 6].fetch_or(m0, Ordering::Relaxed) & m0) != 0;
+        let had1 = (self.bits[b1 >> 6].fetch_or(m1, Ordering::Relaxed) & m1) != 0;
+        had0 && had1
+    }
+}
+
+/// Pre-deduplicates windows before Pass 1: clustered pack windows sharing an `ExactSpan` group in
+/// O(1) without touching bases; non-exact pack windows skip pre-dedup; plain windows hash packed
+/// bases and verify equality.
 fn packed_matches(
     located: &[LocatedCandidate],
     tasks: &[(WindowRef, bool)],
     control: SearchControl<'_>,
 ) -> Result<Vec<Option<usize>>, ScreenError> {
     let packed = |window: WindowRef| &located[window.cand_index].packed;
-    PackedSequence::warm_windows(
-        tasks
-            .iter()
-            .map(|(window, _)| (packed(*window), window.contig as usize, window.range())),
-    )?;
-    let hash = |&(window, skip): &(WindowRef, bool)| {
+    let mut matches = vec![None; tasks.len()];
+    let mut exact_first: FastMap<ExactSpanKey, usize> = FastMap::default();
+    let mut plain_indices: Vec<usize> = Vec::new();
+    for (index, &(window, skip)) in tasks.iter().enumerate() {
+        control.check()?;
+        let seq = packed(window);
+        if seq.in_pack(window.contig as usize) {
+            let range = window.range();
+            if let Some(key) =
+                seq.resident_key(window.contig as usize, std::slice::from_ref(&range))
+                && let [span] = key.copies.as_slice()
+            {
+                let exact_key = (
+                    key.cluster,
+                    span.reverse,
+                    span.start,
+                    span.end,
+                    window.cut_left,
+                    window.cut_right,
+                    skip,
+                );
+                let earlier = *exact_first.entry(exact_key).or_insert(index);
+                matches[index] = (earlier != index).then_some(earlier);
+            }
+        } else {
+            plain_indices.push(index);
+        }
+    }
+    if plain_indices.is_empty() {
+        return Ok(matches);
+    }
+    PackedSequence::warm_windows(plain_indices.iter().map(|&idx| {
+        let window = tasks[idx].0;
+        (packed(window), window.contig as usize, window.range())
+    }))?;
+    let hash = |&idx: &usize| {
+        let (window, skip) = tasks[idx];
         let digest = packed(window).packed_window_hash(window.contig as usize, window.range())?;
         Some((
-            window.window_len(),
-            window.cut_left,
-            window.cut_right,
-            skip,
-            digest,
+            idx,
+            (
+                window.window_len(),
+                window.cut_left,
+                window.cut_right,
+                skip,
+                digest,
+            ),
         ))
     };
     let hashes: Vec<_> = if rayon::current_thread_index().is_some() {
-        tasks.par_iter().map(hash).collect()
+        plain_indices.par_iter().map(hash).collect()
     } else {
-        tasks.iter().map(hash).collect()
+        plain_indices.iter().map(hash).collect()
     };
     let mut first = FastMap::default();
-    let mut matches = vec![None; tasks.len()];
-    for (index, key) in hashes.into_iter().enumerate() {
+    let mut to_verify = Vec::new();
+    for item in hashes {
         control.check()?;
-        let Some(key) = key else { continue };
+        let Some((index, key)) = item else { continue };
         let earlier = *first.entry(key).or_insert(index);
-        matches[index] = (earlier != index).then_some(earlier);
+        if earlier != index {
+            to_verify.push((index, earlier));
+        }
     }
-    let verify = |(index, root): (usize, &mut Option<usize>)| {
-        let Some(earlier) = *root else {
-            return Ok::<_, ScreenError>(());
-        };
+    let verify = |(index, earlier): (usize, usize)| -> Result<(usize, Option<usize>), ScreenError> {
         control.check()?;
         let (window, other) = (tasks[index].0, tasks[earlier].0);
         let equal = packed(window).packed_windows_equal(
@@ -1618,15 +1681,21 @@ fn packed_matches(
             packed(other),
             (other.contig as usize, other.range()),
         );
-        if equal != Some(true) {
-            *root = None;
-        }
-        Ok(())
+        Ok((index, (equal == Some(true)).then_some(earlier)))
     };
-    if rayon::current_thread_index().is_some() {
-        matches.par_iter_mut().enumerate().try_for_each(verify)?;
+    let verified: Vec<_> = if rayon::current_thread_index().is_some() {
+        to_verify
+            .into_par_iter()
+            .map(verify)
+            .collect::<Result<_, _>>()?
     } else {
-        matches.iter_mut().enumerate().try_for_each(verify)?;
+        to_verify
+            .into_iter()
+            .map(verify)
+            .collect::<Result<_, _>>()?
+    };
+    for (index, root) in verified {
+        matches[index] = root;
     }
     Ok(matches)
 }
@@ -1859,6 +1928,7 @@ fn build_plan_inner(
     // hash canonical cores.
     let mut anchor_guard = BudgetGuard::new(anchor_budget);
     let core_budget = AtomicUsize::new(0);
+    let seen_cores = SeenCores::new();
     let matches = packed_matches(located, &eligible_tasks, control)?;
     let scanned: Vec<_> = eligible_tasks
         .par_iter()
@@ -1876,7 +1946,7 @@ fn build_plan_inner(
                         &params,
                         scratch,
                         &anchor_guard,
-                        (&core_budget, max_rep_bytes),
+                        (&core_budget, max_rep_bytes, &seen_cores),
                         control,
                     )
                 })
@@ -2256,7 +2326,7 @@ fn scan_window(
     params: &DedupParams,
     scratch: &mut ScanScratch,
     anchor_guard: &BudgetGuard<'_>,
-    (core_budget, core_limit): (&AtomicUsize, usize),
+    (core_budget, core_limit, seen_cores): (&AtomicUsize, usize, &SeenCores),
     control: SearchControl<'_>,
 ) -> Result<WindowScan, ScreenError> {
     control.check()?;
@@ -2588,14 +2658,17 @@ fn scan_window(
     eff_cut_right.hash(&mut hasher);
     stride_phase.hash(&mut hasher);
 
-    let core_bases = try_reserve_bytes(core_budget, core.len(), core_limit).then(|| core.to_vec());
+    let core_hash = hasher.finish();
+    let core_bases = (seen_cores.mark_seen(core_hash)
+        && try_reserve_bytes(core_budget, core.len(), core_limit))
+    .then(|| core.to_vec());
 
     Ok(WindowScan::HasHits {
         win_ref,
         eff_cut_left,
         eff_cut_right,
         stride_phase,
-        core_hash: hasher.finish(),
+        core_hash,
         cached_anchors,
         core_bases,
     })
@@ -3175,5 +3248,101 @@ mod tests {
             work.redundant_chains,
         );
         assert!(needed.is_some_and(|margin| plan.params.core_margin >= margin));
+    }
+
+    #[test]
+    fn seen_cores_skips_singletons() {
+        let seen = SeenCores::new();
+        let mut false_hits = 0usize;
+        for h in 1..=2_000u64 {
+            let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            if seen.mark_seen(mixed) {
+                false_hits += 1;
+            }
+        }
+        assert!(
+            false_hits < 16,
+            "unexpectedly high singleton FP: {false_hits}"
+        );
+        // Every repeated hash must report seen on its 2nd occurrence.
+        for h in 1..=2_000u64 {
+            let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            assert!(seen.mark_seen(mixed));
+        }
+    }
+
+    #[test]
+    fn exact_span_dedup_groups() {
+        use crate::index::order::EntryOrder;
+        use crate::index::{Shard, build_shard};
+        use crate::search::ContigWindows;
+        use crate::test_support::{build_options, no_stop, write_entries};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut random = rng(0xde00_e5a1);
+        let genome = random_bases(&mut random, 40_000);
+        let mut edited = genome.clone();
+        edited[12_000] = if edited[12_000] == b'A' { b'C' } else { b'A' };
+        let entries: Vec<Vec<Vec<u8>>> = (0..6)
+            .map(|i| {
+                vec![if i == 5 {
+                    edited.clone()
+                } else {
+                    genome.clone()
+                }]
+            })
+            .collect();
+        let inputs = write_entries(dir.path(), &entries);
+        let mut opts = build_options(dir.path(), 2);
+        opts.parameters.order = EntryOrder::Similarity;
+        let path = dir.path().join("pack.jam");
+        build_shard(&inputs, &path, &opts).unwrap();
+        let shard = Shard::open(&path).unwrap();
+        assert!(!shard.manifest().clusters.is_empty());
+        let located: Vec<LocatedCandidate> = (0..entries.len() as u32)
+            .map(|entry| LocatedCandidate {
+                located: LocatedEntry {
+                    entry,
+                    coverage_bound: 4_000,
+                    containment_estimate: 1.0,
+                    alignment_windows: vec![ContigWindows {
+                        contig: 0,
+                        ranges: vec![10_000..16_000],
+                    }],
+                },
+                packed: shard.packed(entry).unwrap(),
+            })
+            .collect();
+        let tasks: Vec<(WindowRef, bool)> = (0..located.len())
+            .map(|cand_index| {
+                (
+                    WindowRef {
+                        cand_index,
+                        contig_slot: 0,
+                        range_slot: 0,
+                        contig: 0,
+                        range_start: 10_000,
+                        range_end: 16_000,
+                        cut_left: true,
+                        cut_right: true,
+                        hit_lo: 0,
+                        hit_hi: 6_000,
+                        core_lo: 0,
+                        core_hi: 6_000,
+                        eff_cut_left: true,
+                        eff_cut_right: true,
+                        chain_isolated: false,
+                        outer_noise_anchors: 0,
+                    },
+                    true,
+                )
+            })
+            .collect();
+        let matches = packed_matches(&located, &tasks, no_stop()).unwrap();
+        let grouped = matches.iter().filter(|m| m.is_some()).count();
+        assert!(
+            grouped >= 3,
+            "expected ExactSpan pre-dedup matches: {matches:?}"
+        );
     }
 }

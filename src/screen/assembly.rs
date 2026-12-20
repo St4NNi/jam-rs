@@ -16,10 +16,11 @@ use super::survey::{
     query_seeds, survey,
 };
 use super::{RetainedContig, ScreenConfig, ScreenError, write_contigs, write_retained_contigs};
+use crate::align::ChainAlignCache;
 use crate::decide::Fragment;
 use crate::index::{ColorSets, Shard};
 use crate::loss::MissModel;
-use crate::search::{AlignStageWorkspace, QueryKmers};
+use crate::search::AlignStageWorkspace;
 use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
 use crate::storage::lock;
@@ -28,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 /// Bound the reader's lookahead independently of the size of the worker pool.
@@ -53,7 +54,7 @@ impl ScreenAdmission {
         let batches = (budget / batch_bytes).clamp(1, threads.max(1) as u64);
         Self {
             retained: AtomicUsize::new(0),
-            cap: (budget / 4).min(2 << 30) as usize,
+            cap: (budget / 4).min(384 << 20) as usize,
             alignments: MemoryAdmission::new(batches),
             scratches: (batches as usize).min(MAX_CONCURRENT_BATCHES),
             reuse: ReuseCaps::new(budget, batches, batch_bytes),
@@ -124,6 +125,10 @@ pub struct Screener<'a> {
     screen: ScreenAdmission,
     /// Shared nonblocking budget for Pass-1 cached anchors across concurrent batches.
     anchor_budget: Arc<AnchorBudget>,
+    /// Single shared chain alignment cache across concurrent batches (keyed by unique `table_id`).
+    chain_cache: OnceLock<ChainAlignCache>,
+    /// Active multi-candidate batches sharing `chain_cache`; cleared when count drops to zero.
+    active_cache: AtomicUsize,
     /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
     scratches: Mutex<Vec<BatchScratch>>,
     /// Batch slots of each pool by address and size, so that the feeders of one pool leave the
@@ -340,6 +345,8 @@ impl<'a> Screener<'a> {
             filter,
             admission,
             anchor_budget,
+            chain_cache: OnceLock::new(),
+            active_cache: AtomicUsize::new(0),
             scratches: Mutex::default(),
             slots: Mutex::default(),
             align_pool: AlignStageWorkspace::default(),
@@ -676,6 +683,8 @@ impl<'a> Screener<'a> {
             reuse: self.screen.reuse,
             admission: &self.admission,
             anchor_budget: &self.anchor_budget,
+            chain_cache: &self.chain_cache,
+            active_cache: &self.active_cache,
             align_pool: &self.align_pool,
             control,
         };
@@ -881,8 +890,7 @@ impl<'a> Screener<'a> {
         parallel_query: bool,
         scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
-        let kmers = QueryKmers::surveyed(batch.bases.len(), seeds.iter().map(|seed| seed.hash));
-        let (resolved, query_seeds) = query_seeds(&kmers, &seeds, color_sets);
+        let (kmers, resolved, query_seeds) = query_seeds(batch.bases.len(), &seeds, color_sets);
         let seed_hits = kept_seed_hits(resolved, &query_seeds, kept);
         aligner.first_pass(
             batch,
@@ -1215,7 +1223,7 @@ mod tests {
                 .unwrap();
             assert_eq!(summary.limited_entries, 0);
             assert_eq!(reported.len(), count);
-            let usage = lock(&screen.scratches)[0].cache_usage();
+            let usage = screen.chain_cache.get().map(ChainAlignCache::usage);
             (reported, usage)
         };
         let (single, usage) = run(1);
@@ -1320,11 +1328,11 @@ mod tests {
         let spare = ((8u64 << 30) / 8 - batch_bytes) as usize;
         assert_eq!(grown.rep_cores, old.rep_cores + spare / 32);
         assert_eq!(grown.chains, old.chains + spare / 32);
-        assert_eq!(grown.anchors, old.anchors + spare / 16 * 8);
+        assert_eq!(grown.anchors, (old.anchors + spare / 16 * 8).min(192 << 20));
         let most = ReuseCaps::new(u64::MAX, 1, 0);
         assert_eq!(
             (most.rep_cores, most.anchors, most.chains),
-            (256 << 20, 2 << 30, 64 << 20)
+            (256 << 20, 192 << 20, 64 << 20)
         );
         let mut last = old;
         for shift in 30..44 {
@@ -1343,7 +1351,7 @@ mod tests {
             screen.screen.reuse,
             ReuseCaps::new(64 << 30, 8, batch_bytes)
         );
-        assert_eq!(screen.anchor_budget.cap(), 2 << 30);
+        assert_eq!(screen.anchor_budget.cap(), 192 << 20);
         let small = ScreenConfig::default();
         let batches = small.align.memory_budget / batch_bytes;
         let default = Screener::new(&shard, small).unwrap();
@@ -1383,6 +1391,6 @@ mod tests {
         assert!(!first.reserve(1));
         drop(first);
         assert!(screen.retain(100).reserve(100));
-        assert_eq!(ScreenAdmission::new(2, u64::MAX, 500_000).cap, 2 << 30);
+        assert_eq!(ScreenAdmission::new(2, u64::MAX, 500_000).cap, 384 << 20);
     }
 }

@@ -217,6 +217,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         for pool in &pools {
             let feeders = pool
                 .current_num_threads()
+                .min(4)
                 .min(assemblies.len().div_ceil(pool_count));
             let buffers = &buffers;
             for _ in 0..feeders {

@@ -26,7 +26,8 @@ use crate::search::{
     install, locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// An entry contig, the query of the screen: the entry and the contig within it.
 pub(super) type EntryContig = (u32, u32);
@@ -53,6 +54,8 @@ pub(super) struct BatchAlignment<'a> {
     pub reuse: ReuseCaps,
     pub admission: &'a MemoryAdmission,
     pub anchor_budget: &'a Arc<AnchorBudget>,
+    pub chain_cache: &'a OnceLock<ChainAlignCache>,
+    pub active_cache: &'a AtomicUsize,
     pub align_pool: &'a AlignStageWorkspace,
     pub control: SearchControl<'a>,
 }
@@ -192,25 +195,22 @@ pub(super) struct PendingBatchRetries {
     retries: Vec<PendingRetry>,
 }
 
-/// Reusable per-worker query table and chain cache for consecutive screen batches.
+/// Reusable per-worker query table scratch for consecutive screen batches.
 #[derive(Default)]
 pub(super) struct BatchScratch {
     pub table: TableScratch,
-    chain_cache: Option<ChainAlignCache>,
 }
 
-#[cfg(test)]
-impl BatchScratch {
-    pub(super) fn cache_usage(&self) -> Option<(usize, usize)> {
-        self.chain_cache.as_ref().map(ChainAlignCache::usage)
-    }
+struct BatchCache<'a> {
+    cache: &'a ChainAlignCache,
+    active: &'a AtomicUsize,
 }
-
-struct BatchCache<'a>(&'a ChainAlignCache);
 
 impl Drop for BatchCache<'_> {
     fn drop(&mut self) {
-        self.0.clear();
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.cache.clear();
+        }
     }
 }
 
@@ -357,13 +357,16 @@ impl BatchAlignment<'_> {
         }
 
         let active = (located.len() >= 2).then(|| {
-            BatchCache(
-                scratch
-                    .chain_cache
-                    .get_or_insert_with(|| ChainAlignCache::with_budget(self.reuse.chains)),
-            )
+            self.active_cache.fetch_add(1, Ordering::AcqRel);
+            let cache = self
+                .chain_cache
+                .get_or_init(|| ChainAlignCache::with_budget(self.reuse.chains));
+            BatchCache {
+                cache,
+                active: self.active_cache,
+            }
         });
-        let cache = active.as_ref().map(|guard| guard.0);
+        let cache = active.as_ref().map(|guard| guard.cache);
         let job_results: Vec<Result<Stage3JobOut, ScreenError>> = jobs
             .par_iter()
             .map(|job| match *job {

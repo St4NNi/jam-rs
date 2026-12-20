@@ -121,10 +121,16 @@ impl QueryKmers {
     }
 
     /// Screening only needs sorted distinct indices. Coverage is decided on the entry.
+    #[cfg(test)]
     pub(crate) fn surveyed(length: usize, hashes: impl Iterator<Item = u64>) -> Self {
         let mut keys: Vec<_> = hashes.collect();
         keys.sort_unstable();
         keys.dedup();
+        Self::surveyed_sorted(length, keys)
+    }
+
+    /// As [`Self::surveyed`], when `keys` are already strictly ascending and deduplicated.
+    pub(crate) fn surveyed_sorted(length: usize, keys: Vec<u64>) -> Self {
         Self {
             length: length as u64,
             density: 0.0,

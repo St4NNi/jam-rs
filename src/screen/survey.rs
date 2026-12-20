@@ -33,6 +33,8 @@ pub(super) fn expected_seeds(seeder: &Seeder, bases: f64, identity: f64) -> f64 
 pub(super) struct PieceSeed {
     pub hash: u64,
     pub piece: u32,
+    /// Dense ordinal assigned in ascending `hash` order during the first sorted survey pass.
+    pub ordinal: u32,
     pub stored: StoredSeed,
 }
 
@@ -107,11 +109,15 @@ pub(super) fn found_seeds(
     let keys: Vec<_> = groups().map(|same| same[0].0).collect();
     let stored = seed_file.find_seeds(&keys)?;
     let mut found = Vec::new();
+    let mut ordinal = 0u32;
     for (same, stored) in groups().zip(stored) {
         if let Some(stored) = stored {
+            let ord = ordinal;
+            ordinal += 1;
             found.extend(same.iter().map(|&(hash, piece)| PieceSeed {
                 hash,
                 piece,
+                ordinal: ord,
                 stored,
             }));
         }
@@ -354,32 +360,137 @@ pub(super) fn kept_seed_hits(
     seed_hits
 }
 
-/// The found seeds of a batch as stage 2 takes them: each distinct k-mer of `kmers` that `found`
-/// (the seeds of all pieces of the batch) holds, with its stored seed.
+/// The found seeds of a batch as stage 2 takes them, built in O(N) via dense prefix-rank
+/// mapping over survey ordinals instead of re-sorting and binary-searching hashes.
 pub(super) fn query_seeds(
-    kmers: &QueryKmers,
+    batch_len: usize,
     found: &[PieceSeed],
     color_sets: ColorSets,
-) -> (Vec<(u32, u32, u32)>, FoundSeeds) {
-    let distinct = kmers.distinct();
-    let resolve = |seed: &PieceSeed| {
-        // QueryKmers::surveyed was built from exactly these hashes.
-        let index = distinct
-            .binary_search_by_key(&seed.hash, |key| key.hash)
-            .unwrap();
-        (seed.stored.color_set.0, seed.piece, index as u32)
-    };
-    let resolved: Vec<_> = if found.len() >= 1024 && rayon::current_thread_index().is_some() {
-        found.par_iter().map(resolve).collect()
-    } else {
-        found.iter().map(resolve).collect()
-    };
-    let mut seeds: Vec<_> = found
+) -> (QueryKmers, Vec<(u32, u32, u32)>, FoundSeeds) {
+    if found.is_empty() {
+        return (
+            QueryKmers::surveyed_sorted(batch_len, Vec::new()),
+            Vec::new(),
+            FoundSeeds::new(Vec::new(), color_sets),
+        );
+    }
+    let max_ord = found.iter().map(|s| s.ordinal as usize).max().unwrap_or(0);
+    let n_ord = max_ord + 1;
+    // Use dense O(N) prefix-rank mapping whenever the surviving ordinal span is compact.
+    if n_ord <= found.len().saturating_mul(8).saturating_add(4_096) {
+        let mut slot = vec![u32::MAX; n_ord];
+        let mut distinct = 0usize;
+        for (idx, seed) in found.iter().enumerate() {
+            let entry = &mut slot[seed.ordinal as usize];
+            if *entry == u32::MAX {
+                *entry = idx as u32;
+                distinct += 1;
+            }
+        }
+        let mut keys = Vec::with_capacity(distinct);
+        let mut seeds = Vec::with_capacity(distinct);
+        let mut dense = 0u32;
+        for entry in &mut slot {
+            if *entry != u32::MAX {
+                let first = found[*entry as usize];
+                keys.push(first.hash);
+                seeds.push((dense, first.stored));
+                *entry = dense;
+                dense += 1;
+            }
+        }
+        let resolved: Vec<_> = found
+            .iter()
+            .map(|seed| {
+                (
+                    seed.stored.color_set.0,
+                    seed.piece,
+                    slot[seed.ordinal as usize],
+                )
+            })
+            .collect();
+        return (
+            QueryKmers::surveyed_sorted(batch_len, keys),
+            resolved,
+            FoundSeeds::new(seeds, color_sets),
+        );
+    }
+    // Sparse subset fallback: sort by survey ordinal (strictly preserves ascending hash order).
+    let mut order: Vec<(u32, usize)> = found
         .iter()
-        .zip(&resolved)
-        .map(|(seed, &(_, _, index))| (index, seed.stored))
+        .enumerate()
+        .map(|(i, s)| (s.ordinal, i))
         .collect();
-    seeds.sort_unstable_by_key(|&(seed, _)| seed);
-    seeds.dedup_by_key(|&mut (seed, _)| seed);
-    (resolved, FoundSeeds::new(seeds, color_sets))
+    order.sort_unstable_by_key(|&(ord, _)| ord);
+    let mut keys = Vec::new();
+    let mut seeds = Vec::new();
+    let mut resolved = vec![(0u32, 0u32, 0u32); found.len()];
+    let mut prev_ord = u32::MAX;
+    let mut dense = 0u32;
+    for (ord, idx) in order {
+        let seed = found[idx];
+        if ord != prev_ord {
+            prev_ord = ord;
+            dense = keys.len() as u32;
+            keys.push(seed.hash);
+            seeds.push((dense, seed.stored));
+        }
+        resolved[idx] = (seed.stored.color_set.0, seed.piece, dense);
+    }
+    (
+        QueryKmers::surveyed_sorted(batch_len, keys),
+        resolved,
+        FoundSeeds::new(seeds, color_sets),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColorSetId;
+
+    #[test]
+    fn dense_ordinal_parity() {
+        // Test both the compact dense path and the sparse fallback path against sort+bsearch.
+        for &gap in &[1u32, 200] {
+            let mut found = Vec::new();
+            for i in 0..80u32 {
+                let ord = i * gap;
+                let hash = u64::from(ord) * 17 + 5;
+                let stored = StoredSeed {
+                    bucket: i % 3,
+                    place: i,
+                    color_set: ColorSetId(i % 7),
+                    overflow: false,
+                };
+                for piece in [0u32, 2, 5] {
+                    if (i + piece).is_multiple_of(2) {
+                        found.push(PieceSeed {
+                            hash,
+                            piece,
+                            ordinal: ord,
+                            stored,
+                        });
+                    }
+                }
+            }
+            // Re-order by (piece, color_set, hash) as `found_seeds` does.
+            found.sort_unstable_by_key(|s| (s.piece, s.stored.color_set.0, s.hash));
+            let (kmers, resolved, f_seeds) = query_seeds(1_000, &found, ColorSets::default());
+            let exp_kmers = QueryKmers::surveyed(1_000, found.iter().map(|s| s.hash));
+            assert_eq!(kmers.distinct(), exp_kmers.distinct(), "gap={gap}");
+            let exp_resolved: Vec<_> = found
+                .iter()
+                .map(|s| {
+                    let idx = exp_kmers
+                        .distinct()
+                        .binary_search_by_key(&s.hash, |k| k.hash)
+                        .unwrap() as u32;
+                    (s.stored.color_set.0, s.piece, idx)
+                })
+                .collect();
+            assert_eq!(resolved, exp_resolved, "gap={gap}");
+            assert_eq!(f_seeds.len(), exp_kmers.distinct().len(), "gap={gap}");
+        }
+    }
 }
