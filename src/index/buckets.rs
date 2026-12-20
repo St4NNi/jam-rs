@@ -1561,6 +1561,9 @@ thread_local! {
     static SPARE: RefCell<PackedLists> = RefCell::new(PackedLists::default());
     /// Reusable per-thread workspace for encoding locator buckets without per-bucket heap churn.
     static WORK: RefCell<EncodeWork> = RefCell::new(EncodeWork::default());
+    /// Reusable per-thread scratch for decoding inline plain seeds inside named locator buckets.
+    static NAMED_SCRATCH: RefCell<(Vec<u32>, Vec<usize>, Vec<u32>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 /// Reusable scratch buffers for `encode_locator_bucket`.
@@ -4182,42 +4185,49 @@ impl<'a> LocatorBucket<'a> {
         let mut cursor = self.named_before(layer, named, place_start);
         let end = self.named_before(layer, named, place_end);
         let plain = |cursor: &PassCursor| (cursor.others - cursor.named) as u32;
-        let (mut pairs, mut offsets, mut values) = (Vec::new(), Vec::new(), Vec::new());
-        self.decode_range(
-            plain(&cursor),
-            plain(&end),
-            &mut pairs,
-            &mut offsets,
-            &mut values,
-        )?;
-        let mut simple_cur = layer.value_cursor(cursor.simple);
-        let mut id_cur = layer.id_cursor(cursor.named).ok_or_else(missing)?;
-        let (mut seed, mut pair, mut value) = (0usize, 0usize, 0usize);
-        for place in place_start..place_end {
-            if layer.is_simple(place) {
-                out_values.push(simple_cur.next(layer.bits));
-                out_pair_offsets.push(out_values.len());
-                out_seed_pairs.push(1);
-                continue;
+        NAMED_SCRATCH.with_borrow_mut(|(pairs, offsets, values)| {
+            pairs.clear();
+            offsets.clear();
+            values.clear();
+            self.decode_range(plain(&cursor), plain(&end), pairs, offsets, values)?;
+            let mut simple_cur = layer.value_cursor(cursor.simple);
+            let mut id_cur = layer.id_cursor(cursor.named).ok_or_else(missing)?;
+            let (mut seed, mut pair, mut value) = (0usize, 0usize, 0usize);
+            for place in place_start..place_end {
+                if layer.is_simple(place) {
+                    out_values.push(simple_cur.next(layer.bits));
+                    out_pair_offsets.push(out_values.len());
+                    out_seed_pairs.push(1);
+                    continue;
+                }
+                let other = cursor.others;
+                cursor.others += 1;
+                if read_bits(layer.bits, named.flags_at + other, 1) == 1 {
+                    let id = id_cur.next(layer.bits);
+                    out_seed_pairs.push(self.push_named(id, out_pair_offsets, out_values)?);
+                    continue;
+                }
+                let count = *pairs.get(seed).ok_or_else(missing)?;
+                seed += 1;
+                for _ in 0..count {
+                    let next = *offsets.get(pair).ok_or_else(missing)?;
+                    out_values.extend_from_slice(values.get(value..next).ok_or_else(missing)?);
+                    out_pair_offsets.push(out_values.len());
+                    (pair, value) = (pair + 1, next);
+                }
+                out_seed_pairs.push(count);
             }
-            let other = cursor.others;
-            cursor.others += 1;
-            if read_bits(layer.bits, named.flags_at + other, 1) == 1 {
-                let id = id_cur.next(layer.bits);
-                out_seed_pairs.push(self.push_named(id, out_pair_offsets, out_values)?);
-                continue;
+            if pairs.capacity() > 64 << 10 {
+                pairs.shrink_to(16 << 10);
             }
-            let count = *pairs.get(seed).ok_or_else(missing)?;
-            seed += 1;
-            for _ in 0..count {
-                let next = *offsets.get(pair).ok_or_else(missing)?;
-                out_values.extend_from_slice(values.get(value..next).ok_or_else(missing)?);
-                out_pair_offsets.push(out_values.len());
-                (pair, value) = (pair + 1, next);
+            if offsets.capacity() > 64 << 10 {
+                offsets.shrink_to(16 << 10);
             }
-            out_seed_pairs.push(count);
-        }
-        Ok(())
+            if values.capacity() > 256 << 10 {
+                values.shrink_to(64 << 10);
+            }
+            Ok(())
+        })
     }
 
     /// `decode_selected_cursor` of a layered bucket whose other seeds may name postings: the

@@ -1279,7 +1279,23 @@ fn open_input_locations(
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
     pin_colors(&shards, pin_budget(free))?;
+    pin_input_postings(&shards, posting_budget(free))?;
     Ok(shards)
+}
+
+/// Pins Section 9 posting blocks in RAM for inputs whose decoded postings fit `budget`.
+fn pin_input_postings(shards: &[InputShard], budget: u64) -> Result<(), IndexError> {
+    let costs: Vec<(u64, bool)> = shards
+        .iter()
+        .map(|shard| {
+            let cost = shard.seeds.posting_decoded_bytes();
+            (cost, cost > 0)
+        })
+        .collect();
+    let admitted = admit_pins(&costs, budget);
+    (shards.par_iter().zip(admitted))
+        .filter(|(_, admitted)| *admitted)
+        .try_for_each(|(shard, _)| shard.seeds.pin_postings())
 }
 
 /// Shared posting-block budget for reshard inputs: 1/16 of free RAM clamped to `[16, 256]` MiB.

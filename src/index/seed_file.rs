@@ -157,15 +157,14 @@ impl Drop for CachedPosting {
 
 struct PostingStore {
     cache: foyer::Cache<(u64, usize), CachedPosting>,
-    limit: usize,
-    shard_cap: usize,
+    shards: usize,
 }
 
 impl std::fmt::Debug for PostingStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PostingStore")
-            .field("limit", &self.limit)
+            .field("shards", &self.shards)
             .field("usage", &self.cache.usage())
             .finish()
     }
@@ -174,16 +173,11 @@ impl std::fmt::Debug for PostingStore {
 impl PostingStore {
     fn new(limit: usize) -> Self {
         let shards = (limit / (8 << 20)).clamp(1, 8);
-        let shard_cap = limit / shards;
         let cache = foyer::CacheBuilder::new(limit.max(1))
             .with_shards(shards)
             .with_weighter(|_: &(u64, usize), item: &CachedPosting| item.weight.max(1))
             .build();
-        Self {
-            cache,
-            limit,
-            shard_cap,
-        }
+        Self { cache, shards }
     }
 }
 
@@ -191,31 +185,39 @@ impl PostingStore {
 #[derive(Debug)]
 pub(crate) struct PostingRoom {
     limit: AtomicU64,
-    store: RwLock<Option<PostingStore>>,
+    bytes: Mutex<usize>,
+    store: OnceLock<PostingStore>,
 }
 
 impl PostingRoom {
     pub(crate) fn new(limit: u64) -> Self {
+        let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
         Self {
             limit: AtomicU64::new(limit),
-            store: RwLock::new(None),
+            bytes: Mutex::new(bytes),
+            store: OnceLock::new(),
         }
     }
 
     pub(crate) fn set_limit(&self, limit: u64) {
+        let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
         self.limit.store(limit, Ordering::Relaxed);
-        self.clear();
+        *crate::storage::lock(&self.bytes) = bytes;
+        if let Some(store) = self.store.get() {
+            store.cache.clear();
+            let _ = store.cache.resize(bytes.max(1));
+        }
     }
 
     pub(crate) fn clear(&self) {
-        let mut store = self.store.write().unwrap_or_else(PoisonError::into_inner);
-        *store = None;
+        if let Some(store) = self.store.get() {
+            store.cache.clear();
+        }
     }
 
     fn get(&self, file: u64, block: usize) -> Option<Arc<SetBlock>> {
-        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()?
+        self.store
+            .get()?
             .cache
             .get(&(file, block))
             .map(|entry| Arc::clone(&entry.value().block))
@@ -230,28 +232,10 @@ impl PostingRoom {
         if weight > limit {
             return;
         }
-        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(store) = guard.as_ref().filter(|store| store.limit == limit) {
-            if weight <= store.shard_cap {
-                file_held.fetch_add(weight as u64, Ordering::Relaxed);
-                store.cache.insert(
-                    (file, block),
-                    CachedPosting {
-                        block: decoded,
-                        weight,
-                        file_held: Arc::clone(file_held),
-                    },
-                );
-            }
-            return;
-        }
-        drop(guard);
-        let mut guard = self.store.write().unwrap_or_else(PoisonError::into_inner);
-        let store = match guard.as_mut() {
-            Some(store) if store.limit == limit => store,
-            _ => guard.insert(PostingStore::new(limit)),
-        };
-        if weight <= store.shard_cap {
+        let store = self
+            .store
+            .get_or_init(|| PostingStore::new(*crate::storage::lock(&self.bytes)));
+        if weight <= limit / store.shards {
             file_held.fetch_add(weight as u64, Ordering::Relaxed);
             store.cache.insert(
                 (file, block),
@@ -265,8 +249,7 @@ impl PostingRoom {
     }
 
     fn remove(&self, file: u64, block: usize) {
-        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(store) = guard.as_ref() {
+        if let Some(store) = self.store.get() {
             store.cache.remove(&(file, block));
         }
     }
@@ -1047,6 +1030,8 @@ pub struct SeedFile {
     overflow_locator_pages: VerifiedSection,
     posting_pages: VerifiedSection,
     posting_blocks: SetBlocks,
+    /// Optional all-resident Section 9 posting blocks pinned for lock-free bulk reshard reads.
+    pinned_postings: OnceLock<Arc<[SetBlock]>>,
     /// The kept posting blocks, replaced as a whole when cleared; reads hold the one they began
     /// with until they end.
     posting_cache: PostingSlot,
@@ -1330,6 +1315,7 @@ impl SeedFile {
             overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_crcs),
             posting_pages: VerifiedSection::new(locator_bits, posting_crcs),
             posting_blocks,
+            pinned_postings: OnceLock::new(),
             posting_cache: Arc::new(RwLock::new(Arc::new(posting_cache))),
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
@@ -2104,6 +2090,24 @@ impl SeedFile {
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
         let view = Some(BucketView::new(table, &slots));
+        if let Some(pinned) = self.pinned_postings.get() {
+            let postings = PinnedPostings {
+                blocks: &self.posting_blocks,
+                decoded: pinned,
+            };
+            let source = Some(&postings as &dyn PostingSource);
+            return self.read_checked_ranges(
+                section,
+                check,
+                &ranges,
+                view,
+                what,
+                hint,
+                |at, bytes| {
+                    LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[at], bucket))
+                },
+            );
+        }
         let postings = &self.sections[POSTINGS];
         let posting_len = postings.end - postings.start;
         let cost = self.source.read_cost_at(postings.start, posting_len);
@@ -2369,6 +2373,55 @@ impl SeedFile {
     /// Bytes on disk of the shared posting table (section 9), a part of the locator part.
     pub(crate) fn posting_section_bytes(&self) -> u64 {
         self.sections[POSTINGS].end - self.sections[POSTINGS].start
+    }
+
+    /// Estimated heap bytes needed to keep all decoded Section 9 posting blocks pinned in RAM.
+    pub(crate) fn posting_decoded_bytes(&self) -> u64 {
+        (0..self.posting_blocks.len())
+            .map(|b| {
+                self.posting_blocks.logical(b)
+                    + 4 * (self.posting_blocks.ids(b).len() as u64 + 1)
+                    + 64
+            })
+            .sum()
+    }
+
+    /// Reads, verifies, and decodes all Section 9 posting blocks once into a lock-free pinned
+    /// slice so bulk reshard passes avoid per-bucket batching and cache lock contention.
+    pub(crate) fn pin_postings(&self) -> Result<(), IndexError> {
+        let count = self.posting_blocks.len();
+        if count == 0 || self.pinned_postings.get().is_some() {
+            return Ok(());
+        }
+        let section = &self.sections[POSTINGS];
+        let len = usize::try_from(section.end - section.start)
+            .map_err(|_| IndexError::format("seeds locator posting section"))?;
+        let mut stored = vec![0u8; len];
+        let mut ranges: Vec<(u64, &mut [u8])> = stored
+            .chunks_mut(STREAM_BYTES)
+            .enumerate()
+            .map(|(i, chunk)| (section.start + (i * STREAM_BYTES) as u64, chunk))
+            .collect();
+        for batch in ranges.chunks_mut(IO_BATCH_GROUPS) {
+            self.source.read_ranges_at(batch)?;
+        }
+        let page_bytes = 1usize << self.posting_pages.page_bits;
+        stored
+            .par_chunks(page_bytes)
+            .enumerate()
+            .try_for_each(|(page, bytes)| {
+                self.check_page_crc(&self.posting_pages, page, bytes, "locator posting")
+            })?;
+        let blocks: Vec<SetBlock> = (0..count)
+            .into_par_iter()
+            .map(|block| {
+                let r = self.posting_blocks.stored(block);
+                self.posting_blocks
+                    .decode(block, &stored[r.start as usize..r.end as usize])
+            })
+            .collect::<Result<_, _>>()?;
+        let _ = self.pinned_postings.set(Arc::from(blocks));
+        Ok(())
     }
 
     /// Lets the posting blocks that this file keeps take `bytes` of their own, apart from the
@@ -3903,6 +3956,31 @@ impl ReadAt for Metadata {
 
     fn size(&self) -> u64 {
         self.directories[1].0 + self.directories[1].1.len() as u64
+    }
+}
+
+/// Lock-free posting table over all pinned Section 9 blocks of one seeds file.
+struct PinnedPostings<'a> {
+    blocks: &'a SetBlocks,
+    decoded: &'a [SetBlock],
+}
+
+impl std::fmt::Debug for PinnedPostings<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PinnedPostings")
+    }
+}
+
+impl PostingSource for PinnedPostings<'_> {
+    fn posting(
+        &self,
+        id: u32,
+        visit: &mut dyn FnMut(Posting<'_>),
+    ) -> Result<Option<Posting<'_>>, IndexError> {
+        let damaged = || IndexError::format("seeds locator posting");
+        let block = self.blocks.block_of(id).ok_or_else(damaged)?;
+        self.decoded[block].decode(id, visit)?;
+        Ok(None)
     }
 }
 
