@@ -93,8 +93,9 @@ const PREFETCH_BG_LIMIT: usize = 16;
 /// Maximum main-tier slice bits (`8,192` slices halve per-slice RAM for wide parallel windows).
 const MAIN_SLICE_BITS: u32 = 13;
 const OVERFLOW_SLICE_BITS: u32 = 10;
-/// Shared LRU posting-block budget across all reshard input shards (instead of `SHARED_ROOM`).
-const INPUT_POSTING_CAP: u64 = 16 << 20;
+/// Shared LRU posting-block budget cap across all reshard input shards.
+const INPUT_POSTING_CAP: u64 = 256 << 20;
+const INPUT_POSTING_MIN: u64 = 16 << 20;
 /// Maximum section-4 size (256 MiB) to pre-decode into `PinnedColors` for local inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 256 << 20;
 /// The most bytes that pinned color sets of all inputs of one reshard take together while they
@@ -1268,7 +1269,8 @@ fn open_input_locations(
             }
         }
     }
-    let posting_room = Arc::new(PostingRoom::new(INPUT_POSTING_CAP));
+    let free = crate::cli::memory::free_room();
+    let posting_room = Arc::new(PostingRoom::new(posting_budget(free)));
     let shards = expanded
         .into_par_iter()
         .map(|(location, expected_digest)| {
@@ -1276,8 +1278,15 @@ fn open_input_locations(
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
-    pin_colors(&shards, pin_budget(crate::cli::memory::free_room()))?;
+    pin_colors(&shards, pin_budget(free))?;
     Ok(shards)
+}
+
+/// Shared posting-block budget for reshard inputs: 1/16 of free RAM clamped to `[16, 256]` MiB.
+fn posting_budget(free: Option<u64>) -> u64 {
+    free.map_or(INPUT_POSTING_CAP, |bytes| {
+        (bytes / 16).clamp(INPUT_POSTING_MIN, INPUT_POSTING_CAP)
+    })
 }
 
 /// The bytes that the color sets of all inputs may pin with `free` bytes of RAM, or a quarter of
