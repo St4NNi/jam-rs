@@ -958,7 +958,7 @@ fn clean_views_lend() {
     }
 }
 
-/// Without a mapping only resident frames lend: a batch lends its windows, the plain source none.
+/// Local unmapped frames lend via pread; remote unmapped sources lend only resident batches.
 /// A damaged mapped frame is an error, while windows of intact frames still lend.
 #[test]
 fn clean_views_checked() {
@@ -967,14 +967,19 @@ fn clean_views_checked() {
     let bases = random_bases(&mut rng(0x71e4), 40_000);
     let table = write(&path, &[(b"entry".to_vec(), bases.clone())]);
     let unmapped = PackedSequence::open(spy(&path), table.clone());
+    let local_lent = unmapped
+        .visit_clean_packed(0, 0..100, |view| view_bases(&view))
+        .unwrap();
+    assert_eq!(local_lent.as_deref(), Some(&bases[0..100]));
+    let remote = PackedSequence::remote_entry(&bases, b"entry");
     assert!(
-        unmapped
+        remote
             .visit_clean_packed(0, 0..100, |_| ())
             .unwrap()
             .is_none()
     );
     let span = 20_000..20_100;
-    let batch = unmapped.batch(0, std::iter::once(&span)).unwrap();
+    let batch = remote.batch(0, std::iter::once(&span)).unwrap();
     let lent = batch.visit_clean_packed(0, 20_000..20_100, |view| view_bases(&view));
     assert_eq!(lent.unwrap().unwrap(), &bases[20_000..20_100]);
     assert!(

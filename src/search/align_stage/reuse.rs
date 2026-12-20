@@ -791,6 +791,64 @@ impl ExactReuse {
         }
     }
 
+    /// Certifies `tiles` empty only once every uncached tile reaches `TILE_HOT_THRESHOLD` touches,
+    /// avoiding cold full-tile reads on single-use slot packs while serving cached tiles fast.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_hot_certified(
+        &self,
+        cluster: u64,
+        tiles: Range<usize>,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        len: u64,
+        bump_single: bool,
+        load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> Option<usize> {
+        if tiles.is_empty() {
+            return None;
+        }
+        let budget_full = self.tile_held.load(Ordering::Relaxed) >= self.tile_budget;
+        let bump = bump_single || tiles.len() > 1;
+        let mut all_ready = true;
+        for tile in tiles.clone() {
+            let hash = hash_of(&(cluster, tile));
+            let cached = self.has_tiles.load(Ordering::Acquire)
+                && self.tiles.get().is_some_and(|shards| {
+                    let table = read_lock(&shards[shard_of(hash)]);
+                    table
+                        .find(hash, |e| e.cluster == cluster && e.tile == tile)
+                        .is_some()
+                });
+            if cached {
+                continue;
+            }
+            if budget_full {
+                return None;
+            }
+            let slot = &self.touch_sketch()[(hash as usize) & (TILE_SKETCH - 1)];
+            let seen = slot.load(Ordering::Relaxed);
+            if seen >= TILE_HOT_THRESHOLD {
+                continue;
+            }
+            let touches = if bump {
+                slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_add(1))
+                })
+                .unwrap_or(TILE_HOT_THRESHOLD)
+                .saturating_add(1)
+            } else {
+                seen
+            };
+            if touches < TILE_HOT_THRESHOLD {
+                all_ready = false;
+            }
+        }
+        if !all_ready {
+            return None;
+        }
+        self.prove_certified_tiles(cluster, tiles, query, config, len, load_tile)
+    }
+
     /// Certifies a contiguous range of cluster reference tiles empty (`Some(0)`) without reading
     /// window slices, iff every tile in `tiles` has zero anchors/low hits and every adjacent pair
     /// `(t, t + 1)` has an empty canonical seam.

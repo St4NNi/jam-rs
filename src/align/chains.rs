@@ -449,11 +449,11 @@ impl TileAnchors {
         let l_edge_len = left.len.min(30);
         let l_skip = l_edge_len - l_take;
         let mut codes = [0u8; 60];
-        for i in 0..l_take {
-            codes[i] = ((left.right >> (2 * (l_skip + i))) & 3) as u8;
+        for (i, slot) in codes.iter_mut().enumerate().take(l_take) {
+            *slot = ((left.right >> (2 * (l_skip + i))) & 3) as u8;
         }
-        for i in 0..r_take {
-            codes[l_take + i] = ((right.left >> (2 * i)) & 3) as u8;
+        for (i, slot) in codes[l_take..l_take + r_take].iter_mut().enumerate() {
+            *slot = ((right.left >> (2 * i)) & 3) as u8;
         }
         let total = l_take + r_take;
         if total >= a {

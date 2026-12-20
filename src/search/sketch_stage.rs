@@ -812,13 +812,15 @@ fn expand(
     expand_pairs(color_sets, seeds, control).map(ExpandedHits::Pairs)
 }
 
+type CsrHits = (Vec<u32>, Vec<u32>);
+
 /// Two-pass O(H) per-entry CSR expansion preserving exact ascending seed order per entry.
 fn expand_csr(
     color_sets: &ColorSets,
     seeds: &[FoundSeed],
     entries: usize,
     control: SearchControl<'_>,
-) -> Result<Option<(Vec<u32>, Vec<u32>)>, SearchError> {
+) -> Result<Option<CsrHits>, SearchError> {
     let mut by_seed: Vec<(u32, ColorSetId)> = seeds
         .iter()
         .map(|found| (found.seed, found.color_set))

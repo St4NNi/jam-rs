@@ -2694,6 +2694,9 @@ mod tests {
             fn read_exact_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
                 self.0.read_exact_at(at, out)
             }
+            fn is_memory_backed(&self) -> bool {
+                self.0.is_memory_backed()
+            }
             fn with_mapped(&self, at: u64, len: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
                 self.1.fetch_add(1, Ordering::Relaxed);
                 self.0.with_mapped(at, len, visit)
@@ -3307,7 +3310,7 @@ mod tests {
                     containment_estimate: 1.0,
                     alignment_windows: vec![ContigWindows {
                         contig: 0,
-                        ranges: vec![10_000..16_000],
+                        ranges: std::iter::once(10_000..16_000).collect(),
                     }],
                 },
                 packed: shard.packed(entry).unwrap(),

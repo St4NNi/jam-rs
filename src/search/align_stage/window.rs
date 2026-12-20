@@ -262,13 +262,40 @@ pub(super) fn prepare_window(
     if preread.is_none()
         && precomputed_anchors.is_none()
         && !(skip_copied && packed.in_pack(contig as usize))
-        && let Some(anchors) =
-            proven_empty(packed, contig, &range, query, config, &mut buffers.lent)?
     {
-        buffers.anchors.clear();
-        return Ok(empty_window(
-            packed, contig, range, query, config, anchors, work,
-        ));
+        let mut scratch = std::mem::take(&mut buffers.bases);
+        let probe = probe_packed(
+            packed,
+            contig,
+            &range,
+            query,
+            config,
+            &mut buffers.lent,
+            Some(&mut scratch),
+        );
+        match probe {
+            Err(err) => {
+                buffers.bases = scratch;
+                return Err(err);
+            }
+            Ok(PackedProbe::Empty(anchors)) => {
+                buffers.bases = scratch;
+                buffers.anchors.clear();
+                return Ok(empty_window(
+                    packed, contig, range, query, config, anchors, work,
+                ));
+            }
+            Ok(PackedProbe::Unpacked) => {
+                let prepared = prepare_preread(
+                    range, &scratch, query, config, buffers, None, work, control, false,
+                );
+                buffers.bases = scratch;
+                return prepared;
+            }
+            Ok(PackedProbe::Missed) => {
+                buffers.bases = scratch;
+            }
+        }
     }
     if let Some(read) = preread {
         return prepare_preread(
@@ -425,9 +452,18 @@ pub(super) fn prove_empty(
     config: &AlignStageConfig,
     buffers: &mut WindowBuffers,
 ) -> Option<usize> {
-    proven_empty(packed, contig, range, query, config, &mut buffers.lent)
-        .ok()
-        .flatten()
+    match probe_packed(
+        packed,
+        contig,
+        range,
+        query,
+        config,
+        &mut buffers.lent,
+        None,
+    ) {
+        Ok(PackedProbe::Empty(anchors)) => Some(anchors),
+        _ => None,
+    }
 }
 
 /// Window `range` of a contig proven empty with `anchors`, counted in `work` as when read.
@@ -469,47 +505,129 @@ fn prove_packed_view(
     }
 }
 
-/// The anchors of window `range` when its clean packed bases prove that it gives no chain and no
-/// dense walk; `None` when that is not proven. A damaged frame is an error, never a proof.
-fn proven_empty(
+/// Outcome of probing a window's clean packed 2-bit view without a second storage read.
+enum PackedProbe {
+    Empty(usize),
+    Unpacked,
+    Missed,
+}
+
+/// Unpacks clean 2-bit packed `chunks` (`first` base offset, `len` bases) into uppercase ASCII
+/// in `out`, reverse-complementing in place when `reverse` is set.
+fn decode_packed_view(
+    chunks: &[&[u8]],
+    first: usize,
+    len: usize,
+    reverse: bool,
+    out: &mut Vec<u8>,
+) {
+    const BASES: [u8; 4] = *b"ACGT";
+    out.clear();
+    out.reserve(len);
+    let (mut skip, mut left) = (first, len);
+    for chunk in chunks {
+        let held = chunk.len() * 4;
+        if skip >= held {
+            skip -= held;
+            continue;
+        }
+        let mut at = skip;
+        let end = (skip + left).min(held);
+        while at < end && (at & 3) != 0 {
+            let code = (chunk[at >> 2] >> (2 * (at & 3))) & 3;
+            out.push(BASES[usize::from(code)]);
+            at += 1;
+        }
+        let full_end = end & !3;
+        for &byte in &chunk[at >> 2..full_end >> 2] {
+            out.extend_from_slice(&[
+                BASES[usize::from(byte & 3)],
+                BASES[usize::from((byte >> 2) & 3)],
+                BASES[usize::from((byte >> 4) & 3)],
+                BASES[usize::from((byte >> 6) & 3)],
+            ]);
+        }
+        at = full_end;
+        while at < end {
+            let code = (chunk[at >> 2] >> (2 * (at & 3))) & 3;
+            out.push(BASES[usize::from(code)]);
+            at += 1;
+        }
+        left -= end - skip;
+        skip = 0;
+        if left == 0 {
+            break;
+        }
+    }
+    if reverse {
+        out.reverse();
+        for base in out.iter_mut() {
+            *base = match *base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                other => other,
+            };
+        }
+    }
+    debug_assert_eq!(out.len(), len);
+}
+
+/// Probes clean packed bases of `range`: returns `Empty(anchors)` when proven empty, unpacks
+/// directly into `out` as `Unpacked` when non-empty (avoiding a second disk read), or `Missed`.
+fn probe_packed(
     packed: &PackedSequence,
     contig: u32,
     range: &Range<u64>,
     query: &PreparedQuery,
     config: &AlignStageConfig,
     gate: &mut LendGate,
-) -> Result<Option<usize>, AlignStageError> {
+    mut out: Option<&mut Vec<u8>>,
+) -> Result<PackedProbe, AlignStageError> {
     #[cfg(test)]
     if PACKED_OFF.load(Ordering::Relaxed) {
-        return Ok(None);
+        return Ok(PackedProbe::Missed);
     }
     // From one anchor on, a read buffer holds exactly the bases that an empty window charges.
-    if range.end - range.start < u64::from(config.anchors.a) {
-        return Ok(None);
+    let expected_len = range.end - range.start;
+    if expected_len < u64::from(config.anchors.a) {
+        return Ok(PackedProbe::Missed);
     }
     let copied = packed.in_pack(contig as usize);
     if copied && !gate.open() {
-        return Ok(None);
+        return Ok(PackedProbe::Missed);
     }
-    let prove = |chunks: &[&[u8]], first: usize, len: usize, reverse: bool| {
-        prove_packed_view(chunks, first, len, reverse, query, config)
+    let mut inspect = |chunks: &[&[u8]], first: usize, len: usize, reverse: bool| {
+        if let Some(anchors) = prove_packed_view(chunks, first, len, reverse, query, config) {
+            return PackedProbe::Empty(anchors);
+        }
+        if let Some(buf) = out.as_deref_mut()
+            && len as u64 == expected_len
+        {
+            decode_packed_view(chunks, first, len, reverse, buf);
+            return PackedProbe::Unpacked;
+        }
+        PackedProbe::Missed
     };
     let (contig, range) = (contig as usize, range.clone());
-    let proven = match copied {
-        true => packed.visit_copied_oriented(contig, range, |v, reverse| {
-            prove(v.chunks, v.first_base_offset, v.len, reverse)
-        }),
-        false => {
-            (packed.visit_clean_packed(contig, range, |v| {
-                prove(v.chunks, v.first_base_offset, v.len, false)
-            }))?
-        }
+    let outcome = match copied {
+        true => packed
+            .visit_copied_oriented(contig, range, |v, reverse| {
+                inspect(v.chunks, v.first_base_offset, v.len, reverse)
+            })
+            .unwrap_or(PackedProbe::Missed),
+        false => packed
+            .visit_clean_packed(contig, range, |v| {
+                inspect(v.chunks, v.first_base_offset, v.len, false)
+            })?
+            .unwrap_or(PackedProbe::Missed),
     };
     // A window whose tile is not decoded yet lends nothing and counts as a failed try too.
     if copied {
-        gate.record(proven.flatten().is_some());
+        gate.record(matches!(outcome, PackedProbe::Empty(_)));
     }
-    Ok(proven.flatten())
+    Ok(outcome)
 }
 
 /// Reads a window proven empty as before the proof and checks that it has no chain and no walk,

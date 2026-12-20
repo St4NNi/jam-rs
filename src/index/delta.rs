@@ -53,12 +53,12 @@ thread_local! {
 }
 
 /// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
-fn use_mmap(_source: &dyn ReadAt) -> bool {
+fn use_mmap(source: &dyn ReadAt) -> bool {
     #[cfg(test)]
     let allow = !SKIP_MMAP.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let allow = true;
-    allow /* W5A wires && _source.is_memory_backed() */
+    allow && source.is_memory_backed()
 }
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
 const MIN_PIECE: u64 = 48;
@@ -106,7 +106,7 @@ const FANOUT_BYTES: u64 = 32;
 /// Most contiguous reference tiles lent at once in a zero-copy borrowed view.
 const LEND_TILES: usize = 4;
 /// Maximum RAM spent stashing unmapped literal codes across Pass A to skip Pass B disk rereads.
-const STASH_CAP: usize = 64 << 20;
+pub(crate) const STASH_CAP: usize = 64 << 20;
 
 /// Settings of the split-tile layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -314,6 +314,7 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
 /// names and no ambiguity runs; the samples that own the slots keep them once.
+#[cfg(test)]
 pub(crate) fn encode_slots<S: Slots + ?Sized>(
     rep: &[u8],
     slots: &S,
@@ -325,7 +326,6 @@ pub(crate) fn encode_slots<S: Slots + ?Sized>(
 
 /// Encodes a slot pack with an optional shared literal-stash budget across concurrent builds and
 /// `leader_count` leading slots whose repeat rescue is skipped.
-#[allow(dead_code)]
 pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
     rep: &[u8],
     slots: &S,
@@ -447,7 +447,9 @@ fn encode<M: Members + ?Sized>(
     let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
     let collected = (drafts.par_iter_mut().enumerate())
         .map(|(at, draft)| {
-            if draft.stashed.is_some() {
+            if let Some(stashed) = &draft.stashed {
+                let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
+                stash_left.fetch_add(held, Ordering::Relaxed);
                 Ok(draft.take_stashed(tile))
             } else {
                 members.with_member(at, |contigs| Ok(draft.take_codes(contigs, tile)))

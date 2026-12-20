@@ -1427,12 +1427,13 @@ impl EntryRequest<'_> {
         } else if let Some((_, tiles)) = self.tile_range_of(contig, span, tile_width)
             && tiles.len() > 1
             && tiles.len() <= 16
-            && let Some(anchors) = reuse.prove_certified_tiles(
+            && let Some(anchors) = reuse.prove_hot_certified(
                 span.cluster,
                 tiles,
                 self.query,
                 self.config,
                 span.end - span.start,
+                true,
                 |t| self.packed.rep_tile_of(contig, t),
             )
         {
@@ -1644,6 +1645,21 @@ impl EntryRequest<'_> {
         let base = range.start;
         let in_pack = self.packed.in_pack(contig as usize);
         if in_pack {
+            // Try the slice-free 2-bit tile certificate before decoding any SliceIndex.
+            if let Some((cluster, tiles, count)) =
+                self.packed.certified_tiles(contig as usize, range)
+                && let Some(anchors) = reuse.prove_hot_certified(
+                    cluster,
+                    tiles[0]..tiles[count - 1] + 1,
+                    self.query,
+                    self.config,
+                    range.end - range.start,
+                    false,
+                    |t| self.packed.rep_tile_of(contig as usize, t),
+                )
+            {
+                return ContigPlan::proven_one(range.clone(), anchors, length);
+            }
             let found = match selective || !bases {
                 true => self.packed.resident_key(contig as usize, spans),
                 false => self.packed.exact_key(contig as usize, spans),
@@ -1793,6 +1809,38 @@ impl EntryRequest<'_> {
     ) -> ContigPlan {
         let base = spans.first().map_or(0, |s| s.start);
         let in_pack = self.packed.in_pack(contig as usize);
+        if in_pack && !spans.is_empty() {
+            let mut cert_proven = vec![None; spans.len()];
+            let mut all_cert = true;
+            for (slot, span) in cert_proven.iter_mut().zip(spans) {
+                if let Some((cluster, tiles, count)) =
+                    self.packed.certified_tiles(contig as usize, span)
+                    && let Some(anchors) = reuse.prove_hot_certified(
+                        cluster,
+                        tiles[0]..tiles[count - 1] + 1,
+                        self.query,
+                        self.config,
+                        span.end - span.start,
+                        false,
+                        |t| self.packed.rep_tile_of(contig as usize, t),
+                    )
+                {
+                    *slot = Some(anchors);
+                } else {
+                    all_cert = false;
+                    break;
+                }
+            }
+            if all_cert {
+                return ContigPlan {
+                    key: Some(ContigKey::Empty(collect_proofs(spans, &cert_proven))),
+                    base,
+                    length: Some(length),
+                    proofs: Vec::new(),
+                    copied: Vec::new(),
+                };
+            }
+        }
         let (full_key, copied) = match in_pack {
             true => self.window_copies(contig as usize, spans, selective || !bases),
             false => (None, Vec::new()),

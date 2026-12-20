@@ -48,12 +48,12 @@ thread_local! {
 }
 
 /// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
-fn use_mmap(_source: &dyn ReadAt) -> bool {
+fn use_mmap(source: &dyn ReadAt) -> bool {
     #[cfg(test)]
     let allow = !SKIP_MMAP.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let allow = true;
-    allow /* W5A wires && _source.is_memory_backed() */
+    allow && source.is_memory_backed()
 }
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
@@ -2832,7 +2832,6 @@ impl PackedSequence {
     /// `(cluster_id, tiles, count)` with `1 <= count <= 4` consecutive reference tiles ONLY when
     /// no ambiguity run overlaps `range`, every row is exact, and internal row boundaries are
     /// seamless. Never decodes any `SliceIndex`.
-    #[allow(dead_code)]
     pub(crate) fn certified_tiles(
         &self,
         contig: usize,

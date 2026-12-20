@@ -1373,6 +1373,10 @@ impl Counted {
 
 impl ReadAt for Counted {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.rounds
+            .lock()
+            .unwrap()
+            .push(std::iter::once(offset..offset + buffer.len() as u64).collect());
         self.bytes.read_exact_at(offset, buffer)
     }
 
@@ -1412,6 +1416,10 @@ impl ReadAt for Gated {
         self.inner.size()
     }
 
+    fn read_cost(&self) -> ReadCost {
+        self.inner.read_cost()
+    }
+
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
         while self.asked.load(Ordering::SeqCst) < self.threads {
             std::thread::yield_now();
@@ -1434,7 +1442,7 @@ fn threads_share_blocks() {
     let options = DeltaOptions::default();
     let encoded = encode_entries(&one_contig("rep", rep), &members, &options);
     let read_all = |fail: bool| {
-        let inner = Counted::new(&encoded.bytes, ReadCost::Local);
+        let inner = Counted::new(&encoded.bytes, ReadCost::Request);
         let source = Arc::new(Gated {
             inner: inner.clone(),
             asked: AtomicUsize::new(0),
@@ -1442,6 +1450,7 @@ fn threads_share_blocks() {
             fail: AtomicBool::new(fail),
         });
         let cluster = ClusterSequence::open(source.clone()).unwrap();
+        inner.take();
         let failed = std::thread::scope(|scope| {
             let threads: Vec<_> = (1..=THREADS)
                 .map(|entry| {
@@ -1617,17 +1626,25 @@ fn local_reps_lazy() {
             false => alone(1, all),
         };
         assert_eq!(take(), cold, "{backing:?}");
-        // Warm: decoded tiles and slices answer the next read of the window.
+        // Warm: local raw tiles stay uncached and read once via pread; remote stays cached.
         cluster.read_bases(1, window.clone(), &mut out).unwrap();
         assert!(out == expected);
-        assert_eq!(take(), alone(0, 0), "{backing:?}");
-        // Decoded reference tiles alone: one round of the slices and literals.
+        let warm = match lazy {
+            true => alone(1, size(&Block::Rep(2))),
+            false => alone(0, 0),
+        };
+        assert_eq!(take(), warm, "{backing:?}");
+        // After reading entry 0: remote caches rep tiles, local raw tiles still read lazily.
         let cluster = ClusterSequence::open(source).unwrap();
         cluster.read_bases(0, 0..80_000, &mut out).unwrap();
         take();
         cluster.read_bases(1, window.clone(), &mut out).unwrap();
         assert!(out == expected);
-        assert_eq!(take(), alone(1, others), "{backing:?}");
+        let after_rep = match lazy {
+            true => alone(2, others + size(&Block::Rep(2))),
+            false => alone(1, others),
+        };
+        assert_eq!(take(), after_rep, "{backing:?}");
     }
 }
 
@@ -1776,7 +1793,7 @@ fn copies_lend_tiles() {
     .unwrap();
     let err = bad_cluster.lend_copy(0, 0..100, unpacked).unwrap_err();
     assert!(matches!(err, IndexError::Checksum(_)), "{err}");
-    // Unmapped cold source lends nothing before decode.
+    // Local unmapped source lends via pread without caching; remote unmapped lends nothing.
     let unmapped = Arc::new(Reads {
         bytes: encoded.bytes.clone(),
         reads: Default::default(),
@@ -1788,8 +1805,22 @@ fn copies_lend_tiles() {
         DecodedCache::new(CACHE_BYTES),
     )
     .unwrap();
-    assert!(
+    assert_eq!(
         unmapped_cluster
+            .lend_copy(1, 1_000..3_000, unpacked)
+            .unwrap()
+            .as_deref(),
+        Some(&rep_bases[1_000..3_000])
+    );
+    let remote_cluster = ClusterSequence::open_in(
+        Counted::new(&encoded.bytes, ReadCost::Request),
+        meta,
+        ClusterSequence::next_id(),
+        DecodedCache::new(CACHE_BYTES),
+    )
+    .unwrap();
+    assert!(
+        remote_cluster
             .lend_copy(1, 1_000..3_000, unpacked)
             .unwrap()
             .is_none()
@@ -2678,6 +2709,10 @@ impl ReadAt for Mapped {
 
     fn size(&self) -> u64 {
         self.bytes.len() as u64
+    }
+
+    fn is_memory_backed(&self) -> bool {
+        true
     }
 
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {

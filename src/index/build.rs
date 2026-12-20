@@ -7,7 +7,11 @@
 //! order plan once all are spilled, which the manifest keeps with their input order.
 
 use super::contig_table::{CONTIG_BLOCK, ContigTable};
-use super::delta::{BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, encode_slots};
+#[cfg(test)]
+use super::delta::encode_slots;
+use super::delta::{
+    BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, STASH_CAP, encode_slots_with,
+};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
     Parameters, SequenceRecord, check_names,
@@ -978,17 +982,20 @@ fn encode_packs(
             batch.end += 1;
         }
         let held = gather_contigs(&packs[batch.clone()], pieces)?;
+        let stash_left = std::sync::atomic::AtomicUsize::new(STASH_CAP);
         let records = (packs[batch.clone()].par_iter())
             .map(|(at, input)| {
                 let path = match round {
                     0 => directory.join(format!("slots{at}")),
                     _ => directory.join(format!("slots{at}-{round}")),
                 };
-                let owners = match input {
-                    PackInput::Grouped(groups) => order_gc_pack(groups, &held, routes),
-                    PackInput::Ordered(owners) => owners.clone(),
+                let (owners, leaders) = match input {
+                    PackInput::Grouped(groups) => {
+                        (order_gc_pack(groups, &held, routes), groups.len())
+                    }
+                    PackInput::Ordered(owners) => (owners.clone(), 0),
                 };
-                encode_pack(&owners, &held, (routes, &path), dense)
+                encode_pack(&owners, &held, (routes, &path), dense, &stash_left, leaders)
                     .map(|guard| (guard, path, owners))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
@@ -1183,6 +1190,8 @@ fn encode_pack(
     held: &[(Owner, Vec<u8>)],
     (routes, path): (&Routes, &Path),
     seeder: &Seeder,
+    stash_left: &std::sync::atomic::AtomicUsize,
+    leaders: usize,
 ) -> Result<Guarded, IndexError> {
     let bases_of = |owner: Owner| {
         let at = held.binary_search_by_key(&owner, |(o, _)| *o);
@@ -1196,7 +1205,7 @@ fn encode_pack(
         group: SLOT_GROUP,
         ..DeltaOptions::default()
     };
-    let encoded = encode_slots(rep, &slots[..], seeder, &options)?;
+    let encoded = encode_slots_with(rep, &slots[..], seeder, &options, Some(stash_left), leaders)?;
     let raw: u64 = pack
         .iter()
         .map(|&owner| routes.length(owner).div_ceil(4))
