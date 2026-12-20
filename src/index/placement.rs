@@ -6,6 +6,8 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{CONTIG_BLOCK, ContigTable};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes of the header: contig count, clustered count, then the CRC-32 of both and the body.
 const HEAD_BYTES: usize = 20;
@@ -18,6 +20,36 @@ const SLOT_BITS: u32 = 15;
 /// Packs of one sample and slots of one pack that a placement can name.
 pub(crate) const MAX_PACKS: usize = 1 << (32 - SLOT_BITS);
 pub(crate) const MAX_SLOTS: usize = 1 << SLOT_BITS;
+/// Direct-mapped per-thread slots caching 256-contig local frame start prefixes.
+const LOCAL_SLOTS: usize = 8;
+
+fn next_map_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct CachedLocal {
+    map: u64,
+    table: u64,
+    block: usize,
+    starts: [u64; CONTIG_BLOCK],
+}
+
+impl Default for CachedLocal {
+    fn default() -> Self {
+        Self {
+            map: 0,
+            table: 0,
+            block: 0,
+            starts: [0; CONTIG_BLOCK],
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_CACHE: RefCell<Option<Box<[CachedLocal; LOCAL_SLOTS]>>> =
+        const { RefCell::new(None) };
+}
 
 /// Where a clustered contig lies: its pack, by its place in the sample's list of packs, and its
 /// slot there.
@@ -28,11 +60,20 @@ pub(crate) struct Slot {
 }
 
 /// A checked placement map, kept as its bytes: a lookup reads one block record and one slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Placement {
+    id: u64,
     bytes: Vec<u8>,
     contigs: usize,
 }
+
+impl PartialEq for Placement {
+    fn eq(&self, other: &Self) -> bool {
+        self.contigs == other.contigs && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Placement {}
 
 impl Placement {
     /// Exact bytes of the map of `contigs` contigs with `placements` of them in slot packs: the
@@ -101,7 +142,11 @@ impl Placement {
         if u32_at(head, 16) != Some(map_crc(&bytes)) {
             return Err(IndexError::Checksum("placement map".into()));
         }
-        let map = Self { bytes, contigs };
+        let map = Self {
+            id: next_map_id(),
+            bytes,
+            contigs,
+        };
         let (mut local, mut rank) = (0u64, 0u64);
         for block in 0..contigs.div_ceil(CONTIG_BLOCK) {
             let (prefix, prior, mask) = map.record(block);
@@ -158,14 +203,43 @@ impl Placement {
         table: &ContigTable,
         contig: usize,
     ) -> Result<u64, IndexError> {
+        if contig >= self.contigs {
+            return Err(IndexError::Input(format!(
+                "contig {contig} is not in this entry"
+            )));
+        }
         let block = contig / CONTIG_BLOCK;
-        let (mut start, _, mask) = self.record(block);
-        table.block_contigs(block, |at, range| {
-            if at < contig && !bit(mask, at % CONTIG_BLOCK) {
-                start += range.end - range.start;
+        let offset = contig % CONTIG_BLOCK;
+        let table_id = table.cache_id();
+        let slot = (self.id.wrapping_mul(0x9e37_79b9) as usize ^ block) & (LOCAL_SLOTS - 1);
+        LOCAL_CACHE.with_borrow_mut(|cache| {
+            let slots = cache
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| CachedLocal::default())));
+            let entry = &mut slots[slot];
+            if entry.map != self.id || entry.table != table_id || entry.block != block {
+                let (mut acc, _, mask) = self.record(block);
+                table.with_block(block, |starts| {
+                    let used = starts.len() - 1;
+                    for (word_idx, chunk) in mask.chunks_exact(8).enumerate() {
+                        let base = word_idx * 64;
+                        if base >= used {
+                            break;
+                        }
+                        let bits = u64::from_le_bytes(chunk.try_into().unwrap());
+                        let end = (base + 64).min(used);
+                        for i in base..end {
+                            entry.starts[i] = acc;
+                            let local = u64::from(((bits >> (i - base)) & 1) == 0);
+                            acc += (starts[i + 1] - starts[i]) * local;
+                        }
+                    }
+                })?;
+                entry.map = self.id;
+                entry.table = table_id;
+                entry.block = block;
             }
-        })?;
-        Ok(start)
+            Ok(entry.starts[offset])
+        })
     }
 
     /// The local bases and rank before a block, and its mask.

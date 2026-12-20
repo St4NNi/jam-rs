@@ -7,7 +7,9 @@ use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use crate::seeds::base_code;
 use integer_encoding::VarInt;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Contigs per checkpointed varint length block.
 pub(crate) const CONTIG_BLOCK: usize = 256;
@@ -17,6 +19,36 @@ const HEADER_BYTES: usize = 16;
 const CHECKPOINT_BYTES: usize = 16;
 /// Bytes of the trailing CRC-32 of a non-empty sub-section.
 const CRC_BYTES: usize = 4;
+/// Direct-mapped per-thread slots caching decoded 256-contig block prefix starts.
+const BLOCK_SLOTS: usize = 16;
+
+fn next_table_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct CachedBlock {
+    table: u64,
+    block: usize,
+    count: usize,
+    starts: [u64; CONTIG_BLOCK + 1],
+}
+
+impl Default for CachedBlock {
+    fn default() -> Self {
+        Self {
+            table: 0,
+            block: 0,
+            count: 0,
+            starts: [0; CONTIG_BLOCK + 1],
+        }
+    }
+}
+
+thread_local! {
+    static BLOCK_CACHE: RefCell<Option<Box<[CachedBlock; BLOCK_SLOTS]>>> =
+        const { RefCell::new(None) };
+}
 
 /// A run of one byte other than A, C, G or T, at entry coordinates `start..start + length`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,8 +66,9 @@ struct BlockCheckpoint {
 }
 
 /// The block-indexed contig lengths and non-ACGT runs of one entry.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ContigTable {
+    id: u64,
     contigs: u64,
     bases: u64,
     checkpoints: Vec<BlockCheckpoint>,
@@ -43,6 +76,19 @@ pub struct ContigTable {
     runs: Vec<Run>,
     encoded_bytes: u64,
 }
+
+impl PartialEq for ContigTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.contigs == other.contigs
+            && self.bases == other.bases
+            && self.checkpoints == other.checkpoints
+            && self.length_blocks == other.length_blocks
+            && self.runs == other.runs
+            && self.encoded_bytes == other.encoded_bytes
+    }
+}
+
+impl Eq for ContigTable {}
 
 impl ContigTable {
     /// Builds a block-indexed table from contig lengths and ordered runs inside the entry.
@@ -81,6 +127,7 @@ impl ContigTable {
         let contigs_bytes =
             HEADER_BYTES + checkpoints.len() * CHECKPOINT_BYTES + length_blocks.len() + CRC_BYTES;
         Self {
+            id: next_table_id(),
             contigs,
             bases,
             checkpoints,
@@ -88,6 +135,11 @@ impl ContigTable {
             runs,
             encoded_bytes: (contigs_bytes + runs_bytes) as u64,
         }
+    }
+
+    /// Process-unique identifier of this table instance for per-thread block caches.
+    pub(crate) fn cache_id(&self) -> u64 {
+        self.id
     }
 
     /// Bases of all contigs.
@@ -121,12 +173,8 @@ impl ContigTable {
             )));
         }
         let block = contig / CONTIG_BLOCK;
-        let target = contig % CONTIG_BLOCK;
-        let mut cursor = self.block_cursor(block)?;
-        for _ in 0..target {
-            cursor.skip()?;
-        }
-        cursor.next()
+        let offset = contig % CONTIG_BLOCK;
+        self.with_block(block, |starts| starts[offset]..starts[offset + 1])
     }
 
     /// The contig covering entry coordinate `pos` and its entry coordinates, or `None` past the
@@ -139,16 +187,14 @@ impl ContigTable {
             .checkpoints
             .partition_point(|cp| cp.first_base <= pos)
             .saturating_sub(1);
-        let mut cursor = self.block_cursor(block).ok()?;
         let base_contig = block * CONTIG_BLOCK;
-        let count = (self.contig_count() - base_contig).min(CONTIG_BLOCK);
-        for offset in 0..count {
-            let range = cursor.next().ok()?;
-            if range.end > pos {
-                return Some((base_contig + offset, range));
-            }
-        }
-        None
+        self.with_block(block, |starts| {
+            let offset = starts[1..].partition_point(|&end| end <= pos);
+            (offset + 1 < starts.len())
+                .then(|| (base_contig + offset, starts[offset]..starts[offset + 1]))
+        })
+        .ok()
+        .flatten()
     }
 
     /// Calls `visit(contig_index, contig_range)` for every non-empty contig whose entry range
@@ -166,17 +212,23 @@ impl ContigTable {
             .partition_point(|cp| cp.first_base <= range.start)
             .saturating_sub(1);
         while block < self.checkpoints.len() && self.checkpoints[block].first_base < range.end {
-            let mut cursor = self.block_cursor(block)?;
             let base_contig = block * CONTIG_BLOCK;
-            let count = (self.contig_count() - base_contig).min(CONTIG_BLOCK);
-            for offset in 0..count {
-                let contig_range = cursor.next()?;
-                if contig_range.start >= range.end {
-                    return Ok(());
+            let done = self.with_block(block, |starts| {
+                let first = starts[1..].partition_point(|&end| end <= range.start);
+                for offset in first..starts.len() - 1 {
+                    let start = starts[offset];
+                    if start >= range.end {
+                        return true;
+                    }
+                    let end = starts[offset + 1];
+                    if end > range.start && start < end {
+                        visit((base_contig + offset) as u32, start..end);
+                    }
                 }
-                if contig_range.end > range.start && !contig_range.is_empty() {
-                    visit((base_contig + offset) as u32, contig_range);
-                }
+                false
+            })?;
+            if done {
+                return Ok(());
             }
             block += 1;
         }
@@ -190,12 +242,50 @@ impl ContigTable {
         block: usize,
         mut visit: impl FnMut(usize, Range<u64>),
     ) -> Result<(), IndexError> {
-        let mut cursor = self.block_cursor(block)?;
         let first = block * CONTIG_BLOCK;
-        for contig in first..self.contig_count().min(first + CONTIG_BLOCK) {
-            visit(contig, cursor.next()?);
+        self.with_block(block, |starts| {
+            for offset in 0..starts.len() - 1 {
+                visit(first + offset, starts[offset]..starts[offset + 1]);
+            }
+        })
+    }
+
+    /// Passes the cached `count + 1` prefix starts of 256-contig block `block` to `visit`.
+    pub(crate) fn with_block<T>(
+        &self,
+        block: usize,
+        visit: impl FnOnce(&[u64]) -> T,
+    ) -> Result<T, IndexError> {
+        let slot = (self.id.wrapping_mul(0x9e37_79b9) as usize ^ block) & (BLOCK_SLOTS - 1);
+        BLOCK_CACHE.with_borrow_mut(|cache| {
+            let slots = cache
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| CachedBlock::default())));
+            let entry = &mut slots[slot];
+            if entry.table != self.id || entry.block != block {
+                let count = self.fill_starts(block, &mut entry.starts)?;
+                entry.table = self.id;
+                entry.block = block;
+                entry.count = count;
+            }
+            Ok(visit(&entry.starts[..=entry.count]))
+        })
+    }
+
+    /// Decodes all contig length varints of `block` into prefix starts `out[..=count]`.
+    fn fill_starts(
+        &self,
+        block: usize,
+        out: &mut [u64; CONTIG_BLOCK + 1],
+    ) -> Result<usize, IndexError> {
+        let mut cursor = self.block_cursor(block)?;
+        let base_contig = block * CONTIG_BLOCK;
+        let count = (self.contig_count() - base_contig).min(CONTIG_BLOCK);
+        out[0] = cursor.pos;
+        for slot in &mut out[1..=count] {
+            let range = cursor.next()?;
+            *slot = range.end;
         }
-        Ok(())
+        Ok(count)
     }
 
     /// All contig starts followed by total bases, for tests.
@@ -244,6 +334,16 @@ impl ContigTable {
     /// Decodes a table from `bytes` with runs starting at `runs_offset`, verifying both CRC-32s
     /// and validating checkpoints and runs without decoding any contig length varints.
     pub(crate) fn decode(bytes: &[u8], runs_offset: u64) -> Result<Self, IndexError> {
+        Self::decode_inner(bytes, runs_offset, true)
+    }
+
+    /// Decodes a table inside an already CRC-verified container, skipping redundant inner CRC-32s
+    /// while preserving all structural and run bounds checks.
+    pub(crate) fn decode_trusted(bytes: &[u8], runs_offset: u64) -> Result<Self, IndexError> {
+        Self::decode_inner(bytes, runs_offset, false)
+    }
+
+    fn decode_inner(bytes: &[u8], runs_offset: u64, check_crc: bool) -> Result<Self, IndexError> {
         let split = usize::try_from(runs_offset)
             .ok()
             .filter(|&split| split <= bytes.len())
@@ -253,7 +353,7 @@ impl ContigTable {
             return Err(IndexError::format("contig table"));
         }
         let (payload, crc_bytes) = contigs_part.split_at(contigs_part.len() - CRC_BYTES);
-        if u32_at(crc_bytes, 0) != Some(crc32fast::hash(payload)) {
+        if check_crc && u32_at(crc_bytes, 0) != Some(crc32fast::hash(payload)) {
             return Err(IndexError::Checksum("contig table".into()));
         }
         let contigs = u64_at(payload, 0).ok_or_else(|| IndexError::format("contig table"))?;
@@ -287,8 +387,9 @@ impl ContigTable {
         if !valid_empty && !valid_non_empty {
             return Err(IndexError::format("contig table"));
         }
-        let runs = Self::decode_runs(runs_part, bases)?;
+        let runs = Self::decode_runs(runs_part, bases, check_crc)?;
         Ok(Self {
+            id: next_table_id(),
             contigs,
             bases,
             checkpoints,
@@ -298,8 +399,8 @@ impl ContigTable {
         })
     }
 
-    /// Decode the runs after verifying their checksum.
-    fn decode_runs(bytes: &[u8], bases: u64) -> Result<Vec<Run>, IndexError> {
+    /// Decode the runs, verifying their checksum when `check_crc` is set.
+    fn decode_runs(bytes: &[u8], bases: u64, check_crc: bool) -> Result<Vec<Run>, IndexError> {
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
@@ -307,7 +408,7 @@ impl ContigTable {
             return Err(IndexError::format("contig table runs"));
         }
         let (payload, crc_bytes) = bytes.split_at(bytes.len() - CRC_BYTES);
-        if u32_at(crc_bytes, 0) != Some(crc32fast::hash(payload)) {
+        if check_crc && u32_at(crc_bytes, 0) != Some(crc32fast::hash(payload)) {
             return Err(IndexError::Checksum("contig table runs".into()));
         }
         try_decode_runs(payload, bases).ok_or_else(|| IndexError::format("contig table runs"))
@@ -360,16 +461,6 @@ impl BlockCursor<'_> {
         };
         self.at += used;
         Ok(length)
-    }
-
-    #[inline(always)]
-    fn skip(&mut self) -> Result<(), IndexError> {
-        let length = self.next_length()?;
-        self.pos = self
-            .pos
-            .checked_add(length)
-            .ok_or_else(|| IndexError::format("contig table"))?;
-        Ok(())
     }
 
     #[inline(always)]
@@ -485,8 +576,13 @@ mod tests {
         assert_eq!(runs, [3, 300]);
         assert_eq!(decoded.runs_in(5..300).count(), 0);
         assert_eq!(
-            ContigTable::decode_runs(&bytes[runs_offset as usize..], decoded.bases()).unwrap(),
+            ContigTable::decode_runs(&bytes[runs_offset as usize..], decoded.bases(), true)
+                .unwrap(),
             decoded.runs
+        );
+        assert_eq!(
+            ContigTable::decode_trusted(&bytes, runs_offset).unwrap(),
+            table
         );
     }
 
@@ -562,5 +658,6 @@ mod tests {
         )
         .encode(&mut past);
         assert!(ContigTable::decode(&past, past_runs).is_err());
+        assert!(ContigTable::decode_trusted(&past, past_runs).is_err());
     }
 }

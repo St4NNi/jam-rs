@@ -1301,7 +1301,8 @@ impl ClusterSequence {
                 let mut lengths = Lengths::with_capacity(count);
                 for _ in 0..count {
                     let (table, runs_offset) = (values.bytes()?, values.long()?);
-                    let table = ContigTable::decode(table, runs_offset)?;
+                    // Directory block already passed CRC-32; skip redundant inner table CRCs.
+                    let table = ContigTable::decode_trusted(table, runs_offset)?;
                     let (named, order) = (values.bytes()?.to_vec(), values.list()?);
                     if !permutes(&order, table.contig_count()) {
                         return Err(wrong());
