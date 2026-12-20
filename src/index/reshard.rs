@@ -50,6 +50,10 @@ const MASK_MAX_SEEDS: u64 = 256 << 20;
 const REPLAY_RAM_CAP: usize = 128 << 20;
 /// Fast zstd level for temporary locator replay chunks.
 const REPLAY_ZSTD_LEVEL: i32 = -1;
+/// Maximum output shards per single-input fan-out wave for local outputs.
+const FANOUT_WAVE: usize = 8;
+/// Maximum output shards per single-input fan-out wave for S3 multipart outputs.
+const S3_FANOUT_WAVE: usize = 4;
 /// Sentinel owner index meaning an input entry is outside the current fan-out wave.
 const NO_OWNER: u16 = u16::MAX;
 
@@ -791,20 +795,20 @@ fn reshard_opened_shards(
             let parent = std::fs::canonicalize(parent).at(parent)?;
             let target = parent.join(output.file_name().unwrap_or_default());
             in_partial_directory(output, |directory| {
-                let records = (groups.iter().enumerate())
-                    .map(|(number, group)| {
-                        let part = Part {
-                            number,
-                            first_entry: group.start,
-                            sources: &sources[group.clone()],
-                        };
-                        let dest = ShardDestination::Local {
-                            directory,
-                            target: target.as_path(),
-                        };
-                        output_shard(shards, &part, dest, options, sequence_base, pool, gate)
-                    })
-                    .collect::<Result<Vec<_>, IndexError>>()?;
+                let dest = ShardDestination::Local {
+                    directory,
+                    target: target.as_path(),
+                };
+                let records = build_records(
+                    shards,
+                    &sources,
+                    &groups,
+                    dest,
+                    options,
+                    sequence_base,
+                    pool,
+                    gate,
+                )?;
                 let index = IndexFile {
                     format_version: INDEX_FORMAT_VERSION,
                     shards: records,
@@ -818,21 +822,21 @@ fn reshard_opened_shards(
             config,
             part_bytes,
         } => {
-            let records = (groups.iter().enumerate())
-                .map(|(number, group)| {
-                    let part = Part {
-                        number,
-                        first_entry: group.start,
-                        sources: &sources[group.clone()],
-                    };
-                    let dest = ShardDestination::S3 {
-                        prefix,
-                        config,
-                        part_bytes,
-                    };
-                    output_shard(shards, &part, dest, options, sequence_base, pool, gate)
-                })
-                .collect::<Result<Vec<_>, IndexError>>()?;
+            let dest = ShardDestination::S3 {
+                prefix,
+                config,
+                part_bytes,
+            };
+            let records = build_records(
+                shards,
+                &sources,
+                &groups,
+                dest,
+                options,
+                sequence_base,
+                pool,
+                gate,
+            )?;
             let index = IndexFile {
                 format_version: INDEX_FORMAT_VERSION,
                 shards: records,
@@ -844,6 +848,44 @@ fn reshard_opened_shards(
             Ok(index)
         }
     }
+}
+
+/// Builds every output shard, using single-pass wave fan-out when splitting one shard into many.
+#[allow(clippy::too_many_arguments)]
+fn build_records(
+    shards: &[InputShard],
+    sources: &[EntrySource],
+    groups: &[Range<usize>],
+    dest: ShardDestination<'_>,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+    pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
+) -> Result<Vec<ShardRecord>, IndexError> {
+    if shards.len() == 1 && groups.len() > 1 && !shards[0].seeds.has_locators() {
+        return fanout_shards(
+            shards,
+            sources,
+            groups,
+            dest,
+            options,
+            sequence_base,
+            pool,
+            gate,
+        );
+    }
+    groups
+        .iter()
+        .enumerate()
+        .map(|(number, group)| {
+            let part = Part {
+                number,
+                first_entry: group.start,
+                sources: &sources[group.clone()],
+            };
+            output_shard(shards, &part, dest, options, sequence_base, pool, gate)
+        })
+        .collect()
 }
 
 /// Where an opened input shard lives.
@@ -1947,6 +1989,240 @@ struct FanoutCtx<'a> {
     entry_owner: &'a [(u16, u32)],
     workers: usize,
     window: usize,
+}
+
+/// Splits one input shard into many outputs in memory-bounded waves (1 input read per wave).
+#[allow(clippy::too_many_arguments)]
+fn fanout_shards(
+    shards: &[InputShard],
+    sources: &[EntrySource],
+    groups: &[Range<usize>],
+    dest: ShardDestination<'_>,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+    pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
+) -> Result<Vec<ShardRecord>, IndexError> {
+    let wave_cap = match dest {
+        ShardDestination::Local { .. } => FANOUT_WAVE,
+        ShardDestination::S3 { .. } => S3_FANOUT_WAVE,
+    };
+    let mut records = Vec::with_capacity(groups.len());
+    let mut start = 0usize;
+    while start < groups.len() {
+        let end = (start + wave_cap).min(groups.len());
+        let wave_parts: Vec<Part<'_>> = (start..end)
+            .map(|number| Part {
+                number,
+                first_entry: groups[number].start,
+                sources: &sources[groups[number].clone()],
+            })
+            .collect();
+        if wave_parts.len() == 1 {
+            records.push(output_shard(
+                shards,
+                &wave_parts[0],
+                dest,
+                options,
+                sequence_base,
+                pool,
+                gate,
+            )?);
+        } else {
+            records.extend(fanout_wave(
+                shards,
+                &wave_parts,
+                dest,
+                options,
+                sequence_base,
+                end == groups.len(),
+                pool,
+                gate,
+            )?);
+        }
+        start = end;
+    }
+    Ok(records)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fanout_wave(
+    shards: &[InputShard],
+    wave_parts: &[Part<'_>],
+    dest: ShardDestination<'_>,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+    is_last: bool,
+    pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
+) -> Result<Vec<ShardRecord>, IndexError> {
+    let input = &shards[0];
+    let (locators, parameters) = (input.seeds.has_locators(), input.manifest.parameters);
+    let (widths, wave_len) = (parameters.key_widths(), wave_parts.len());
+    let names: Vec<String> = (wave_parts.iter())
+        .map(|part| format!("shard-{:04}", part.number))
+        .collect();
+    let prepared: Vec<PreparedPart> = (wave_parts.iter().zip(&names))
+        .map(|(part, name)| {
+            prepare_part(
+                shards,
+                part.sources,
+                dest,
+                name,
+                options,
+                sequence_base,
+                gate,
+            )
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let mut entry_owner = vec![(NO_OWNER, 0u32); input.manifest.entries.len()];
+    let mut entry_counts = Vec::with_capacity(wave_len);
+    for (out, part) in wave_parts.iter().enumerate() {
+        entry_counts.push(part.sources.len() as u32);
+        for (new_id, source) in part.sources.iter().enumerate() {
+            entry_owner[source.entry as usize] = (out as u16, new_id as u32);
+        }
+    }
+    let pinned = input.pinned_colors();
+    if let Some(prefetch) = &input.prefetch {
+        prefetch.set_max_chunks(prefetch_chunks(1, PREFETCH_MAX_CHUNKS));
+    }
+    let (workers, window) = slice_plan_for(input.is_s3(), pool.current_num_threads());
+    let ctx = FanoutCtx {
+        input,
+        pinned: pinned.as_deref(),
+        entry_owner: &entry_owner,
+        workers,
+        window,
+    };
+    let counters: Vec<ColorCounter> = (0..wave_len).map(|_| ColorCounter::new()).collect();
+    let main_tier = MergeTier::new(
+        false,
+        widths,
+        input.seeds.main_seed_count(),
+        input.seeds.bucket_bits(),
+    );
+    let main_counts = fanout_count(ctx, main_tier, &entry_counts, &counters)?;
+    let ov_counts = if input.seeds.overflow_bucket_bits() > 0 {
+        let ov_tier = MergeTier::new(
+            true,
+            widths,
+            input.seeds.overflow_seed_count(),
+            input.seeds.overflow_bucket_bits(),
+        );
+        fanout_count(ctx, ov_tier, &entry_counts, &counters)?
+    } else {
+        vec![0; wave_len]
+    };
+    if let Some(prefetch) = &input.prefetch {
+        prefetch.clear_ready();
+    }
+    let colors: Vec<ColorTable> = pool.install(|| {
+        (counters
+            .into_par_iter()
+            .zip(entry_counts.par_iter().copied()))
+        .map(|(counter, base_id)| counter.finish(base_id))
+        .collect::<Result<Vec<_>, IndexError>>()
+    })?;
+    let main_bits: Vec<u8> = (main_counts.iter())
+        .map(|&n| choose_bucket_bits(n).min(widths.main as u8))
+        .collect();
+    let ov_bits: Vec<u8> = (ov_counts.iter())
+        .map(|&n| {
+            (n > 0)
+                .then(|| choose_bucket_bits(n).min(widths.overflow as u8))
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut writers: Vec<StreamingSeedWriter> = (0..wave_len)
+        .map(|idx| {
+            let shape = SeedFileShape {
+                bucket_bits: u32::from(main_bits[idx]),
+                overflow_bucket_bits: u32::from(ov_bits[idx]),
+                widths,
+                page_bits: u32::from(parameters.page_bits),
+                locator_page_bits: u32::from(parameters.locator_page_bits),
+                gate_ranks: parameters.scheme.gate_ranks,
+                entries: u64::from(entry_counts[idx]),
+                locators,
+            };
+            open_writer(dest, &names[idx], shape)
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let min_main = main_bits.iter().copied().min().unwrap_or(0);
+    let main_slice_bits = choose_slice_bits(
+        input.seeds.main_seed_count(),
+        u32::from(min_main).min(MAIN_SLICE_BITS),
+    );
+    let written_main = fanout_sketch(
+        ctx,
+        (false, widths.main, main_slice_bits),
+        &main_bits,
+        &colors,
+        &mut writers,
+        None,
+    )?;
+    let mut filters: Vec<_> = ov_counts.iter().map(|&n| OverflowFilter::new(n)).collect();
+    let any_ov = ov_bits.iter().any(|&b| b > 0);
+    let min_ov = ov_bits
+        .iter()
+        .copied()
+        .filter(|&b| b > 0)
+        .min()
+        .unwrap_or(0);
+    let ov_slice_bits = if any_ov {
+        choose_slice_bits(
+            input.seeds.overflow_seed_count(),
+            u32::from(min_ov).min(OVERFLOW_SLICE_BITS),
+        )
+    } else {
+        0
+    };
+    let written_ov = if any_ov {
+        fanout_sketch(
+            ctx,
+            (true, widths.overflow, ov_slice_bits),
+            &ov_bits,
+            &colors,
+            &mut writers,
+            Some(&mut filters),
+        )?
+    } else {
+        vec![0; wave_len]
+    };
+    let mut color_totals = Vec::with_capacity(wave_len);
+    for (idx, ((writer, mut color), filter)) in
+        writers.iter_mut().zip(colors).zip(filters).enumerate()
+    {
+        color.drop_lookup();
+        writer.finish_sketch_part(&filter, color.sets())?;
+        color_totals.push(u64::from(entry_counts[idx]) + color.len() as u64);
+    }
+    if let Some(prefetch) = &input.prefetch {
+        prefetch.clear_ready();
+    }
+    let mut records = Vec::with_capacity(wave_len);
+    for (idx, (writer, prep)) in writers.into_iter().zip(prepared).enumerate() {
+        let manifest = finish_manifest(
+            writer,
+            prep,
+            shards,
+            wave_parts[idx].sources,
+            parameters,
+            main_bits[idx],
+            written_main[idx] + written_ov[idx],
+            color_totals[idx],
+        )?;
+        records.push(shard_record(&wave_parts[idx], &names[idx], &manifest)?);
+    }
+    drop(pinned);
+    if is_last {
+        input.drop_pinned_colors();
+    }
+    if let Some(prefetch) = &input.prefetch {
+        prefetch.clear_ready();
+    }
+    Ok(records)
 }
 
 /// Splits sorted input `entries` into contiguous per-output runs for one fan-out wave.
