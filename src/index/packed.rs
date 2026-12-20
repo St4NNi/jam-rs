@@ -1879,7 +1879,7 @@ impl MixedSample {
             .ok()??;
         let slot = slot.slot as usize;
         let fits = pack.slot_pack() && slot < pack.entry_count();
-        (fits && pack.slot_len(slot).ok() == Some(length)).then_some((pack, slot))
+        (fits && pack.slot_len_resident(slot) == Some(length)).then_some((pack, slot))
     }
 }
 

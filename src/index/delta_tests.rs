@@ -965,7 +965,7 @@ fn structure_damage_refused() {
     let restored = |encoded: &[u8]| {
         let mut block = Vec::new();
         encode_block(encoded, &mut block).unwrap();
-        SliceIndex::decode(&cluster, (t, 0), &block).is_ok()
+        SliceIndex::decode(&cluster, (t, 0), &block, None).is_ok()
     };
     let decodes = |edit: &dyn Fn(&mut Slice), extra: &[u8]| {
         let mut changed = Slice {
@@ -2187,7 +2187,7 @@ pub(crate) fn read_times(
                 };
                 let range = cluster.stored(block);
                 let stored = &bytes[range.start as usize..range.end as usize];
-                std::hint::black_box(cluster.decode_block(block, stored).unwrap());
+                std::hint::black_box(cluster.decode_block_with(block, stored, None).unwrap());
                 count += 1;
             }
             *slot = slot.min(started.elapsed().as_nanos() as f64 / f64::from(count.max(1)));

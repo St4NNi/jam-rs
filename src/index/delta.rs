@@ -36,6 +36,9 @@ const HEADER_BYTES: u64 = 32;
 const NAME_CHUNK: usize = 64;
 /// Leading byte inside the decoded metadata block distinguishing whole-entry clusters from slot packs.
 const HEAD_CONTIGS: u8 = 0;
+const HEAD_SLOTS: u8 = 1;
+/// Non-representative slots stored per lazy `SlotPage` block in a slot pack.
+const SLOT_PAGE: usize = 256;
 
 #[cfg(test)]
 thread_local! {
@@ -667,9 +670,79 @@ impl ContigsDir {
     }
 }
 
+/// Compact slot-pack header resident in `ClusterSequence`: slot-0 length, body start, and
+/// byte ranges of lazy 256-slot `SlotPage` blocks.
+struct SlotHeader {
+    rep_bases: u64,
+    rep_base: u64,
+    page_at: TileRanges,
+}
+
+/// Slice byte ranges for the ~10-12 member groups intersecting one 256-slot `SlotPage`.
+struct PageSlices {
+    keys: Vec<(u32, u32)>,
+    starts: Vec<u64>,
+    lengths: Vec<u32>,
+}
+
+impl PageSlices {
+    fn find(&self, tile: usize, group: usize) -> Option<Range<u64>> {
+        let key = (u32::try_from(tile).ok()?, u32::try_from(group).ok()?);
+        let at = self.keys.binary_search(&key).ok()?;
+        let start = self.starts[at];
+        Some(start..start + u64::from(self.lengths[at]))
+    }
+
+    fn shrink(&mut self) {
+        self.keys.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.lengths.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.keys) + capacity_bytes(&self.starts) + capacity_bytes(&self.lengths)
+    }
+}
+
+/// Lazy 256-slot directory page cached in `DecodedCache` under `Block::Page(p)`.
+struct SlotPage {
+    first_member: usize,
+    page_count: usize,
+    lens_base: usize,
+    lengths: Lengths,
+    index: TileIndex,
+    literals: LiteralTable,
+    slices: PageSlices,
+    bytes: usize,
+}
+
+impl SlotPage {
+    /// Length of any member in the slice groups intersecting this page (`g_lo..=g_hi`).
+    fn member_len(&self, member: usize) -> Result<u64, IndexError> {
+        let idx = member
+            .checked_sub(self.lens_base)
+            .ok_or_else(layout_wrong)?;
+        self.lengths.get(idx).ok_or_else(layout_wrong)
+    }
+
+    /// Length of one of this page's own `page_count` slots.
+    fn slot_len(&self, slot: usize) -> Result<u64, IndexError> {
+        let local = slot
+            .checked_sub(self.first_member)
+            .ok_or_else(layout_wrong)?;
+        if local >= self.page_count {
+            return Err(layout_wrong());
+        }
+        self.lengths
+            .get(slot - self.lens_base)
+            .ok_or_else(layout_wrong)
+    }
+}
+
 /// Directory backing an open cluster or slot pack.
 enum ClusterDir {
     Contigs(Box<ContigsDir>),
+    Slots(SlotHeader),
 }
 
 /// An open cluster file: the directory and the place of every stored block. A read asks for the
@@ -1185,6 +1258,7 @@ impl LiteralTable {
 /// by its reference tile and member group, never by its place in the sparse directory.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Block {
+    Page(usize),
     Rep(usize),
     Slice(usize, usize),
     Literal(usize),
@@ -1192,10 +1266,11 @@ enum Block {
     Super(u32, usize),
 }
 
-/// A decoded block: the packed codes of a reference or literal tile, a slice, or the bases of a
-/// small entry.
+/// A decoded block: a lazy slot page, packed codes of a reference or literal tile, a slice, or
+/// the bases of a small entry.
 #[derive(Clone)]
 enum Decoded {
+    Page(Arc<SlotPage>),
     Tile(Arc<[u8]>),
     Slice(Arc<SliceIndex>),
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1359,6 +1434,7 @@ impl ClusterSequence {
         let (&tag, rest) = directory.split_first().ok_or_else(wrong)?;
         match tag {
             HEAD_CONTIGS => Self::layout(source, Values(rest), body_at, id, decoded),
+            HEAD_SLOTS => Self::layout_slots(source, Values(rest), body_at, id, decoded),
             _ => Err(wrong()),
         }
     }
@@ -1516,14 +1592,8 @@ impl ClusterSequence {
         parsed_models.shrink_to_fit();
         let models = OnceLock::new();
         let _ = models.set(parsed_models);
-        let verified_rep = (0..rep_at.len().div_ceil(64))
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let verified_lit = (0..lit_tiles.len().div_ceil(64))
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let verified_rep = verified_bits(rep_at.len());
+        let verified_lit = verified_bits(lit_tiles.len());
         let dir = ClusterDir::Contigs(Box::new(ContigsDir {
             lengths,
             tables,
@@ -1572,11 +1642,281 @@ impl ClusterSequence {
         Ok(self.models.get_or_init(|| parsed))
     }
 
+    /// Reads a compact `PackHeader` in `values` for a slot pack; 256-slot `SlotPage` blocks and
+    /// Markov models stay lazy until first read.
+    fn layout_slots(
+        source: Arc<dyn ReadAt>,
+        mut values: Values<'_>,
+        body_at: u64,
+        id: u64,
+        decoded: Arc<DecodedCache>,
+    ) -> Result<Self, IndexError> {
+        let wrong = layout_wrong;
+        let options = DeltaOptions {
+            tile_bases: values.short()?,
+            group: values.short()?,
+            slice_cap: u32::MAX,
+            min_novel: u32::MAX,
+            repeat_rescue: false,
+        };
+        options.validate()?;
+        let (tile, group) = (u64::from(options.tile_bases), options.group as usize);
+        let reference = values.long()?;
+        let rep_bases = values.long()?;
+        let entry_count = values.short()? as usize;
+        let lit_total = values.long()?;
+        let (page_sizes, rep_tiles, rep_slice_bytes) =
+            (values.list()?, values.list()?, values.list()?);
+        let (raw_rep_bytes, literal_tiles, model_zstd) =
+            (values.bytes()?, values.list()?, values.bytes()?);
+        let pages = entry_count.saturating_sub(1).div_ceil(SLOT_PAGE);
+        let tiles = reference.div_ceil(tile) as usize;
+        if !values.0.is_empty()
+            || entry_count == 0
+            || reference >= u64::from(REPEATED)
+            || reference < rep_bases
+            || page_sizes.len() != pages
+            || rep_tiles.len() != tiles
+            || rep_slice_bytes.len() != tiles
+            || raw_rep_bytes.len() != tiles.div_ceil(8)
+            || rep_tiles.contains(&0)
+            || literal_tiles.len() as u64 != lit_total.div_ceil(tile)
+        {
+            return Err(wrong());
+        }
+        let raw_rep = unpack_bits(raw_rep_bytes, tiles)?;
+        let mut at = body_at;
+        let mut page_at = TileRanges::from_sizes(&page_sizes, &mut at)?;
+        let rep_base = at;
+        let compact = source.size().saturating_sub(rep_base) <= u64::from(u32::MAX);
+        let mut rep_at = RepRanges::with_capacity(tiles, rep_base, compact);
+        for t in 0..tiles {
+            let rep_end = at.checked_add(u64::from(rep_tiles[t])).ok_or_else(wrong)?;
+            rep_at.push(at..rep_end)?;
+            at = rep_end
+                .checked_add(u64::from(rep_slice_bytes[t]))
+                .ok_or_else(wrong)?;
+        }
+        let mut lit_tiles = TileRanges::from_sizes(&literal_tiles, &mut at)?;
+        if at != source.size() {
+            return Err(wrong());
+        }
+        let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
+        (page_at.shrink(), rep_at.shrink(), lit_tiles.shrink());
+        Ok(Self {
+            source,
+            local,
+            meta_bytes: body_at,
+            tile,
+            group,
+            reference,
+            entry_count,
+            verified_rep: verified_bits(rep_at.len()),
+            verified_lit: verified_bits(lit_tiles.len()),
+            rep_at,
+            raw_rep,
+            lit_tiles,
+            lit_total,
+            model_bytes: model_zstd.to_vec().into_boxed_slice(),
+            model_zstd: true,
+            models: OnceLock::new(),
+            dir: ClusterDir::Slots(SlotHeader {
+                rep_bases,
+                rep_base,
+                page_at,
+            }),
+            id,
+            decoded,
+            flights: Mutex::default(),
+        })
+    }
+
+    /// Upper file-offset bound of the slice region immediately following reference tile `t`.
+    fn tile_slice_end(&self, t: usize) -> u64 {
+        if t + 1 < self.rep_at.len() {
+            self.rep_at.get(t + 1).start
+        } else if self.lit_tiles.len() > 0 {
+            self.lit_tiles.get(0).start
+        } else {
+            self.source.size()
+        }
+    }
+
+    /// Decodes one lazy 256-slot `SlotPage` block and validates its tables and slice ranges.
+    fn decode_page(&self, page_idx: usize, stored: &[u8]) -> Result<Arc<SlotPage>, IndexError> {
+        let wrong = layout_wrong;
+        let ClusterDir::Slots(s) = &self.dir else {
+            return Err(wrong());
+        };
+        if page_idx >= s.page_at.len() || stored.is_empty() {
+            return Err(wrong());
+        }
+        let raw = decode_block(stored, BLOCK_LIMIT)?;
+        let mut values = Values(&raw);
+        let first_member = 1 + page_idx * SLOT_PAGE;
+        let end_member = (first_member + SLOT_PAGE).min(self.entry_count);
+        let page_count = end_member - first_member;
+        let g_lo = (first_member - 1) / self.group;
+        let g_hi = (end_member - 2) / self.group;
+        let lens_base = 1 + g_lo * self.group;
+        let lens_end = (1 + (g_hi + 1) * self.group).min(self.entry_count);
+        let lead = first_member - lens_base;
+        let pool_base = values.long()?;
+        let len_count = values.count()?;
+        if len_count != lens_end - lens_base {
+            return Err(wrong());
+        }
+        let mut lengths = Lengths::with_capacity(len_count);
+        for _ in 0..len_count {
+            lengths.push(values.long()?);
+        }
+        let tiles = self.rep_at.len();
+        let mut index =
+            TileIndex::decode_from(&mut values, &lengths, lead..lead + page_count, 0, tiles)?;
+        let mut literals = LiteralTable::decode_from(
+            &mut values,
+            &lengths,
+            lead..lead + page_count,
+            0,
+            pool_base,
+        )?;
+        if pool_base
+            .checked_add(literals.total_bases)
+            .is_none_or(|end| end > self.lit_total)
+        {
+            return Err(wrong());
+        }
+        let (t_steps, g_offs) = (values.list()?, values.list()?);
+        let st_len = t_steps.len();
+        if g_offs.len() != st_len || values.count()? != st_len {
+            return Err(wrong());
+        }
+        let mut off_steps = Vec::with_capacity(st_len);
+        for _ in 0..st_len {
+            off_steps.push(values.long()?);
+        }
+        let s_lens = values.list()?;
+        if s_lens.len() != st_len || s_lens.contains(&0) || !values.0.is_empty() {
+            return Err(wrong());
+        }
+        let (mut keys, mut starts) = (Vec::with_capacity(st_len), Vec::with_capacity(st_len));
+        let (mut prev_t, mut prev_key, mut prev_end) = (0u32, None::<(u32, u32)>, 0u64);
+        for i in 0..st_len {
+            let t = prev_t.checked_add(t_steps[i]).ok_or_else(wrong)?;
+            let g = (g_lo as u32).checked_add(g_offs[i]).ok_or_else(wrong)?;
+            if t as usize >= tiles || g as usize > g_hi || prev_key.is_some_and(|p| (t, g) <= p) {
+                return Err(wrong());
+            }
+            let rel_off = prev_end.checked_add(off_steps[i]).ok_or_else(wrong)?;
+            let abs_start = s.rep_base.checked_add(rel_off).ok_or_else(wrong)?;
+            let abs_end = abs_start
+                .checked_add(u64::from(s_lens[i]))
+                .ok_or_else(wrong)?;
+            if abs_start < self.rep_at.get(t as usize).end
+                || abs_end > self.tile_slice_end(t as usize)
+            {
+                return Err(wrong());
+            }
+            keys.push((t, g));
+            starts.push(abs_start);
+            (prev_t, prev_key, prev_end) = (t, Some((t, g)), rel_off + u64::from(s_lens[i]));
+        }
+        let mut slices = PageSlices {
+            keys,
+            starts,
+            lengths: s_lens,
+        };
+        lengths.shrink();
+        index.shrink();
+        literals.shrink();
+        slices.shrink();
+        let bytes = size_of::<SlotPage>()
+            + 64
+            + lengths.resident_bytes()
+            + index.resident_bytes()
+            + literals.resident_bytes()
+            + slices.resident_bytes();
+        Ok(Arc::new(SlotPage {
+            first_member,
+            page_count,
+            lens_base,
+            lengths,
+            index,
+            literals,
+            slices,
+            bytes,
+        }))
+    }
+
+    fn cached_page(&self, page: usize) -> Option<Arc<SlotPage>> {
+        let entry = self.decoded.get().get(&(self.id, Block::Page(page)))?;
+        match entry.value() {
+            Decoded::Page(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    fn slot_page(&self, page: usize) -> Result<Arc<SlotPage>, IndexError> {
+        if let Some(cached) = self.cached_page(page) {
+            return Ok(cached);
+        }
+        let decoded = self.decode_with(&[Block::Page(page)], None)?;
+        match decoded.into_iter().next() {
+            Some(Decoded::Page(p)) => Ok(p),
+            _ => Err(layout_wrong()),
+        }
+    }
+
+    /// Loads or retrieves the `SlotPage` for `slot` (when a non-rep slot-pack entry).
+    fn page_for(&self, slot: usize, read: bool) -> Result<Option<Arc<SlotPage>>, IndexError> {
+        match &self.dir {
+            ClusterDir::Slots(_) if slot > 0 => {
+                let p = (slot - 1) / SLOT_PAGE;
+                if read {
+                    Ok(Some(self.slot_page(p)?))
+                } else {
+                    Ok(self.cached_page(p))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn slot_bases(&self, slot: usize, page: Option<&SlotPage>) -> Result<u64, IndexError> {
+        match (&self.dir, page) {
+            (ClusterDir::Contigs(c), _) => Ok(c.lengths.at(slot)),
+            (ClusterDir::Slots(s), None) if slot == 0 => Ok(s.rep_bases),
+            (ClusterDir::Slots(_), Some(p)) => p.slot_len(slot),
+            (ClusterDir::Slots(_), None) => Err(layout_wrong()),
+        }
+    }
+
+    fn member_tables<'a>(
+        &'a self,
+        entry: usize,
+        page: Option<&'a SlotPage>,
+    ) -> Result<(&'a TileIndex, &'a LiteralTable, usize), IndexError> {
+        match (&self.dir, page) {
+            (ClusterDir::Contigs(c), _) => Ok((&c.index, &c.literals, entry)),
+            (ClusterDir::Slots(_), Some(p)) => {
+                let local = entry
+                    .checked_sub(p.first_member)
+                    .filter(|&i| i < p.page_count)
+                    .ok_or_else(layout_wrong)?;
+                Ok((&p.index, &p.literals, local))
+            }
+            (ClusterDir::Slots(_), None) => Err(layout_wrong()),
+        }
+    }
+
     /// Verifies that every slice referenced by member tile lists exists and no orphan slices exist.
     #[cfg(test)]
     pub(crate) fn verify_slices(&self) -> Result<(), IndexError> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        c.slices.check_required(&c.index, self.group)
+        let _ = self.models()?;
+        match &self.dir {
+            ClusterDir::Contigs(c) => c.slices.check_required(&c.index, self.group),
+            ClusterDir::Slots(_) => Ok(()),
+        }
     }
 
     /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
@@ -1587,12 +1927,15 @@ impl ClusterSequence {
     /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
     /// directory, contig tables included. Decoded blocks live in the shared cache instead.
     pub(crate) fn resident_bytes(&self) -> usize {
-        let ClusterDir::Contigs(c) = &self.dir;
+        let dir = match &self.dir {
+            ClusterDir::Contigs(c) => c.resident_bytes(),
+            ClusterDir::Slots(s) => s.page_at.resident_bytes(),
+        };
         let models = self.models.get().map_or(0, |m| {
             capacity_bytes(m) + m.iter().map(MarkovModel::memory_bytes).sum::<usize>()
         });
         size_of::<Self>()
-            + c.resident_bytes()
+            + dir
             + self.rep_at.resident_bytes()
             + self.raw_rep.len() * size_of::<u64>()
             + self.lit_tiles.resident_bytes()
@@ -1609,31 +1952,42 @@ impl ClusterSequence {
 
     /// Whether the cluster is a slot pack of clean sequences, without contig tables or names.
     pub(crate) fn slot_pack(&self) -> bool {
-        let ClusterDir::Contigs(c) = &self.dir;
-        c.tables.is_empty()
+        match &self.dir {
+            ClusterDir::Contigs(c) => c.tables.is_empty(),
+            ClusterDir::Slots(_) => true,
+        }
     }
 
     #[cfg(test)]
     fn contigs_dir(&self) -> &ContigsDir {
-        let ClusterDir::Contigs(c) = &self.dir;
-        c
+        match &self.dir {
+            ClusterDir::Contigs(c) => c,
+            ClusterDir::Slots(_) => panic!("expected whole-entry cluster"),
+        }
     }
 
     /// The contig table of an entry; a slot pack has none.
     pub(crate) fn table(&self, entry: usize) -> Result<&Arc<ContigTable>, IndexError> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        match c.tables.get(entry) {
-            Some(table) => Ok(table),
-            None if entry < self.entry_count => Err(IndexError::Input(
+        match &self.dir {
+            ClusterDir::Contigs(c) => match c.tables.get(entry) {
+                Some(table) => Ok(table),
+                None if entry < self.entry_count => Err(IndexError::Input(
+                    "a slot pack keeps no contig tables".into(),
+                )),
+                None => Err(IndexError::NoEntry(entry as u32)),
+            },
+            ClusterDir::Slots(_) if entry < self.entry_count => Err(IndexError::Input(
                 "a slot pack keeps no contig tables".into(),
             )),
-            None => Err(IndexError::NoEntry(entry as u32)),
+            ClusterDir::Slots(_) => Err(IndexError::NoEntry(entry as u32)),
         }
     }
 
     /// Whether `entry` stores a non-empty input contig permutation.
     pub(crate) fn has_order(&self, entry: usize) -> bool {
-        let ClusterDir::Contigs(c) = &self.dir;
+        let ClusterDir::Contigs(c) = &self.dir else {
+            return false;
+        };
         let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
             return false;
         };
@@ -1642,7 +1996,9 @@ impl ClusterSequence {
 
     /// Input contig index of each stored contig of `entry` when reordered; empty otherwise.
     pub(crate) fn contig_order(&self, entry: usize) -> Vec<u32> {
-        let ClusterDir::Contigs(c) = &self.dir;
+        let ClusterDir::Contigs(c) = &self.dir else {
+            return Vec::new();
+        };
         let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
             return Vec::new();
         };
@@ -1674,7 +2030,9 @@ impl ClusterSequence {
         wanted: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>, IndexError> {
         let count = self.table(entry)?.contig_count();
-        let ClusterDir::Contigs(c) = &self.dir;
+        let ClusterDir::Contigs(c) = &self.dir else {
+            return Err(layout_wrong());
+        };
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
@@ -1794,8 +2152,9 @@ impl ClusterSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         self.read_slot(entry, range.clone(), out)?;
-        let ClusterDir::Contigs(c) = &self.dir;
-        if let Some(table) = c.tables.get(entry) {
+        if let ClusterDir::Contigs(c) = &self.dir
+            && let Some(table) = c.tables.get(entry)
+        {
             for run in table.runs_in(range.clone()) {
                 let from = run.start.max(range.start) - range.start;
                 let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
@@ -1807,8 +2166,21 @@ impl ClusterSequence {
 
     /// Bases of a slot of a slot pack, or of an entry.
     pub(crate) fn slot_len(&self, slot: usize) -> Result<u64, IndexError> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        c.lengths.get(slot).ok_or(IndexError::NoEntry(slot as u32))
+        if slot >= self.entry_count {
+            return Err(IndexError::NoEntry(slot as u32));
+        }
+        let page = self.page_for(slot, true)?;
+        self.slot_bases(slot, page.as_deref())
+    }
+
+    /// Resident bases of `slot` without remote I/O: on local storage loads/hits the `SlotPage`,
+    /// on remote storage returns `None` when the `SlotPage` is not cached.
+    pub(crate) fn slot_len_resident(&self, slot: usize) -> Option<u64> {
+        if slot >= self.entry_count {
+            return None;
+        }
+        let page = self.page_for(slot, self.local).ok()?;
+        self.slot_bases(slot, page.as_deref()).ok()
     }
 
     /// Replaces `out` with the clean bases `range` of a slot (from zero in the slot) as upper
@@ -1821,7 +2193,11 @@ impl ClusterSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         out.clear();
-        let bases = self.slot_len(slot)?;
+        if slot >= self.entry_count {
+            return Err(IndexError::NoEntry(slot as u32));
+        }
+        let page = self.page_for(slot, true)?;
+        let bases = self.slot_bases(slot, page.as_deref())?;
         if range.start > range.end || range.end > bases {
             return Err(IndexError::Input(format!(
                 "bases {range:?} lie outside the entry"
@@ -1839,7 +2215,7 @@ impl ClusterSequence {
         {
             unpack_blocks(blocks, range.clone(), out);
         } else {
-            self.rebuild(slot, &range, out)?;
+            self.rebuild(slot, page.as_deref(), &range, out)?;
         }
         if out.len() as u64 != range.end - range.start {
             return Err(coverage_wrong());
@@ -1851,7 +2227,11 @@ impl ClusterSequence {
     /// CRC-32, from the decoded cache or rebuilt once; `None` for a large entry.
     #[cfg(test)]
     pub(crate) fn whole_blocks(&self, entry: usize) -> Result<Option<WholeBlocks>, IndexError> {
-        let bases = self.slot_len(entry)?;
+        if entry >= self.entry_count {
+            return Err(IndexError::NoEntry(entry as u32));
+        }
+        let page = self.page_for(entry, true)?;
+        let bases = self.slot_bases(entry, page.as_deref())?;
         if bases > WHOLE_BASES {
             return Ok(None);
         }
@@ -1862,7 +2242,7 @@ impl ClusterSequence {
             return Ok(Some(blocks.clone()));
         }
         let mut bases_read = Vec::with_capacity(bases as usize);
-        self.rebuild(entry, &(0..bases), &mut bases_read)?;
+        self.rebuild(entry, page.as_deref(), &(0..bases), &mut bases_read)?;
         let blocks: WholeBlocks = packed_blocks(&bases_read).into();
         self.decoded.insert(key, Decoded::Whole(blocks.clone()));
         Ok(Some(blocks))
@@ -1883,6 +2263,7 @@ impl ClusterSequence {
     fn rebuild(
         &self,
         entry: usize,
+        page: Option<&SlotPage>,
         range: &Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
@@ -1891,12 +2272,12 @@ impl ClusterSequence {
         }
         out.reserve((range.end - range.start) as usize);
         if self.local {
-            return self.rebuild_local(entry, range, out);
+            return self.rebuild_local(entry, page, range, out);
         }
         if entry == 0 {
             let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
             let blocks: Vec<Block> = (first..=last).map(|t| Block::Rep(t as usize)).collect();
-            let decoded = self.decode(&blocks)?;
+            let decoded = self.decode_with(&blocks, None)?;
             for (block, data) in blocks.iter().zip(&decoded) {
                 if let (Block::Rep(t), Decoded::Tile(packed)) = (block, data) {
                     let start = *t as u64 * self.tile;
@@ -1907,10 +2288,10 @@ impl ClusterSequence {
             }
             return Ok(());
         }
-        let ClusterDir::Contigs(c) = &self.dir;
-        let blocks = self.blocks_in(&c.index, &c.literals, entry, entry, range);
-        let (blocks, decoded) = self.decode_member(entry, range, blocks)?;
-        self.copy_parts(&c.literals, entry, entry, range, &blocks, &decoded, out)
+        let (index, literals, local) = self.member_tables(entry, page)?;
+        let blocks = self.blocks_in(index, literals, local, entry, range);
+        let (blocks, decoded) = self.decode_member(entry, page, range, blocks)?;
+        self.copy_parts(literals, local, entry, range, &blocks, &decoded, out)
     }
 
     /// Local rebuild fast path: borrows `BLOCK_RAW` tiles directly from mmap without caching or
@@ -1918,6 +2299,7 @@ impl ClusterSequence {
     fn rebuild_local(
         &self,
         entry: usize,
+        page: Option<&SlotPage>,
         range: &Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
@@ -1938,13 +2320,12 @@ impl ClusterSequence {
             }
             return Ok(());
         }
-        let ClusterDir::Contigs(c) = &self.dir;
-        let (index, literals, local) = (&c.index, &c.literals, entry);
+        let (index, literals, local) = self.member_tables(entry, page)?;
         let slices = self.slice_blocks_in(index, literals, local, entry, range);
         let decoded = if slices.is_empty() {
             Vec::new()
         } else {
-            self.decode(&slices)?
+            self.decode_with(&slices, page)?
         };
         let mut parts = Vec::new();
         for (idx, data) in decoded.iter().enumerate() {
@@ -2093,7 +2474,7 @@ impl ClusterSequence {
         {
             return Ok(packed.clone());
         }
-        let decoded = self.decode(&[block])?;
+        let decoded = self.decode_with(&[block], None)?;
         match decoded.into_iter().next() {
             Some(Decoded::Tile(packed)) => Ok(packed),
             _ => Err(layout_wrong()),
@@ -2213,6 +2594,7 @@ impl ClusterSequence {
     fn decode_member(
         &self,
         entry: usize,
+        page: Option<&SlotPage>,
         range: &Range<u64>,
         blocks: Vec<Block>,
     ) -> Result<(Vec<Block>, Vec<Decoded>), IndexError> {
@@ -2220,9 +2602,9 @@ impl ClusterSequence {
         let rep = |block: &Block| matches!(block, Block::Rep(_));
         let missing = (blocks.iter().zip(&found)).any(|(block, data)| rep(block) && data.is_none());
         if !(self.local && missing) {
-            self.fill(&blocks, &mut found, |_| true)?;
+            self.fill_with(&blocks, &mut found, page, |_| true)?;
         } else {
-            self.fill(&blocks, &mut found, |block| !rep(block))?;
+            self.fill_with(&blocks, &mut found, page, |block| !rep(block))?;
             let mut needed = Vec::new();
             for (block, data) in blocks.iter().zip(&found) {
                 if let (Block::Slice(t, _), Some(Decoded::Slice(slice))) = (block, data)
@@ -2235,7 +2617,7 @@ impl ClusterSequence {
             needed.dedup();
             let copied =
                 |block: &Block| matches!(block, Block::Rep(t) if needed.binary_search(t).is_ok());
-            self.fill(&blocks, &mut found, copied)?;
+            self.fill_with(&blocks, &mut found, page, copied)?;
         }
         // Tiles that no piece in the range copies stay undecoded and leave the read.
         Ok((blocks.into_iter().zip(found))
@@ -2251,9 +2633,13 @@ impl ClusterSequence {
         entry: usize,
         range: Range<u64>,
     ) -> Result<Option<ExactSpan>, IndexError> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        let ambiguous = (c.tables.get(entry))
-            .is_some_and(|table| table.runs_in(range.clone()).next().is_some());
+        let ambiguous = match &self.dir {
+            ClusterDir::Contigs(c) => c
+                .tables
+                .get(entry)
+                .is_some_and(|table| table.runs_in(range.clone()).next().is_some()),
+            ClusterDir::Slots(_) => false,
+        };
         match ambiguous {
             true => Ok(None),
             false => self.exact_slot_span(entry, range),
@@ -2284,21 +2670,25 @@ impl ClusterSequence {
         range: Range<u64>,
         read: bool,
     ) -> Result<Option<ExactSpan>, IndexError> {
-        let bases = self.slot_len(slot)?;
+        if slot >= self.entry_count {
+            return Err(IndexError::NoEntry(slot as u32));
+        }
+        let page = self.page_for(slot, read)?;
+        if matches!(self.dir, ClusterDir::Slots(_)) && slot > 0 && page.is_none() {
+            return Ok(None);
+        }
+        let bases = self.slot_bases(slot, page.as_deref())?;
         if range.is_empty() || range.end > bases {
             return Ok(None);
         }
         if slot == 0 {
-            let (start, end) = (range.start, range.end);
-            let reverse = false;
             return Ok(Some(ExactSpan {
-                reverse,
-                start,
-                end,
+                reverse: false,
+                start: range.start,
+                end: range.end,
             }));
         }
-        let ClusterDir::Contigs(c) = &self.dir;
-        let (index, literals, local) = (&c.index, &c.literals, slot);
+        let (index, literals, local) = self.member_tables(slot, page.as_deref())?;
         let lit_spans = literals.spans_of(local);
         let first = lit_spans.first_after(range.start);
         if lit_spans
@@ -2330,14 +2720,14 @@ impl ClusterSequence {
             let slice = match self.cached_slice(block) {
                 Some(slice) => slice,
                 None if !read => return Ok(None),
-                None => self.decode_slice(block)?,
+                None => self.decode_slice(block, page.as_deref())?,
             };
             let pieces = slice.pieces_of(slot, &range);
             return Ok(exact_tile_span(pieces, t as u64 * self.tile, &range));
         }
         let blocks = self.slice_blocks_in(index, literals, local, slot, &range);
         let decoded = match read {
-            true => self.decode(&blocks)?,
+            true => self.decode_with(&blocks, page.as_deref())?,
             false => match self.cached(&blocks).into_iter().collect() {
                 Some(decoded) => decoded,
                 None => return Ok(None),
@@ -2384,7 +2774,15 @@ impl ClusterSequence {
         known: Option<ExactSpan>,
         visit: impl FnOnce(CleanPackedView<'_>, bool) -> T,
     ) -> Result<Option<T>, IndexError> {
-        if range.is_empty() || range.end > self.slot_len(slot)? {
+        if slot >= self.entry_count {
+            return Err(IndexError::NoEntry(slot as u32));
+        }
+        let page = self.page_for(slot, self.local)?;
+        if matches!(self.dir, ClusterDir::Slots(_)) && slot > 0 && page.is_none() {
+            return Ok(None);
+        }
+        let bases = self.slot_bases(slot, page.as_deref())?;
+        if range.is_empty() || range.end > bases {
             return Ok(None);
         }
         let span = match known {
@@ -2401,9 +2799,9 @@ impl ClusterSequence {
                 let can_lend = match slot {
                     0 => self.tile_lendable((range.start / self.tile) as usize),
                     _ => {
-                        let ClusterDir::Contigs(c) = &self.dir;
-                        c.index
-                            .list(slot, range.start / INDEX_BASES)
+                        let (index, _, local) = self.member_tables(slot, page.as_deref())?;
+                        index
+                            .list(local, range.start / INDEX_BASES)
                             .iter()
                             .any(|t| self.tile_lendable(t as usize))
                     }
@@ -2649,7 +3047,7 @@ impl ClusterSequence {
         if t >= self.rep_at.len() {
             return Err(layout_wrong());
         }
-        let decoded = self.decode(&[Block::Rep(t)])?;
+        let decoded = self.decode_with(&[Block::Rep(t)], None)?;
         match decoded.into_iter().next() {
             Some(Decoded::Tile(packed)) => Ok(packed),
             _ => Err(layout_wrong()),
@@ -2672,30 +3070,42 @@ impl ClusterSequence {
     /// in file order with adjacent blocks joined: members of one group share slices, and one
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        let mut blocks = Vec::new();
         let cache = self.decoded.get();
-        for &(entry, ref range) in requests {
-            let Some(bases) = c.lengths.get(entry) else {
-                continue;
-            };
-            let range = range.start..range.end.min(bases);
-            let whole = bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
-            if !range.is_empty() && !whole {
-                if entry == 0 {
-                    let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
-                    blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
-                } else {
-                    blocks.extend(self.blocks_in(&c.index, &c.literals, entry, entry, &range));
+        match &self.dir {
+            ClusterDir::Contigs(c) => {
+                let mut blocks = Vec::new();
+                for &(entry, ref range) in requests {
+                    let Some(bases) = c.lengths.get(entry) else {
+                        continue;
+                    };
+                    let range = range.start..range.end.min(bases);
+                    let whole =
+                        bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
+                    if !range.is_empty() && !whole {
+                        if entry == 0 {
+                            let (first, last) =
+                                (range.start / self.tile, (range.end - 1) / self.tile);
+                            blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
+                        } else {
+                            blocks.extend(self.blocks_in(
+                                &c.index,
+                                &c.literals,
+                                entry,
+                                entry,
+                                &range,
+                            ));
+                        }
+                    }
                 }
+                blocks.sort_unstable();
+                blocks.dedup();
+                let stored = (blocks.into_iter())
+                    .filter(|block| !cache.contains(&(self.id, *block)))
+                    .map(|block| self.stored_in(block, None));
+                join_ranges(stored.collect())
             }
+            ClusterDir::Slots(_) => Vec::new(),
         }
-        blocks.sort_unstable();
-        blocks.dedup();
-        let stored = (blocks.into_iter())
-            .filter(|block| !cache.contains(&(self.id, *block)))
-            .map(|block| self.stored(block));
-        join_ranges(stored.collect())
     }
 
     /// The stored byte ranges that `read_slot` of these slot ranges needs, as for entries.
@@ -2796,15 +3206,27 @@ impl ClusterSequence {
         tiles
     }
 
-    /// The stored range of a block. Open checks that every slice a member needs is stored; a
-    /// missing one reads nothing and fails to decode.
+    /// The stored range of a block, consulting `page` for slices of a slot pack.
+    #[cfg(test)]
     fn stored(&self, block: Block) -> Range<u64> {
+        self.stored_in(block, None)
+    }
+
+    fn stored_in(&self, block: Block, page: Option<&SlotPage>) -> Range<u64> {
         match block {
+            Block::Page(p) => match &self.dir {
+                ClusterDir::Slots(s) if p < s.page_at.len() => s.page_at.get(p),
+                _ => 0..0,
+            },
             Block::Rep(t) => self.rep_at.get(t),
-            Block::Slice(t, group) => {
-                let ClusterDir::Contigs(c) = &self.dir;
-                (c.slices.find(t, group)).map_or(0..0, |at| c.slices.stored(at))
-            }
+            Block::Slice(t, group) => match (&self.dir, page) {
+                (ClusterDir::Contigs(c), _) => c
+                    .slices
+                    .find(t, group)
+                    .map_or(0..0, |at| c.slices.stored(at)),
+                (ClusterDir::Slots(_), Some(p)) => p.slices.find(t, group).unwrap_or(0..0),
+                (ClusterDir::Slots(_), None) => 0..0,
+            },
             Block::Literal(at) => self.lit_tiles.get(at),
             Block::Whole(_) | Block::Super(_, _) => 0..0,
         }
@@ -2813,16 +3235,6 @@ impl ClusterSequence {
     /// Bases of reference tile `t`.
     fn tile_bases(&self, t: usize) -> u64 {
         (self.reference - t as u64 * self.tile).min(self.tile)
-    }
-
-    /// Entry coordinates of a contig of an entry; a slot is one contig.
-    fn contig_span(&self, entry: usize, contig: usize) -> Result<Range<u64>, IndexError> {
-        let ClusterDir::Contigs(c) = &self.dir;
-        match c.tables.get(entry) {
-            Some(table) => table.contig_range(contig),
-            None if contig == 0 => Ok(0..c.lengths.at(entry)),
-            None => Err(layout_wrong()),
-        }
     }
 
     /// Looks up one decoded slice directly without allocating.
@@ -2835,8 +3247,12 @@ impl ClusterSequence {
     }
 
     /// Decodes one missing slice through `flights` and `DecodedCache`.
-    fn decode_slice(&self, block: Block) -> Result<Arc<SliceIndex>, IndexError> {
-        let decoded = self.decode(&[block])?;
+    fn decode_slice(
+        &self,
+        block: Block,
+        page: Option<&SlotPage>,
+    ) -> Result<Arc<SliceIndex>, IndexError> {
+        let decoded = self.decode_with(&[block], page)?;
         match decoded.into_iter().next() {
             Some(Decoded::Slice(slice)) => Ok(slice),
             _ => Err(layout_wrong()),
@@ -2844,9 +3260,18 @@ impl ClusterSequence {
     }
 
     /// The decoded blocks, from the cache or read in one request of joined ranges and decoded.
+    #[cfg(test)]
     fn decode(&self, blocks: &[Block]) -> Result<Vec<Decoded>, IndexError> {
+        self.decode_with(blocks, None)
+    }
+
+    fn decode_with(
+        &self,
+        blocks: &[Block],
+        page: Option<&SlotPage>,
+    ) -> Result<Vec<Decoded>, IndexError> {
         let mut found = self.cached(blocks);
-        self.fill(blocks, &mut found, |_| true)?;
+        self.fill_with(blocks, &mut found, page, |_| true)?;
         found
             .into_iter()
             .map(|d| d.ok_or_else(layout_wrong))
@@ -2864,10 +3289,11 @@ impl ClusterSequence {
     /// Reads in one request and decodes the blocks that `found` lacks and `wanted` selects. The
     /// entries of a cluster are searched together, so a block that another thread reads now is
     /// waited for instead of read and decoded again.
-    fn fill(
+    fn fill_with(
         &self,
         blocks: &[Block],
         found: &mut [Option<Decoded>],
+        page: Option<&SlotPage>,
         wanted: impl Fn(&Block) -> bool,
     ) -> Result<(), IndexError> {
         let missing = (found.iter_mut().zip(blocks))
@@ -2898,7 +3324,7 @@ impl ClusterSequence {
         }
         drop(flights);
         let mut own = own.into_iter();
-        self.read_each(&claim.blocks, |block, data| {
+        self.read_each_with(&claim.blocks, page, |block, data| {
             if let Some((slot, flight)) = own.next() {
                 self.decoded.insert((self.id, block), data.clone());
                 let _ = flight.set(Some(data.clone()));
@@ -2912,7 +3338,7 @@ impl ClusterSequence {
                 Some(data) => Some(data.clone()),
                 None => {
                     let mut read = None;
-                    self.read_each(&[block], |_, data| read = Some(data))?;
+                    self.read_each_with(&[block], page, |_, data| read = Some(data))?;
                     read
                 }
             };
@@ -2922,17 +3348,19 @@ impl ClusterSequence {
 
     /// Decodes `blocks` in order and gives each to `put`: from the bytes a mapped source lends,
     /// without a read or a copy, else from one request of joined ranges for those left.
-    fn read_each(
+    fn read_each_with(
         &self,
         blocks: &[Block],
+        page: Option<&SlotPage>,
         mut put: impl FnMut(Block, Decoded),
     ) -> Result<(), IndexError> {
         let mut lent = 0;
         if use_mmap(self.source.as_ref()) {
             for &block in blocks {
-                let range = self.stored(block);
+                let range = self.stored_in(block, page);
                 let mut data = None;
-                let mut decode = |bytes: &[u8]| data = Some(self.decode_block(block, bytes));
+                let mut decode =
+                    |bytes: &[u8]| data = Some(self.decode_block_with(block, bytes, page));
                 let length = range.end - range.start;
                 if length == 0 || !self.source.with_mapped(range.start, length, &mut decode) {
                     break;
@@ -2945,17 +3373,26 @@ impl ClusterSequence {
         if left.is_empty() {
             return Ok(());
         }
-        let fetched = self.fetch(left)?;
+        let fetched = self.fetch_with(left, page)?;
         for (at, &block) in left.iter().enumerate() {
-            put(block, self.decode_block(block, fetched.bytes(at))?);
+            put(
+                block,
+                self.decode_block_with(block, fetched.bytes(at), page)?,
+            );
         }
         Ok(())
     }
 
-    fn decode_block(&self, block: Block, stored: &[u8]) -> Result<Decoded, IndexError> {
+    fn decode_block_with(
+        &self,
+        block: Block,
+        stored: &[u8],
+        page: Option<&SlotPage>,
+    ) -> Result<Decoded, IndexError> {
         let bases = match block {
+            Block::Page(p) => return self.decode_page(p, stored).map(Decoded::Page),
             Block::Slice(t, group) => {
-                return SliceIndex::decode(self, (t, group), stored).map(Decoded::Slice);
+                return SliceIndex::decode(self, (t, group), stored, page).map(Decoded::Slice);
             }
             Block::Whole(_) | Block::Super(_, _) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
@@ -2970,8 +3407,11 @@ impl ClusterSequence {
     }
 
     /// Reads all blocks in one request of joined ranges, so they arrive in one round trip.
-    fn fetch(&self, blocks: &[Block]) -> Result<Fetched, IndexError> {
-        let ranges: Vec<Range<u64>> = blocks.iter().map(|&block| self.stored(block)).collect();
+    fn fetch_with(&self, blocks: &[Block], page: Option<&SlotPage>) -> Result<Fetched, IndexError> {
+        let ranges: Vec<Range<u64>> = blocks
+            .iter()
+            .map(|&block| self.stored_in(block, page))
+            .collect();
         let joined = join_ranges(ranges.clone());
         let mut buffers: Vec<Vec<u8>> = (joined.iter())
             .map(|range| vec![0u8; (range.end - range.start) as usize])
@@ -3086,6 +3526,14 @@ fn literal_holds_in(literals: &LiteralTable, local: usize, range: &Range<u64>) -
     spans
         .get(at)
         .is_some_and(|(start, length)| start <= range.start && range.end <= start + length)
+}
+
+/// Allocates a zeroed per-tile atomic CRC verification bitset for `tiles` tiles.
+fn verified_bits(tiles: usize) -> Box<[AtomicU64]> {
+    (0..tiles.div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 /// Decodes a raw or zstd-compressed serialized `ModelBank` into its tile models.
@@ -3242,6 +3690,7 @@ impl DecodedCache {
 
 fn decoded_weight(data: &Decoded) -> usize {
     match data {
+        Decoded::Page(page) => page.bytes,
         Decoded::Tile(packed) => packed.len() + 64,
         Decoded::Slice(slice) => slice.bytes,
         Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
@@ -4383,6 +4832,7 @@ impl SliceIndex {
         cluster: &ClusterSequence,
         (t, group): (usize, usize),
         stored: &[u8],
+        page: Option<&SlotPage>,
     ) -> Result<Arc<Self>, IndexError> {
         if stored.is_empty() {
             return Err(slices_wrong());
@@ -4396,7 +4846,7 @@ impl SliceIndex {
             {
                 return Err(layout_wrong());
             }
-            let contig = spans.of(cluster, member, piece.contig as usize)?;
+            let contig = spans.of(cluster, page, member, piece.contig as usize)?;
             let start = contig
                 .start
                 .checked_add(piece.offset)
@@ -4536,16 +4986,26 @@ struct BlockSpans {
 }
 
 impl BlockSpans {
-    /// Entry coordinates of a contig of a member, as `ClusterSequence::contig_span` gives them.
+    /// Entry coordinates of a contig of a member; a slot has one contig validated from `page`.
     fn of(
         &mut self,
         cluster: &ClusterSequence,
+        page: Option<&SlotPage>,
         member: usize,
         contig: usize,
     ) -> Result<Range<u64>, IndexError> {
-        let ClusterDir::Contigs(c) = &cluster.dir;
+        let ClusterDir::Contigs(c) = &cluster.dir else {
+            if contig != 0 {
+                return Err(layout_wrong());
+            }
+            let len = page.ok_or_else(layout_wrong)?.member_len(member)?;
+            return Ok(0..len);
+        };
         let Some(table) = c.tables.get(member) else {
-            return cluster.contig_span(member, contig);
+            return match contig == 0 {
+                true => Ok(0..c.lengths.at(member)),
+                false => Err(layout_wrong()),
+            };
         };
         if contig >= table.contig_count() {
             return table.contig_range(contig);
