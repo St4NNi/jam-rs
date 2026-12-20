@@ -1768,6 +1768,8 @@ fn copies_lend_tiles() {
     );
     let mut out = Vec::new();
     cluster.read_bases(0, 0..20_000, &mut out).unwrap();
+    // Local BLOCK_RAW entry 0 reads also keep DecodedCache untouched.
+    assert_eq!(cache.usage(), 0);
     let lent = |entry: usize, range: Range<u64>| {
         let lent = cluster.lend_copy(entry, range.clone(), unpacked).unwrap();
         if let Some(bases) = &lent {
@@ -1812,6 +1814,22 @@ fn copies_lend_tiles() {
     assert!(view(1, 1_000..3_000).unwrap() == rep_bases[1_000..3_000]);
     assert_eq!(view(4, 1_990..2_020), None, "an ambiguous window is read");
     assert_eq!(view(2, 1_000..3_000), None);
+
+    // Local literal reads (both raw and compressed) never insert Block::Literal into DecodedCache.
+    let rep_lit = random_bases(&mut random, 16_000);
+    let lit_only = one_contig("lit", b"AAAATTTT".repeat(4_000));
+    let lit_enc = encode_entries(&one_contig("rep", rep_lit), &[lit_only.clone()], &options);
+    let lit_cache = DecodedCache::new(CACHE_BYTES);
+    let lit_cluster = ClusterSequence::open_in(
+        Arc::new(lit_enc.bytes),
+        lit_enc.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        lit_cache.clone(),
+    )
+    .unwrap();
+    lit_cluster.read_bases(1, 0..32_000, &mut out).unwrap();
+    assert_eq!(out, lit_only[0].1);
+    assert_eq!(lit_cache.usage(), 0);
 }
 
 /// Bytes of encoded clusters by part, summed over files, and how their pieces use the shared

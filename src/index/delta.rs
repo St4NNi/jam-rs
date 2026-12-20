@@ -616,8 +616,9 @@ pub(crate) struct ClusterSequence {
     literals: LiteralTable,
     /// Optional shared Markov model bank (0..=4 models) for reference and literal tiles.
     models: Vec<MarkovModel>,
-    /// Per-tile CRC verification bitset for raw mapped reference tiles.
+    /// Per-tile CRC verification bitsets for raw mapped reference and literal tiles.
     verified_rep: Vec<AtomicU64>,
+    verified_lit: Vec<AtomicU64>,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
@@ -793,7 +794,6 @@ impl TileRanges {
         }
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         match self {
             Self::Small { ends, .. } => ends.len(),
@@ -873,7 +873,6 @@ impl LiteralSpans {
         Ok(())
     }
 
-    #[cfg(test)]
     #[cfg(test)]
     fn len(&self) -> usize {
         match self {
@@ -1390,6 +1389,9 @@ impl ClusterSequence {
         let verified_rep: Vec<AtomicU64> = (0..rep_at.len().div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect();
+        let verified_lit: Vec<AtomicU64> = (0..literals.tiles.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
         Ok(Self {
             source,
             local,
@@ -1407,6 +1409,7 @@ impl ClusterSequence {
             literals,
             models,
             verified_rep,
+            verified_lit,
             id,
             decoded,
             flights: Mutex::default(),
@@ -1445,6 +1448,7 @@ impl ClusterSequence {
                 .map(MarkovModel::memory_bytes)
                 .sum::<usize>()
             + capacity_bytes(&self.verified_rep)
+            + capacity_bytes(&self.verified_lit)
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -1652,8 +1656,11 @@ impl ClusterSequence {
         if range.is_empty() {
             return Ok(());
         }
-        let blocks = self.blocks(entry, range);
         out.reserve((range.end - range.start) as usize);
+        if self.local {
+            return self.rebuild_local(entry, range, out);
+        }
+        let blocks = self.blocks(entry, range);
         if entry == 0 {
             let decoded = self.decode(&blocks)?;
             for (block, data) in blocks.iter().zip(&decoded) {
@@ -1670,11 +1677,188 @@ impl ClusterSequence {
         self.copy_parts(entry, range, &blocks, &decoded, out)
     }
 
+    /// Local rebuild fast path: borrows `BLOCK_RAW` tiles directly from mmap without caching or
+    /// allocating, and never inserts one-off `Block::Literal` tiles into `DecodedCache`.
+    fn rebuild_local(
+        &self,
+        entry: usize,
+        range: &Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        if entry == 0 {
+            let (first, last) = (
+                (range.start / self.tile) as usize,
+                ((range.end - 1) / self.tile) as usize,
+            );
+            for t in first..=last {
+                let start = t as u64 * self.tile;
+                let from = range.start.max(start) - start;
+                let to = range.end.min(start + self.tile_bases(t)) - start;
+                if self.with_raw_rep(t, |tile| unpack_2bit_slice(tile, 0, from..to, out))? {
+                    continue;
+                }
+                let tile = self.rep_tile_decoded(t)?;
+                unpack_2bit_slice(&tile, 0, from..to, out);
+            }
+            return Ok(());
+        }
+        let slices = self.slice_blocks(entry, range);
+        let decoded = if slices.is_empty() {
+            Vec::new()
+        } else {
+            self.decode(&slices)?
+        };
+        let mut parts = Vec::new();
+        for (index, data) in decoded.iter().enumerate() {
+            if let Decoded::Slice(slice) = data {
+                let pieces = slice.pieces_of(entry, range);
+                parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(index, *p))));
+            }
+        }
+        let spans = self.literals.spans_of(entry);
+        let first = spans.first_after(range.start);
+        for at in first..spans.len() {
+            let (start, _) = spans.at(at);
+            if start >= range.end {
+                break;
+            }
+            parts.push((start.max(range.start), Part::Literal(at)));
+        }
+        parts.sort_unstable_by_key(|(start, _)| *start);
+        let mut last_rep: Option<(usize, Arc<[u8]>)> = None;
+        let mut last_lit: Option<(usize, Vec<u8>)> = None;
+        for (start, part) in parts {
+            if start != range.start + out.len() as u64 {
+                return Err(coverage_wrong());
+            }
+            match part {
+                Part::Piece(index, piece) => {
+                    let (Block::Slice(t, _), Decoded::Slice(slice)) =
+                        (slices[index], &decoded[index])
+                    else {
+                        return Err(layout_wrong());
+                    };
+                    let end = range.end.min(piece.start + u64::from(piece.length));
+                    let window = start - piece.start..end - piece.start;
+                    let script = (slice.script(&piece), &slice.inserted[..]);
+                    let lent = self.with_raw_rep(t, |tile| {
+                        append_piece(tile, &piece, script, window.clone(), out);
+                    })?;
+                    if !lent {
+                        let tile = match &last_rep {
+                            Some((cached, packed)) if *cached == t => packed,
+                            _ => {
+                                let packed = self.rep_tile_decoded(t)?;
+                                &last_rep.insert((t, packed)).1
+                            }
+                        };
+                        append_piece(tile, &piece, script, window, out);
+                    }
+                }
+                Part::Literal(at) => {
+                    self.append_local_lit(entry, at, range, &mut last_lit, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends literal span `at` on local storage directly from mmap when raw, else via a local
+    /// temporary decode buffer so literals never pollute `DecodedCache`.
+    fn append_local_lit(
+        &self,
+        entry: usize,
+        at: usize,
+        range: &Range<u64>,
+        last_lit: &mut Option<(usize, Vec<u8>)>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        let (start, length) = self.literals.spans_of(entry).at(at);
+        let (mut base, to) = (range.start.max(start), range.end.min(start + length));
+        let mut position = self.literals.pool_start(entry, at) + base - start;
+        while base < to {
+            let tile = (position / self.tile) as usize;
+            let offset = position % self.tile;
+            let tile_bases = (self.literals.total_bases - tile as u64 * self.tile).min(self.tile);
+            let count = (to - base).min(tile_bases.saturating_sub(offset));
+            if count == 0 {
+                return Err(layout_wrong());
+            }
+            let lent = self.with_raw_lit(tile, |packed| {
+                unpack_2bit_slice(packed, 0, offset..offset + count, out);
+            })?;
+            if !lent {
+                let packed = match last_lit {
+                    Some((cached, bytes)) if *cached == tile => bytes.as_slice(),
+                    _ => {
+                        let bytes = self.decode_lit_direct(tile, tile_bases)?;
+                        last_lit.insert((tile, bytes)).1.as_slice()
+                    }
+                };
+                unpack_2bit_slice(packed, 0, offset..offset + count, out);
+            }
+            (base, position) = (base + count, position + count);
+        }
+        Ok(())
+    }
+
+    /// Reads and decodes literal tile `tile` without inserting into `DecodedCache`.
+    fn decode_lit_direct(&self, tile: usize, bases: u64) -> Result<Vec<u8>, IndexError> {
+        let range = self.literals.tile_range(tile);
+        let len = (range.end - range.start) as usize;
+        if len == 0 {
+            return Err(layout_wrong());
+        }
+        let mut mapped_res = None;
+        let models = &self.models;
+        let mapped = self
+            .source
+            .with_mapped(range.start, range.end - range.start, &mut |bytes| {
+                mapped_res = Some(
+                    decode_tile_models(bytes, bases as usize, models)
+                        .map(std::borrow::Cow::into_owned),
+                );
+            });
+        let packed = if mapped {
+            mapped_res.ok_or_else(layout_wrong)??
+        } else {
+            let mut buf = vec![0u8; len];
+            self.source.read_exact_at(range.start, &mut buf)?;
+            decode_tile_models(&buf, bases as usize, models)?.into_owned()
+        };
+        if packed.len() as u64 != bases.div_ceil(4) {
+            return Err(layout_wrong());
+        }
+        Ok(packed)
+    }
+
+    /// Decodes reference tile `t` through `DecodedCache` (used for compressed or unmapped tiles).
+    fn rep_tile_decoded(&self, t: usize) -> Result<Arc<[u8]>, IndexError> {
+        let block = Block::Rep(t);
+        if let Some(entry) = self.decoded.get().get(&(self.id, block))
+            && let Decoded::Tile(packed) = entry.value()
+        {
+            return Ok(packed.clone());
+        }
+        let decoded = self.decode(&[block])?;
+        match decoded.into_iter().next() {
+            Some(Decoded::Tile(packed)) => Ok(packed),
+            _ => Err(layout_wrong()),
+        }
+    }
+
     /// Borrows mapped `BLOCK_RAW` reference tile `t`, verifying its CRC-32 once.
     fn with_raw_rep(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
         let range = self.rep_at.get(tile);
         let bases = self.tile_bases(tile) as usize;
         self.with_raw_tile(range, bases, &self.verified_rep, tile, visit)
+    }
+
+    /// Borrows mapped `BLOCK_RAW` literal tile `t`, verifying its CRC-32 once.
+    fn with_raw_lit(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
+        let range = self.literals.tile_range(tile);
+        let bases = (self.literals.total_bases - tile as u64 * self.tile).min(self.tile) as usize;
+        self.with_raw_tile(range, bases, &self.verified_lit, tile, visit)
     }
 
     fn with_raw_tile(
