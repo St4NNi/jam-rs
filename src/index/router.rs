@@ -104,6 +104,8 @@ pub(crate) type PackedFeed<'a> = dyn FnMut(&mut ContigHasher<'_>) -> Result<(), 
 /// A visitor of one contig's place, length, and optional 2-bit feeder.
 pub(crate) type PackedVisit<'a> =
     dyn FnMut(usize, u64, &mut PackedFeed<'_>) -> Result<(), IndexError> + 'a;
+/// A visitor of pre-extracted contig router keys (contig index and deduplicated keys).
+pub(crate) type KeysVisit<'a> = dyn FnMut(usize, &[u64]) -> Result<(), IndexError> + 'a;
 
 /// The contigs and bases of a sample.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,6 +126,102 @@ pub(crate) trait Samples: Sync {
     fn with_packed(&self, sample: usize, visit: &mut PackedVisit<'_>) -> Result<bool, IndexError> {
         let _ = (sample, visit);
         Ok(false)
+    }
+    /// Supplies contig lengths and pre-extracted Pass-1 router keys (in any contig order);
+    /// returns `Ok(false)` to fall back to `with_packed` or `with_contigs`.
+    fn with_keys(
+        &self,
+        sample: usize,
+        lengths: &mut Vec<u32>,
+        visit: &mut KeysVisit<'_>,
+    ) -> Result<bool, IndexError> {
+        let _ = (sample, lengths, visit);
+        Ok(false)
+    }
+}
+
+/// Zero-allocation Pass-1 minimizer picker selecting containment-preserving router keys.
+pub(crate) struct RoutePick {
+    floor: usize,
+    cut: u64,
+    spare: [u64; LONG_FLOOR],
+    spare_max: u64,
+    last_pos: u64,
+    dry_min: u64,
+    dry_pos: u64,
+    has_dry: bool,
+}
+
+impl RoutePick {
+    /// Creates a picker for a contig of `length` bases under window width `w`, or `None` when
+    /// the contig lies outside `MIN_CONTIG..=MAX_CONTIG`.
+    #[inline]
+    pub(crate) fn new(length: u64, w: u16) -> Option<Self> {
+        if !(MIN_CONTIG..=MAX_CONTIG).contains(&length) {
+            return None;
+        }
+        let floor = if length < SHORT_CONTIG {
+            SHORT_FLOOR
+        } else {
+            LONG_FLOOR
+        };
+        let cut =
+            ((u128::from(w) + 1) * u128::from(u64::MAX) / 200).min(u128::from(u64::MAX)) as u64;
+        Some(Self {
+            floor,
+            cut,
+            spare: [u64::MAX; LONG_FLOOR],
+            spare_max: u64::MAX,
+            last_pos: 0,
+            dry_min: u64::MAX,
+            dry_pos: 0,
+            has_dry: false,
+        })
+    }
+
+    /// Consumes one Pass-1 canonical minimizer `(seed_hash, pos)` in ascending contig order.
+    #[inline]
+    pub(crate) fn push(&mut self, seed_hash: u64, pos: u64, out: &mut Vec<u64>) {
+        let key = mix(seed_hash);
+        if key <= self.cut {
+            out.push(key);
+            self.last_pos = pos;
+            self.has_dry = false;
+            return;
+        }
+        if key < self.spare_max {
+            self.spare_max = insert_spare(&mut self.spare, self.floor, key);
+        }
+        if !self.has_dry || key < self.dry_min {
+            (self.dry_min, self.dry_pos, self.has_dry) = (key, pos, true);
+        }
+        if pos.saturating_sub(self.last_pos) >= DRY_WINDOW as u64 {
+            out.push(self.dry_min);
+            self.last_pos = self.dry_pos;
+            self.has_dry = false;
+        }
+    }
+
+    /// Tops up short or dry contigs to `floor` keys and returns sorted, deduplicated keys.
+    #[inline]
+    pub(crate) fn finish(self, out: &mut Vec<u64>) {
+        out.sort_unstable();
+        out.dedup();
+        if out.len() < self.floor {
+            let before = out.len();
+            for &k in &self.spare[..self.floor] {
+                if k == u64::MAX || out.len() >= self.floor {
+                    break;
+                }
+                if !out[..before].contains(&k) {
+                    out.push(k);
+                }
+            }
+            if out.len() > before {
+                out.sort_unstable();
+                out.dedup();
+            }
+        }
     }
 }
 
@@ -626,54 +724,72 @@ fn sketch_samples(
             |(local, keys, ring, sort_scratch), sample| {
                 let start = starts[sample - first];
                 let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
-                let used_packed = samples.with_packed(sample, &mut |contig, length, feed| {
-                    lengths.push(u32::try_from(length).unwrap_or(u32::MAX));
-                    bases += length;
-                    if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
-                        let floor = if length < SHORT_CONTIG {
-                            SHORT_FLOOR
-                        } else {
-                            LONG_FLOOR
-                        };
-                        let mut hasher = ContigHasher::new(k, floor, keys, ring);
-                        feed(&mut hasher)?;
-                        hasher.finish();
+                let used_keys =
+                    samples.with_keys(sample, &mut lengths, &mut |contig, contig_keys| {
                         let ordinal = start + contig as u64;
-                        for &key in keys.iter() {
+                        for &key in contig_keys {
                             let b = (key as usize) & (BUCKETS - 1);
                             local[b].push([key, ordinal]);
                             if local[b].len() >= LOCAL_RECORDS {
                                 extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
                             }
                         }
-                        count += keys.len() as u64;
-                    }
-                    Ok(())
-                })?;
-                if !used_packed {
-                    samples.with_contigs(sample, &mut |contig, sequence| {
-                        lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
-                        let length = sequence.len() as u64;
-                        bases += length;
-                        if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
-                            let floor = if length < SHORT_CONTIG {
-                                SHORT_FLOOR
-                            } else {
-                                LONG_FLOOR
-                            };
-                            fill_keys(sequence, k, floor, keys, ring);
-                            let ordinal = start + contig as u64;
-                            for &key in keys.iter() {
-                                let b = (key as usize) & (BUCKETS - 1);
-                                local[b].push([key, ordinal]);
-                                if local[b].len() >= LOCAL_RECORDS {
-                                    extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
-                                }
-                            }
-                            count += keys.len() as u64;
-                        }
+                        count += contig_keys.len() as u64;
                         Ok(())
                     })?;
+                if used_keys {
+                    bases = lengths.iter().map(|&len| u64::from(len)).sum();
+                } else {
+                    let used_packed =
+                        samples.with_packed(sample, &mut |contig, length, feed| {
+                            lengths.push(u32::try_from(length).unwrap_or(u32::MAX));
+                            bases += length;
+                            if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
+                                let floor = if length < SHORT_CONTIG {
+                                    SHORT_FLOOR
+                                } else {
+                                    LONG_FLOOR
+                                };
+                                let mut hasher = ContigHasher::new(k, floor, keys, ring);
+                                feed(&mut hasher)?;
+                                hasher.finish();
+                                let ordinal = start + contig as u64;
+                                for &key in keys.iter() {
+                                    let b = (key as usize) & (BUCKETS - 1);
+                                    local[b].push([key, ordinal]);
+                                    if local[b].len() >= LOCAL_RECORDS {
+                                        extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
+                                    }
+                                }
+                                count += keys.len() as u64;
+                            }
+                            Ok(())
+                        })?;
+                    if !used_packed {
+                        samples.with_contigs(sample, &mut |contig, sequence| {
+                            lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
+                            let length = sequence.len() as u64;
+                            bases += length;
+                            if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
+                                let floor = if length < SHORT_CONTIG {
+                                    SHORT_FLOOR
+                                } else {
+                                    LONG_FLOOR
+                                };
+                                fill_keys(sequence, k, floor, keys, ring);
+                                let ordinal = start + contig as u64;
+                                for &key in keys.iter() {
+                                    let b = (key as usize) & (BUCKETS - 1);
+                                    local[b].push([key, ordinal]);
+                                    if local[b].len() >= LOCAL_RECORDS {
+                                        extend_unlocked(&buckets[b], &mut local[b], sort_scratch)?;
+                                    }
+                                }
+                                count += keys.len() as u64;
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
                 for (b, buf) in local.iter_mut().enumerate() {
                     if !buf.is_empty() {

@@ -27,8 +27,8 @@ use super::packed::{
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
-    ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, PackedVisit, RouteCounts, Routes, Samples,
-    owner, pack_group_lists, parts, route,
+    ContigVisit, Extent, KeysVisit, Owner, PACK_CAPS, PackCaps, PackedVisit, RouteCounts,
+    RoutePick, Routes, Samples, owner, pack_group_lists, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -180,6 +180,13 @@ pub fn build_shard(
         let similar = options.parameters.order == EntryOrder::Similarity;
         // Pass-1 pieces stay raw when clustering or slot packing will read and rewrite them.
         let compress_pass1 = !similar || (!options.singleton && inputs.len() <= 1);
+        // Extract contig router keys during Pass 1 for multi-contig similarity builds.
+        let route_keys = similar
+            && !options.singleton
+            && !options.sketch_only
+            && inputs.len() > 1
+            && options.parameters.scheme.w <= 128
+            && options.parameters.scheme.k <= 27;
         // A contig layout keeps positions in the records until the stored order is known.
         let positions = CONTIG_LAYOUT && similar && !options.singleton && !options.sketch_only;
         let widths = options.parameters.key_widths();
@@ -197,6 +204,7 @@ pub fn build_shard(
             spill: SeedSpill::create(temporary, widths, similar, positions)?,
             positions,
             compress_pass1,
+            route_keys,
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {
@@ -2015,6 +2023,62 @@ impl Samples for Pieces<'_> {
         self.read(sample, None, visit)
     }
 
+    fn with_keys(
+        &self,
+        sample: usize,
+        lengths: &mut Vec<u32>,
+        visit: &mut KeysVisit<'_>,
+    ) -> Result<bool, IndexError> {
+        let rpath = route_path(&self.paths[sample]);
+        let file = match std::fs::File::open(&rpath) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err).at(&rpath),
+        };
+        let (table, _, _) = self.table_info(sample)?;
+        lengths.clear();
+        lengths.reserve(table.contig_count());
+        for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
+            table.block_contigs(block, |_, range| {
+                let len = range.end - range.start;
+                lengths.push(u32::try_from(len).unwrap_or(u32::MAX));
+            })?;
+        }
+        let mut reader = std::io::BufReader::with_capacity(256 << 10, file);
+        let mut head = [0u8; 8];
+        let mut raw = Vec::new();
+        let mut keys = Vec::new();
+        loop {
+            match reader.read(&mut head).at(&rpath)? {
+                0 => break,
+                mut got => {
+                    while got < 8 {
+                        let n = reader.read(&mut head[got..]).at(&rpath)?;
+                        if n == 0 {
+                            return Err(IndexError::format("truncated route key header"));
+                        }
+                        got += n;
+                    }
+                }
+            }
+            let contig = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+            let count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+            raw.resize(count * 8, 0);
+            reader.read_exact(&mut raw).at(&rpath)?;
+            keys.clear();
+            keys.extend(
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|chunk| u64::from_le_bytes(*chunk)),
+            );
+            visit(contig, &keys)?;
+        }
+        drop(reader);
+        let _ = std::fs::remove_file(&rpath);
+        Ok(true)
+    }
+
     fn with_packed(&self, sample: usize, visit: &mut PackedVisit<'_>) -> Result<bool, IndexError> {
         let (table, frames_at, compressed) = self.table_info(sample)?;
         if compressed {
@@ -2383,6 +2447,7 @@ fn encode_members<'a>(
     };
     for piece in &paths {
         std::fs::remove_file(piece).at(piece)?;
+        let _ = std::fs::remove_file(route_path(piece));
     }
     Ok(record)
 }
@@ -2741,6 +2806,8 @@ struct Context<'a> {
     positions: bool,
     /// Whether Pass 1 writes compressed superblocks directly (true when Pass 1 is final).
     compress_pass1: bool,
+    /// Whether Pass 1 emits per-contig router keys alongside packed sequences.
+    route_keys: bool,
     /// Bases in batches handed to other threads and not seeded yet.
     waiting: AtomicU64,
 }
@@ -2943,12 +3010,68 @@ fn index_records(
     Ok(built)
 }
 
-/// Contigs of one entry not seeded yet: their bases one after another, and the start of each
-/// in the entry with its length.
+/// Sidecar path storing Pass-1 router keys next to a Pass-1 packed piece.
+fn route_path(piece: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from("r");
+    if let Some(stem) = piece.file_name() {
+        name.push(stem);
+    }
+    piece.with_file_name(name)
+}
+
+/// Shared buffered writer for one entry's Pass-1 router keys across handed-off batches.
+struct RouteSink {
+    path: PathBuf,
+    writer: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+}
+
+impl RouteSink {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            writer: Mutex::new(None),
+        }
+    }
+
+    fn write_buf(&self, bytes: &[u8]) -> Result<(), IndexError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut guard = lock(&self.writer);
+        if guard.is_none() {
+            let file = std::fs::File::create_new(&self.path).at(&self.path)?;
+            *guard = Some(std::io::BufWriter::with_capacity(256 << 10, file));
+        }
+        guard.as_mut().unwrap().write_all(bytes).at(&self.path)
+    }
+
+    fn finish_entry(&self, contigs: u64, tail: &[u8]) -> Result<(), IndexError> {
+        let mut guard = lock(&self.writer);
+        if contigs <= 1 {
+            let created = guard.take().is_some();
+            if created {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            return Ok(());
+        }
+        if guard.is_none() {
+            let file = std::fs::File::create_new(&self.path).at(&self.path)?;
+            *guard = Some(std::io::BufWriter::with_capacity(256 << 10, file));
+        }
+        let writer = guard.as_mut().unwrap();
+        if !tail.is_empty() {
+            writer.write_all(tail).at(&self.path)?;
+        }
+        writer.flush().at(&self.path)
+    }
+}
+
+/// Contigs of one entry not seeded yet: their bases one after another, and the contig index,
+/// base start and length of each.
 #[derive(Default)]
 struct Batch {
     bases: Vec<u8>,
-    contigs: Vec<(u64, usize)>,
+    contigs: Vec<(u32, u64, usize)>,
 }
 
 /// First spill error seen by a handed-off batch worker.
@@ -2962,6 +3085,8 @@ struct EntryBuilder<'a> {
     packed: PackedWriter,
     records: Vec<(u64, u32)>,
     batch: Batch,
+    route_sink: Option<Arc<RouteSink>>,
+    route_buf: Vec<u8>,
     /// Lengths of the contigs, for the N50 that ranks cluster leaders.
     lengths: Vec<u64>,
     /// Whether its records are bins although they would be positions: positions past 2^32
@@ -2971,12 +3096,18 @@ struct EntryBuilder<'a> {
 
 impl<'a> EntryBuilder<'a> {
     fn new(context: &'a Context<'a>, entry: usize) -> Self {
+        let route_sink = context.route_keys.then(|| {
+            let dir = context.packed.as_deref().unwrap_or(Path::new(""));
+            Arc::new(RouteSink::new(route_path(&dir.join(entry.to_string()))))
+        });
         Self {
             context,
             entry: entry as u32,
             packed: PackedWriter::new(),
             records: Vec::new(),
             batch: Batch::default(),
+            route_sink,
+            route_buf: Vec::new(),
             lengths: Vec::new(),
             coarse: false,
         }
@@ -3000,6 +3131,7 @@ impl<'a> EntryBuilder<'a> {
             ));
         }
         self.packed.add_contig(name, sequence)?;
+        let contig_idx = self.lengths.len() as u32;
         self.lengths.push(sequence.len() as u64);
         let bin_bits = self.context.parameters.bin_bits;
         if u32::try_from(self.packed.bases() >> bin_bits).is_err() {
@@ -3015,11 +3147,28 @@ impl<'a> EntryBuilder<'a> {
         }
         if start < SEED_BATCH {
             let shift = self.context.shift(self.coarse);
-            seed_contig(self.context, start, sequence, &mut self.records, shift);
+            let route_out = self
+                .route_sink
+                .is_some()
+                .then_some((contig_idx, &mut self.route_buf));
+            seed_contig(
+                self.context,
+                start,
+                sequence,
+                &mut self.records,
+                shift,
+                route_out,
+            );
+            if self.route_buf.len() >= 256 << 10
+                && let Some(sink) = &self.route_sink
+            {
+                sink.write_buf(&self.route_buf)?;
+                self.route_buf.clear();
+            }
             return Ok(None);
         }
         self.batch.bases.extend_from_slice(sequence);
-        self.batch.contigs.push((start, sequence.len()));
+        self.batch.contigs.push((contig_idx, start, sequence.len()));
         Ok((self.batch.bases.len() as u64 >= SEED_BATCH).then(|| std::mem::take(&mut self.batch)))
     }
 
@@ -3054,9 +3203,17 @@ impl<'a> EntryBuilder<'a> {
         }
         let (context, entry) = (self.context, self.spilled());
         let shift = context.shift(self.coarse);
+        let route_sink = self.route_sink.clone();
         scope.spawn(move |_| {
             let mut records = Vec::new();
-            seed_batch(context, &batch, &mut records, shift);
+            let mut route_buf = Vec::new();
+            let out = route_sink.is_some().then_some(&mut route_buf);
+            seed_batch(context, &batch, &mut records, shift, out);
+            if let Some(sink) = route_sink
+                && let Err(failure) = sink.write_buf(&route_buf)
+            {
+                lock(&error.0).get_or_insert(failure);
+            }
             if let Err(failure) = context.spill.push_entry(entry, &mut records) {
                 lock(&error.0).get_or_insert(failure);
             }
@@ -3068,7 +3225,8 @@ impl<'a> EntryBuilder<'a> {
     /// Seeds a batch on this thread.
     fn seed_batch(&mut self, batch: &Batch) {
         let shift = self.context.shift(self.coarse);
-        seed_batch(self.context, batch, &mut self.records, shift);
+        let out = self.route_sink.is_some().then_some(&mut self.route_buf);
+        seed_batch(self.context, batch, &mut self.records, shift, out);
     }
 
     /// Flushes any remaining seed records and writes the packed sequence of the entry.
@@ -3085,6 +3243,10 @@ impl<'a> EntryBuilder<'a> {
             self.packed.bases(),
             self.packed.shortest_contig(),
         );
+        if let Some(sink) = &self.route_sink {
+            sink.finish_entry(contigs, &self.route_buf)?;
+            self.route_buf = Vec::new();
+        }
         let sequence = match (&self.context.slabs, &self.context.packed) {
             (Some(slabs), _) => Some(slabs.write_packed(
                 self.entry as usize,
@@ -3117,11 +3279,18 @@ impl<'a> EntryBuilder<'a> {
 }
 
 /// Adds the seed records of the contigs of a batch, their positions shifted by `shift`.
-fn seed_batch(context: &Context<'_>, batch: &Batch, records: &mut Vec<(u64, u32)>, shift: u32) {
+fn seed_batch(
+    context: &Context<'_>,
+    batch: &Batch,
+    records: &mut Vec<(u64, u32)>,
+    shift: u32,
+    mut route_buf: Option<&mut Vec<u8>>,
+) {
     let mut at = 0;
-    for &(start, length) in &batch.contigs {
+    for &(contig_idx, start, length) in &batch.contigs {
         let sequence = &batch.bases[at..at + length];
-        seed_contig(context, start, sequence, records, shift);
+        let route_out = route_buf.as_deref_mut().map(|buf| (contig_idx, buf));
+        seed_contig(context, start, sequence, records, shift, route_out);
         at += length;
     }
 }
@@ -3129,7 +3298,7 @@ fn seed_batch(context: &Context<'_>, batch: &Batch, records: &mut Vec<(u64, u32)
 // A build owns its Rayon pool. File, record and handed-off batches use the same
 // scheme, and no scanner borrow spans a Rayon scheduling point.
 thread_local! {
-    static SCANNER: RefCell<Option<(SeedScheme, SeedScratch)>> = const { RefCell::new(None) };
+    static SCANNER: RefCell<Option<(SeedScheme, SeedScratch, Vec<u64>)>> = const { RefCell::new(None) };
 }
 
 /// Adds the seed records of a contig that starts at `start` in the entry: its seed positions in
@@ -3140,11 +3309,33 @@ fn seed_contig(
     sequence: &[u8],
     records: &mut Vec<(u64, u32)>,
     shift: u32,
+    route_out: Option<(u32, &mut Vec<u8>)>,
 ) {
     SCANNER.with_borrow_mut(|slot| {
         let scheme = context.parameters.scheme;
-        let (cached, scratch) = slot.get_or_insert_with(|| (scheme, SeedScratch::new(scheme)));
+        let (cached, scratch, route_keys) =
+            slot.get_or_insert_with(|| (scheme, SeedScratch::new(scheme), Vec::new()));
         debug_assert_eq!(*cached, scheme);
+        if let Some((contig_idx, out_buf)) = route_out
+            && let Some(mut pick) = RoutePick::new(sequence.len() as u64, scheme.w)
+        {
+            route_keys.clear();
+            context.seeder.seeds_into(sequence, scratch, |seed| {
+                let location = ((start + seed.position) >> shift) as u32;
+                records.push((seed.hash, location));
+                pick.push(seed.hash, seed.position, route_keys);
+            });
+            pick.finish(route_keys);
+            if !route_keys.is_empty() {
+                out_buf.reserve(8 + route_keys.len() * 8);
+                out_buf.extend_from_slice(&contig_idx.to_le_bytes());
+                out_buf.extend_from_slice(&(route_keys.len() as u32).to_le_bytes());
+                for &key in route_keys.iter() {
+                    out_buf.extend_from_slice(&key.to_le_bytes());
+                }
+            }
+            return;
+        }
         context.seeder.seeds_into(sequence, scratch, |seed| {
             let location = ((start + seed.position) >> shift) as u32;
             records.push((seed.hash, location));
