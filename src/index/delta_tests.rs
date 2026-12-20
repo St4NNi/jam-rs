@@ -3573,3 +3573,210 @@ fn certified_tiles_sound() {
         assert!(pack.cached_slice(Block::Slice(t, 0)).is_none());
     }
 }
+
+/// `encode_slots_with` honors shared `stash_left` budgets (including zero/tiny budgets triggering
+/// refund + Pass B fallback) and `leader_count` while reconstructing every slot identically.
+#[test]
+fn slots_with_budget() {
+    let mut random = rng(0x51a5_0001);
+    let unit = random_bases(&mut random, 1_000);
+    let rep = [&unit[..], &unit[..], &random_bases(&mut random, 2_000)].concat();
+    let mut slots: Vec<Vec<u8>> = Vec::new();
+    for i in 0..24 {
+        if i % 3 == 0 {
+            slots.push(random_bases(&mut random, 900));
+        } else {
+            let mut copy = unit.clone();
+            substitute(&mut copy, 0.01, &mut random);
+            slots.push(copy);
+        }
+    }
+    let refs: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions {
+        repeat_rescue: true,
+        min_novel: 600,
+        ..DeltaOptions::default()
+    };
+    for (budget, leaders) in [(0usize, 0usize), (1_200, 4), (1 << 20, 8)] {
+        let stash = AtomicUsize::new(budget);
+        let encoded = encode_slots_with(
+            &rep,
+            refs.as_slice(),
+            &dense_seeder(),
+            &options,
+            Some(&stash),
+            leaders,
+        )
+        .unwrap();
+        let pack = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+        pack.verify_slices().unwrap();
+        let mut out = Vec::new();
+        for (slot, expected) in std::iter::once(&rep).chain(&slots).enumerate() {
+            pack.read_slot(slot, 0..expected.len() as u64, &mut out)
+                .unwrap();
+            assert_eq!(
+                out, *expected,
+                "budget={budget} leaders={leaders} slot={slot}"
+            );
+        }
+    }
+}
+
+/// Zero-alloc `segment_gain` matches `rescue_gain(&cut_segment(...))` bit-for-bit across forward
+/// and reverse segments with SNPs, insertions, tile-straddling deletions, and multi-tile fanout.
+#[test]
+fn segment_gain_parity() {
+    let mut random = rng(0x9a1a_5e90);
+    let rep_bases = random_bases(&mut random, 20_000);
+    let rep_c = [(&b"r"[..], &rep_bases[..])];
+    let reference = Reference::new(&rep_c, &dense_seeder(), true).unwrap();
+    let tile = 4_096u64;
+    for case in 0..80 {
+        let reverse = case % 2 == 1;
+        let oriented = reference.strand(reverse);
+        let rep_start = random.random_range(0..8_000u64);
+        let rep_len = random.random_range(1_200..9_000u64);
+        let rep_end = (rep_start + rep_len).min(oriented.len() as u64);
+        let mem_start = random.random_range(0..500u64);
+        let covered = random.random_range(0..=mem_start);
+        let mut changes = Vec::new();
+        let mut codes = vec![0u8; mem_start as usize];
+        let mut pos = rep_start;
+        while pos < rep_end {
+            let step = random.random_range(8..180u64).min(rep_end - pos);
+            codes.extend_from_slice(&oriented[pos as usize..(pos + step) as usize]);
+            pos += step;
+            if pos >= rep_end {
+                break;
+            }
+            match random.random_range(0..6) {
+                0..=2 => {
+                    let xor = random.random_range(1..=3u8);
+                    let alt = oriented[pos as usize] ^ xor;
+                    changes.push(Change {
+                        at: pos,
+                        kind: ChangeKind::Snp(alt),
+                    });
+                    codes.push(alt);
+                    pos += 1;
+                }
+                3 => {
+                    let del = random.random_range(1..=200u64).min(rep_end - pos);
+                    changes.push(Change {
+                        at: pos,
+                        kind: ChangeKind::Del(del),
+                    });
+                    pos += del;
+                }
+                _ => {
+                    let ins_len = random.random_range(1..=20usize);
+                    let ins: Vec<u8> = (0..ins_len).map(|_| random.random_range(0..4u8)).collect();
+                    codes.extend_from_slice(&ins);
+                    changes.push(Change {
+                        at: pos,
+                        kind: ChangeKind::Ins(ins),
+                    });
+                }
+            }
+        }
+        let seg = Segment {
+            member: mem_start..codes.len() as u64,
+            rep: rep_start..rep_end,
+            reverse,
+            changes,
+        };
+        let mut tiles = vec![0u64, 2];
+        tiles.sort_unstable();
+        let fast = segment_gain(&reference, &seg, covered, &tiles, tile, MIN_SLOT_PIECE);
+        let cut = cut_segment(&reference, seg, tile, MIN_SLOT_PIECE, &codes);
+        let ref_gain = rescue_gain(&cut, covered, &tiles, tile);
+        assert_eq!(fast, ref_gain, "case={case} reverse={reverse}");
+    }
+}
+
+/// 8-byte `u64` word-wise `extend_left`, `extend_right`, `match_prefix`, and `match_suffix` match
+/// byte-by-byte reference implementations across all alignments, mismatch rates, and X-drop cutoffs.
+#[test]
+fn word_extend_parity() {
+    let mut random = rng(0xe17e_8008);
+    let naive_right = |ori: &[u8], codes: &[u8], member: u64, rep: u64| {
+        let reach = (codes.len() as u64 - member).min(ori.len() as u64 - rep);
+        let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
+        let mut changes = Vec::new();
+        for step in 0..reach {
+            let (m, r) = ((member + step) as usize, (rep + step) as usize);
+            if codes[m] == ori[r] {
+                score += 1;
+            } else {
+                score -= MISMATCH;
+                changes.push(Change {
+                    at: r as u64,
+                    kind: ChangeKind::Snp(codes[m]),
+                });
+            }
+            if score > best {
+                (best, taken) = (score, step + 1);
+            } else if score < best - X_DROP {
+                break;
+            }
+        }
+        let end = rep + taken;
+        changes.retain(|c| c.at < end);
+        (member + taken, end, changes)
+    };
+    let naive_left = |ori: &[u8], codes: &[u8], member: u64, rep: u64, floor: u64| {
+        let reach = (member - floor).min(rep);
+        let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
+        let mut seen = Vec::new();
+        for step in 1..=reach {
+            let (m, r) = ((member - step) as usize, (rep - step) as usize);
+            if codes[m] == ori[r] {
+                score += 1;
+            } else {
+                score -= MISMATCH;
+                seen.push(Change {
+                    at: r as u64,
+                    kind: ChangeKind::Snp(codes[m]),
+                });
+            }
+            if score > best {
+                (best, taken) = (score, step);
+            } else if score < best - X_DROP {
+                break;
+            }
+        }
+        seen.retain(|c| c.at >= rep - taken);
+        seen.reverse();
+        (taken, seen)
+    };
+    for case in 0..100 {
+        let len = random.random_range(1..160usize);
+        let ori: Vec<u8> = (0..len).map(|_| random.random_range(0..4u8)).collect();
+        let mut codes = ori.clone();
+        let p = [0.0, 0.02, 0.12, 0.35, 0.8][case % 5];
+        for c in &mut codes {
+            if random.random_bool(p) {
+                *c ^= random.random_range(1..=3u8);
+            }
+        }
+        let m_off = random.random_range(0..=len as u64);
+        let r_off = random.random_range(0..=len as u64);
+        let floor = random.random_range(0..=m_off);
+        let mut got_r = Vec::new();
+        let (gm, gr) = extend_right(&ori, &codes, m_off, r_off, &mut got_r);
+        let (em, er, exp_r) = naive_right(&ori, &codes, m_off, r_off);
+        assert_eq!((gm, gr, got_r), (em, er, exp_r), "right case={case}");
+        let (gl, got_l) = extend_left(&ori, &codes, m_off, r_off, floor);
+        let (el, exp_l) = naive_left(&ori, &codes, m_off, r_off, floor);
+        assert_eq!((gl, got_l), (el, exp_l), "left case={case}");
+        let mp = match_prefix(&codes, &ori);
+        let ep = codes.iter().zip(&ori).take_while(|(a, b)| a == b).count();
+        assert_eq!(mp, ep, "prefix case={case}");
+        let lim = random.random_range(0..=len);
+        let ms = match_suffix(&codes, &ori, lim);
+        let es = (0..lim)
+            .take_while(|&i| codes[len - 1 - i] == ori[len - 1 - i])
+            .count();
+        assert_eq!(ms, es, "suffix case={case}");
+    }
+}
