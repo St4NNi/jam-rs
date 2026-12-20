@@ -1235,9 +1235,10 @@ impl<'a> Searcher<'a> {
             && !self.shard.is_remote()
             && sketch.candidates.len() >= 2;
         let memory = config.align.memory_budget;
+        let has_packs = !self.shard.manifest().clusters.is_empty();
         let reuse = match length >= self.reuse_from {
             true => shared.then(|| ExactReuse::for_search(memory)),
-            false => (shared && self.selective).then(|| ExactReuse::selective(memory)),
+            false => (shared && self.selective && has_packs).then(|| ExactReuse::selective(memory)),
         };
         let deferred = Mutex::new(Vec::new());
         let request = &Request {

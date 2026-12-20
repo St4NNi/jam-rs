@@ -11,10 +11,10 @@ use hashbrown::HashTable;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
-/// Shard count for `ExactReuse` tables, keeping concurrent threads off the same lock.
-const SHARDS: usize = 64;
+/// Shard count for `ExactReuse` tables: enough for 8+ cores without per-query bloat.
+const SHARDS: usize = 16;
 
 /// Maps a 64-bit hash to a shard using upper bits disjoint from hashbrown bucket and H2 bits.
 fn shard_of(hash: u64) -> usize {
@@ -193,22 +193,22 @@ type ClassMap = crate::FastMap<u64, Vec<Class>>;
 /// a class: every claim compares the input itself. Only closed contigs, which neither grew a
 /// window nor failed, are kept, as their alignment examined nothing beyond the input.
 pub(crate) struct ExactReuse {
-    /// Sharded class tables; lock order is strictly `classes` before `copies`.
-    classes: Box<[RwLock<ClassMap>]>,
-    /// Sharded copy-key tables: equal keys hold equal bases, finding a class without reading.
-    copies: Box<[RwLock<HashTable<Learned>>]>,
+    /// Lazily initialized sharded class tables; lock order is strictly `classes` before `copies`.
+    classes: OnceLock<Box<[RwLock<ClassMap>]>>,
+    /// Lazily initialized copy-key tables: equal keys hold equal bases without reading.
+    copies: OnceLock<Box<[RwLock<HashTable<Learned>>]>>,
     /// Whether any copy key has been learned into `copies`, skipping lock probes when empty.
     has_copies: AtomicBool,
-    /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
-    empties: Box<[RwLock<HashTable<EmptyEntry>>]>,
+    /// Lazily initialized negative cache: copied reference spans proven empty with anchor counts.
+    empties: OnceLock<Box<[RwLock<HashTable<EmptyEntry>>]>>,
     /// Whether any span has been cached in `empties`, skipping lock probes when empty.
     has_empties: AtomicBool,
-    /// Sharded reference-tile anchor indices for O(log H) single-tile empty proofs.
-    tiles: Box<[RwLock<HashTable<TileEntry>>]>,
+    /// Lazily initialized reference-tile anchor indices for O(log H) single-tile empty proofs.
+    tiles: OnceLock<Box<[RwLock<HashTable<TileEntry>>]>>,
     /// Whether any tile index has been cached in `tiles`, skipping lock probes when empty.
     has_tiles: AtomicBool,
-    /// Fixed-size lock-free miss counter sketch gating full-tile scans to genuinely hot tiles.
-    tile_touches: Box<[AtomicU8; TILE_SKETCH]>,
+    /// Lazily allocated 8 KiB lock-free miss counter sketch gating full-tile scans to hot tiles.
+    tile_touches: OnceLock<Box<[AtomicU8; TILE_SKETCH]>>,
     /// Byte cap for `tiles`, accounted inside `held <= budget`.
     tile_budget: usize,
     /// Bytes currently held by `tiles`.
@@ -265,6 +265,9 @@ const MAX_TILE_BYTES: usize = 16 << 20;
 const TILE_SKETCH: usize = 8_192;
 /// Miss count required before scanning and caching all 32 KiB of `Rep(t)` into `TileAnchors`.
 const TILE_HOT_THRESHOLD: u8 = 4;
+/// Tight reuse caps for concurrent query groups (`memory == 0`) to bound aggregate RSS.
+const GROUP_BUDGET: usize = 4 << 20;
+const GROUP_SELECTIVE: usize = 2 << 20;
 
 /// How often claims led, hit a done class, found a class being aligned, or went their own way
 /// as the budget was spent.
@@ -287,21 +290,17 @@ impl ReuseCounts {
 }
 
 impl ExactReuse {
-    /// Reuse within `budget` bytes of kept inputs and fragments.
+    /// Reuse within `budget` bytes of kept inputs and fragments. Tables allocate on first use.
     pub(crate) fn new(budget: usize) -> Self {
-        let touches: Box<[AtomicU8]> = (0..TILE_SKETCH).map(|_| AtomicU8::new(0)).collect();
-        let tile_touches: Box<[AtomicU8; TILE_SKETCH]> = touches
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("fixed tile sketch size"));
         Self {
-            classes: (0..SHARDS).map(|_| RwLock::default()).collect(),
-            copies: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            classes: OnceLock::new(),
+            copies: OnceLock::new(),
             has_copies: AtomicBool::new(false),
-            empties: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            empties: OnceLock::new(),
             has_empties: AtomicBool::new(false),
-            tiles: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            tiles: OnceLock::new(),
             has_tiles: AtomicBool::new(false),
-            tile_touches,
+            tile_touches: OnceLock::new(),
             tile_budget: (budget / 4).min(MAX_TILE_BYTES),
             tile_held: AtomicUsize::new(0),
             budget,
@@ -311,15 +310,52 @@ impl ExactReuse {
         }
     }
 
+    fn classes_shards(&self) -> &[RwLock<ClassMap>] {
+        self.classes
+            .get_or_init(|| (0..SHARDS).map(|_| RwLock::default()).collect())
+    }
+
+    fn copies_shards(&self) -> &[RwLock<HashTable<Learned>>] {
+        self.copies
+            .get_or_init(|| (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect())
+    }
+
+    fn empties_shards(&self) -> &[RwLock<HashTable<EmptyEntry>>] {
+        self.empties
+            .get_or_init(|| (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect())
+    }
+
+    fn tiles_shards(&self) -> &[RwLock<HashTable<TileEntry>>] {
+        self.tiles
+            .get_or_init(|| (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect())
+    }
+
+    fn touch_sketch(&self) -> &[AtomicU8; TILE_SKETCH] {
+        self.tile_touches.get_or_init(|| {
+            let touches: Box<[AtomicU8]> = (0..TILE_SKETCH).map(|_| AtomicU8::new(0)).collect();
+            touches
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed tile sketch size"))
+        })
+    }
+
     /// The reuse of a search with a stage 3 memory budget of `memory` bytes.
     pub(crate) fn for_search(memory: u64) -> Self {
-        let budget = (memory / 16).clamp(16 << 20, 256 << 20);
+        let budget = if memory == 0 {
+            GROUP_BUDGET as u64
+        } else {
+            (memory / 16).clamp(16 << 20, 256 << 20)
+        };
         Self::new(usize::try_from(budget).unwrap_or(256 << 20))
     }
 
     /// As `for_search`, where short queries stay within a tighter reuse cap (<= 64 MiB).
     pub(crate) fn selective(memory: u64) -> Self {
-        let budget = (memory / 32).clamp(16 << 20, 64 << 20);
+        let budget = if memory == 0 {
+            GROUP_SELECTIVE as u64
+        } else {
+            (memory / 32).clamp(16 << 20, 64 << 20)
+        };
         Self {
             selective: true,
             ..Self::new(usize::try_from(budget).unwrap_or(64 << 20))
@@ -339,22 +375,30 @@ impl ExactReuse {
 
     #[cfg(test)]
     fn classes_len(&self) -> usize {
-        self.classes.iter().map(|s| read_lock(s).len()).sum()
+        self.classes
+            .get()
+            .map_or(0, |s| s.iter().map(|l| read_lock(l).len()).sum())
     }
 
     #[cfg(test)]
     fn copies_len(&self) -> usize {
-        self.copies.iter().map(|s| read_lock(s).len()).sum()
+        self.copies
+            .get()
+            .map_or(0, |s| s.iter().map(|l| read_lock(l).len()).sum())
     }
 
     #[cfg(test)]
     fn empties_len(&self) -> usize {
-        self.empties.iter().map(|s| read_lock(s).len()).sum()
+        self.empties
+            .get()
+            .map_or(0, |s| s.iter().map(|l| read_lock(l).len()).sum())
     }
 
     #[cfg(test)]
     fn tiles_len(&self) -> usize {
-        self.tiles.iter().map(|s| read_lock(s).len()).sum()
+        self.tiles
+            .get()
+            .map_or(0, |s| s.iter().map(|l| read_lock(l).len()).sum())
     }
 
     pub(crate) fn counts(&self) -> ReuseCounts {
@@ -410,42 +454,53 @@ impl ExactReuse {
     /// Lets go of every class, copy key and empty proof so their memory goes before a retry
     /// raises its limits; counts stay. Leads and claims still held find no class later.
     pub(crate) fn release(&self) {
-        for shard in &self.classes {
-            let released = std::mem::take(&mut *write_lock(shard));
-            let freed: usize = released
-                .into_values()
-                .flatten()
-                .map(|class| {
-                    class_bytes(&class.input) + class.done.as_ref().map_or(0, |done| done.bytes())
-                })
-                .sum();
-            self.free(freed);
-        }
-        for shard in &self.copies {
-            let copies = std::mem::take(&mut *write_lock(shard));
-            let freed: usize = copies.into_iter().map(|item| item.copy.bytes()).sum();
-            self.free(freed);
-        }
-        self.has_copies.store(false, Ordering::Relaxed);
-        for shard in &self.empties {
-            let empties = std::mem::take(&mut *write_lock(shard));
-            self.free(empties.len() * EMPTY_BYTES);
-        }
-        self.has_empties.store(false, Ordering::Relaxed);
-        for shard in &self.tiles {
-            let tiles = std::mem::take(&mut *write_lock(shard));
-            let freed: usize = tiles
-                .into_iter()
-                .map(|entry| TILE_OVERHEAD + entry.anchors.bytes())
-                .sum();
-            if freed > 0 {
-                self.tile_held.fetch_sub(freed, Ordering::Relaxed);
+        if let Some(shards) = self.classes.get() {
+            for shard in shards {
+                let released = std::mem::take(&mut *write_lock(shard));
+                let freed: usize = released
+                    .into_values()
+                    .flatten()
+                    .map(|class| {
+                        class_bytes(&class.input)
+                            + class.done.as_ref().map_or(0, |done| done.bytes())
+                    })
+                    .sum();
                 self.free(freed);
             }
         }
+        if let Some(shards) = self.copies.get() {
+            for shard in shards {
+                let copies = std::mem::take(&mut *write_lock(shard));
+                let freed: usize = copies.into_iter().map(|item| item.copy.bytes()).sum();
+                self.free(freed);
+            }
+        }
+        self.has_copies.store(false, Ordering::Relaxed);
+        if let Some(shards) = self.empties.get() {
+            for shard in shards {
+                let empties = std::mem::take(&mut *write_lock(shard));
+                self.free(empties.len() * EMPTY_BYTES);
+            }
+        }
+        self.has_empties.store(false, Ordering::Relaxed);
+        if let Some(shards) = self.tiles.get() {
+            for shard in shards {
+                let tiles = std::mem::take(&mut *write_lock(shard));
+                let freed: usize = tiles
+                    .into_iter()
+                    .map(|entry| TILE_OVERHEAD + entry.anchors.bytes())
+                    .sum();
+                if freed > 0 {
+                    self.tile_held.fetch_sub(freed, Ordering::Relaxed);
+                    self.free(freed);
+                }
+            }
+        }
         self.has_tiles.store(false, Ordering::Relaxed);
-        for slot in self.tile_touches.iter() {
-            slot.store(0, Ordering::Relaxed);
+        if let Some(touches) = self.tile_touches.get() {
+            for slot in touches.iter() {
+                slot.store(0, Ordering::Relaxed);
+            }
         }
     }
 
@@ -463,11 +518,13 @@ impl ExactReuse {
         load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
     ) -> Option<usize> {
         let hash = hash_of(&(cluster, tile));
-        let shard = &self.tiles[shard_of(hash)];
+        let shard_idx = shard_of(hash);
         let has_low = query.low.is_some();
         let (dense, examined) = (config.max_dense_bytes, config.max_examined);
-        if self.has_tiles.load(Ordering::Acquire) {
-            let table = read_lock(shard);
+        if self.has_tiles.load(Ordering::Acquire)
+            && let Some(shards) = self.tiles.get()
+        {
+            let table = read_lock(&shards[shard_idx]);
             if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
                 return entry.anchors.prove_empty(
                     &query.table,
@@ -483,7 +540,7 @@ impl ExactReuse {
             return None;
         }
         // Only decode and scan all 32 KiB of Rep(t) once repeated misses prove the tile hot.
-        let slot = &self.tile_touches[(hash as usize) & (TILE_SKETCH - 1)];
+        let slot = &self.touch_sketch()[(hash as usize) & (TILE_SKETCH - 1)];
         let seen = slot.load(Ordering::Relaxed);
         let touches = if seen >= TILE_HOT_THRESHOLD {
             seen
@@ -502,7 +559,7 @@ impl ExactReuse {
         let anchors = TileAnchors::build(&query.table, query.low.as_ref(), &packed, tile_bases)?;
         let proved = anchors.prove_empty(&query.table, has_low, range, reverse, dense, examined);
         let bytes = TILE_OVERHEAD + anchors.bytes();
-        let mut table = write_lock(shard);
+        let mut table = write_lock(&self.tiles_shards()[shard_idx]);
         if table
             .find(hash, |e| e.cluster == cluster && e.tile == tile)
             .is_none()
@@ -525,8 +582,9 @@ impl ExactReuse {
         if !self.has_empties.load(Ordering::Acquire) {
             return None;
         }
+        let shards = self.empties.get()?;
         let hash = hash_of(&span);
-        let table = read_lock(&self.empties[shard_of(hash)]);
+        let table = read_lock(&shards[shard_of(hash)]);
         table
             .find(hash, |entry| entry.span == span)
             .map(|entry| entry.anchors)
@@ -535,7 +593,7 @@ impl ExactReuse {
     /// Records that a copied cluster span is empty with `anchors` anchors, within budget.
     pub(super) fn cache_empty(&self, span: CopySpan, anchors: usize) -> bool {
         let hash = hash_of(&span);
-        let shard = &self.empties[shard_of(hash)];
+        let shard = &self.empties_shards()[shard_of(hash)];
         if self.has_empties.load(Ordering::Acquire)
             && read_lock(shard)
                 .find(hash, |entry| entry.span == span)
@@ -571,8 +629,9 @@ impl ExactReuse {
         if !self.has_copies.load(Ordering::Relaxed) {
             return None;
         }
+        let shards = self.copies.get()?;
         let hash = hash_of(copy);
-        let copies = read_lock(&self.copies[shard_of(hash)]);
+        let copies = read_lock(&shards[shard_of(hash)]);
         let learned = copies.find(hash, |learned| learned.copy == *copy)?;
         Some((learned.key, learned.input.upgrade()?))
     }
@@ -622,7 +681,7 @@ impl ExactReuse {
     /// and the key fits the budget. Lock order is always `classes` shard then `copies` shard.
     fn learn(&self, copy: CopyInput, key: u64, input: &Arc<ContigInput>) {
         let hash = hash_of(&copy);
-        let copy_shard = &self.copies[shard_of(hash)];
+        let copy_shard = &self.copies_shards()[shard_of(hash)];
         if self.has_copies.load(Ordering::Relaxed)
             && read_lock(copy_shard)
                 .find(hash, |learned| learned.copy == copy)
@@ -631,7 +690,7 @@ impl ExactReuse {
             return;
         }
         let bytes = copy.bytes();
-        let mut classes = write_lock(&self.classes[shard_of(key)]);
+        let mut classes = write_lock(&self.classes_shards()[shard_of(key)]);
         let list = classes.get_mut(&key);
         let Some(class) =
             list.and_then(|list| (list.iter_mut()).find(|class| Arc::ptr_eq(&class.input, input)))
@@ -690,7 +749,7 @@ impl ExactReuse {
         key: u64,
         input: Arc<ContigInput>,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
-        let shard = &self.classes[shard_of(key)];
+        let shard = &self.classes_shards()[shard_of(key)];
         {
             let classes = read_lock(shard);
             if let Some(list) = classes.get(&key) {
@@ -714,7 +773,7 @@ impl ExactReuse {
     /// Claims the class of `input` with hash `key`, avoiding `Arc` allocation on hits and running
     /// multi-KB base comparisons outside the shard lock.
     fn claim_owned(&self, key: u64, input: ContigInput) -> (Claim<'_>, Option<Arc<ContigInput>>) {
-        let shard = &self.classes[shard_of(key)];
+        let shard = &self.classes_shards()[shard_of(key)];
         let tiny = input.copied.is_some();
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
         let mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)> = Vec::new();
@@ -762,7 +821,7 @@ impl ExactReuse {
         key: u64,
         input: Arc<ContigInput>,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
-        let shard = &self.classes[shard_of(key)];
+        let shard = &self.classes_shards()[shard_of(key)];
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
         let mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)> = Vec::new();
         {
@@ -799,7 +858,7 @@ impl ExactReuse {
         mut checked: Vec<Arc<ContigInput>>,
         mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)>,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
-        let shard = &self.classes[shard_of(key)];
+        let shard = &self.classes_shards()[shard_of(key)];
         loop {
             {
                 let mut classes = write_lock(shard);
@@ -860,8 +919,11 @@ impl ExactReuse {
     /// Removes the class of a lead that gave no result with its copy keys, so a later contig can
     /// lead it. Drops the class shard lock before pruning copy shards to keep lock depth 1.
     fn forget(&self, key: u64, input: &Arc<ContigInput>) {
+        let Some(class_shards) = self.classes.get() else {
+            return;
+        };
         let removed_copies = {
-            let mut classes = write_lock(&self.classes[shard_of(key)]);
+            let mut classes = write_lock(&class_shards[shard_of(key)]);
             let Some(list) = classes.get_mut(&key) else {
                 return;
             };
@@ -878,13 +940,15 @@ impl ExactReuse {
             class.copies
         };
         let mut freed = class_bytes(input);
-        for hash in removed_copies {
-            let mut copies = write_lock(&self.copies[shard_of(hash)]);
-            let found = copies.find_entry(hash, |learned| {
-                learned.key == key && std::ptr::eq(learned.input.as_ptr(), Arc::as_ptr(input))
-            });
-            if let Ok(found) = found {
-                freed += found.remove().0.copy.bytes();
+        if let Some(copy_shards) = self.copies.get() {
+            for hash in removed_copies {
+                let mut copies = write_lock(&copy_shards[shard_of(hash)]);
+                let found = copies.find_entry(hash, |learned| {
+                    learned.key == key && std::ptr::eq(learned.input.as_ptr(), Arc::as_ptr(input))
+                });
+                if let Ok(found) = found {
+                    freed += found.remove().0.copy.bytes();
+                }
             }
         }
         self.free(freed);
@@ -980,7 +1044,7 @@ impl Lead<'_> {
             } else {
                 reuse.budget
             };
-        let mut classes = write_lock(&reuse.classes[shard_of(self.key)]);
+        let mut classes = write_lock(&reuse.classes_shards()[shard_of(self.key)]);
         let list = classes.get_mut(&self.key);
         let class = list.and_then(|list| {
             (list.iter_mut()).find(|class| Arc::ptr_eq(&class.input, &self.input))
@@ -1396,5 +1460,36 @@ mod tests {
             (reuse.classes_len(), reuse.copies_len(), reuse.held_bytes()),
             (0, 0, 0)
         );
+    }
+
+    /// Group-mode reuse (`memory == 0`) uses tight caps and lazy shard tables allocate nothing
+    /// until first use.
+    #[test]
+    fn group_budget_lazy() {
+        let group = ExactReuse::for_search(0);
+        let group_sel = ExactReuse::selective(0);
+        assert_eq!(group.budget, GROUP_BUDGET);
+        assert_eq!(group_sel.budget, GROUP_SELECTIVE);
+        assert!(group.tile_budget <= GROUP_BUDGET / 4);
+        assert!(group_sel.tile_budget <= GROUP_SELECTIVE / 4);
+        assert_eq!(ExactReuse::for_search(16 << 30).budget, 256 << 20);
+        assert_eq!(ExactReuse::selective(16 << 30).budget, 64 << 20);
+        // Empty probes and release never allocate shard tables or the 8 KiB touch sketch.
+        assert_eq!(
+            group.empty_anchors(CopySpan {
+                cluster: 0,
+                reverse: false,
+                start: 0,
+                end: 100
+            }),
+            None
+        );
+        assert!(!group.knows(&copy(1)));
+        group.release();
+        assert!(group.classes.get().is_none());
+        assert!(group.copies.get().is_none());
+        assert!(group.empties.get().is_none());
+        assert!(group.tiles.get().is_none());
+        assert!(group.tile_touches.get().is_none());
     }
 }
