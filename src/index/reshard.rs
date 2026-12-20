@@ -1603,7 +1603,49 @@ struct PreparedPart {
     clusters: Vec<ClusterRecord>,
 }
 
-/// Resolves output entry/cluster metadata and optionally copies packed sequences for one part.
+/// Deferred `.jamseq` copy work planned by `plan_part` so `write_shard` can overlap disk I/O
+/// with the CPU-bound sketch and locator merge passes.
+struct SeqCopyJob {
+    path: PathBuf,
+    name: String,
+    pieces: Vec<Piece<PieceOrigin>>,
+    places: Vec<super::sequence_file::Place>,
+    any_s3: bool,
+}
+
+impl SeqCopyJob {
+    fn run(
+        self,
+        shards: &[InputShard],
+        gate: &Arc<PrefetchGate>,
+    ) -> Result<Vec<FileRecord>, IndexError> {
+        if self.any_s3 {
+            return write_sequence_file_from_sources(
+                &self.path,
+                &self.name,
+                shards,
+                &self.pieces,
+                &self.places,
+                gate,
+            );
+        }
+        let local_pieces: Vec<Piece> = self
+            .pieces
+            .into_iter()
+            .map(|piece| match piece.path {
+                PieceOrigin::Local(path) => Piece {
+                    path,
+                    meta: piece.meta,
+                    bases: piece.bases,
+                },
+                PieceOrigin::S3 { .. } => unreachable!(),
+            })
+            .collect();
+        write_sequence_files(&[self.path], &[self.name], &local_pieces, &self.places, false)
+    }
+}
+
+/// Resolves output entry/cluster metadata and copies packed sequences for one part.
 fn prepare_part(
     shards: &[InputShard],
     part: &[EntrySource],
@@ -1613,6 +1655,22 @@ fn prepare_part(
     sequence_base: Option<&str>,
     gate: &Arc<PrefetchGate>,
 ) -> Result<PreparedPart, IndexError> {
+    let (mut prepared, copy) = plan_part(shards, part, dest, name, options, sequence_base)?;
+    if let Some(job) = copy {
+        prepared.files = job.run(shards, gate)?;
+    }
+    Ok(prepared)
+}
+
+/// Resolves output entry/cluster metadata and returns any deferred `.jamseq` copy job.
+fn plan_part(
+    shards: &[InputShard],
+    part: &[EntrySource],
+    dest: ShardDestination<'_>,
+    name: &str,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+) -> Result<(PreparedPart, Option<SeqCopyJob>), IndexError> {
     if u32::try_from(part.len()).is_err() {
         return Err(IndexError::Input(
             "a shard holds at most 2^32 - 1 entries".into(),
@@ -1724,7 +1782,7 @@ fn prepare_part(
         }
         entries.push(record);
     }
-    if options.copy_sequences && !pieces.is_empty() {
+    let copy_job = if options.copy_sequences && !pieces.is_empty() {
         let ShardDestination::Local { directory, .. } = dest else {
             return Err(IndexError::Input(
                 "--copy-sequences requires a local output directory".into(),
@@ -1732,24 +1790,9 @@ fn prepare_part(
         };
         let sizes: Vec<_> = pieces.iter().map(Piece::sizes).collect();
         let places = place_entries(&sizes, 1)?.0;
-        let names = sequence_file_names(name, 1);
-        let paths = [directory.join(&names[0])];
-        files = if any_s3_piece {
-            write_sequence_file_from_sources(&paths[0], &names[0], shards, &pieces, &places, gate)?
-        } else {
-            let local_pieces: Vec<Piece> = pieces
-                .into_iter()
-                .map(|piece| match piece.path {
-                    PieceOrigin::Local(path) => Piece {
-                        path,
-                        meta: piece.meta,
-                        bases: piece.bases,
-                    },
-                    PieceOrigin::S3 { .. } => unreachable!(),
-                })
-                .collect();
-            write_sequence_files(&paths, &names, &local_pieces, &places, false)?
-        };
+        let mut names = sequence_file_names(name, 1);
+        let file_name = names.remove(0);
+        let path = directory.join(&file_name);
         for (owner, place) in owners.iter().zip(&places) {
             match *owner {
                 Ok(entry) => {
@@ -1762,12 +1805,24 @@ fn prepare_part(
                 }
             }
         }
-    }
-    Ok(PreparedPart {
-        entries,
-        files,
-        clusters,
-    })
+        Some(SeqCopyJob {
+            path,
+            name: file_name,
+            pieces,
+            places,
+            any_s3: any_s3_piece,
+        })
+    } else {
+        None
+    };
+    Ok((
+        PreparedPart {
+            entries,
+            files,
+            clusters,
+        },
+        copy_job,
+    ))
 }
 
 fn open_writer(
@@ -1853,148 +1908,174 @@ fn write_shard(
     gate: &Arc<PrefetchGate>,
 ) -> Result<Manifest, IndexError> {
     let locators = shards[0].seeds.has_locators();
-    let prepared = prepare_part(shards, part, dest, name, options, sequence_base, gate)?;
-    let mut active = build_active_inputs(shards, part);
-    let entry_count = prepared.entries.len() as u64;
-    let chunks = prefetch_chunks(active.len(), PREFETCH_MAX_CHUNKS);
-    for input in &active {
-        input.set_prefetch_chunks(chunks);
-    }
-    let parameters = shards[0].manifest.parameters;
-    let widths = parameters.key_widths();
-    let (mut colors, main_seeds, overflow_seeds) =
-        count_and_rank(&active, widths, entry_count as u32, pool)?;
-    let bucket_bits = choose_bucket_bits(main_seeds).min(widths.main as u8);
-    let overflow_bucket_bits = if overflow_seeds == 0 {
-        0
-    } else {
-        choose_bucket_bits(overflow_seeds).min(widths.overflow as u8)
-    };
-    let shape = SeedFileShape {
-        bucket_bits: u32::from(bucket_bits),
-        overflow_bucket_bits: u32::from(overflow_bucket_bits),
-        widths,
-        page_bits: u32::from(parameters.page_bits),
-        locator_page_bits: u32::from(parameters.locator_page_bits),
-        gate_ranks: parameters.scheme.gate_ranks,
-        entries: entry_count,
-        locators,
-    };
-    let mut writer = open_writer(dest, name, shape)?;
-    let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
-    let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
-    let two_way_ok = locators
-        && active.len() == 2
-        && active[0].keep_all
-        && active[1].keep_all
-        && main_seeds.saturating_add(overflow_seeds) <= MASK_MAX_SEEDS;
-    let mut main_plan = two_way_ok.then(|| TwoWayPlan::new(1usize << main.slice_bits));
-    let written_main = stream_sketch(
-        &active,
-        main,
-        &colors,
-        &mut writer,
-        None,
-        main_plan.as_mut(),
-        pool,
-    )?;
-    let mut overflow_filter = OverflowFilter::new(overflow_seeds);
-    let mut ov_plan = (two_way_ok && overflow_bucket_bits > 0)
-        .then(|| TwoWayPlan::new(1usize << overflow.slice_bits));
-    let written_overflow = if overflow_bucket_bits > 0 {
-        stream_sketch(
-            &active,
-            overflow,
-            &colors,
-            &mut writer,
-            Some(&mut overflow_filter),
-            ov_plan.as_mut(),
-            pool,
-        )?
-    } else {
-        0
-    };
-    // Drop lookup hash slots/tags and stale Pass 2A prefetch chunks before writing Sections 3..5.
-    colors.drop_lookup();
-    for input in &active {
-        input.clear_prefetch();
-    }
-    writer.finish_sketch_part(&overflow_filter, colors.sets())?;
-    let color_sets_total = entry_count + colors.len() as u64;
-    // Free ColorTable immediately after Section 4 is written.
-    drop(colors);
-    drop(overflow_filter);
-    // Pass 2B looks up no color sets of an input that keeps all its entries, which no other
-    // output shard reads, so its pinned sets go before the postings are counted.
-    release_pins(shards, &mut active, |input| input.keep_all);
-    // Pass 2B: single-pass locator decode builds both the posting counter and compact replay
-    // chunks, writes Section 9, then encodes Sections 6..8 from replay without re-decoding inputs.
-    if locators {
-        let local_spill = matches!(dest, ShardDestination::Local { .. })
-            && !active.iter().any(|input| input.is_s3);
-        let spill_dir = local_spill.then(|| options.temporary_directory.clone());
-        let budget = count_budget() / 2;
-        let mut counter = SetCounter::with_seen(budget);
-        let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
-        let mut main_replay = ReplayStore::new(
-            1usize << main.slice_bits,
-            if overflow_bucket_bits > 0 {
-                REPLAY_RAM_CAP * 3 / 4
-            } else {
-                REPLAY_RAM_CAP
-            },
-            spill_dir.clone(),
-        );
-        for input in &active {
-            input.set_prefetch_chunks(loc_chunks);
-        }
-        count_and_replay(
-            &active,
-            main,
-            (&mut counter, budget),
-            main_plan.as_ref(),
-            Some(&mut main_replay),
-            pool,
-        )?;
-        drop(main_plan);
-        for input in &active {
-            input.clear_prefetch();
-        }
-        let mut ov_replay = if overflow_bucket_bits > 0 {
-            let mut replay =
-                ReplayStore::new(1usize << overflow.slice_bits, REPLAY_RAM_CAP / 4, spill_dir);
+    let (mut prepared, copy_job) = plan_part(shards, part, dest, name, options, sequence_base)?;
+    let (writer, bucket_bits, stored_seeds, color_sets_total, copied_files) =
+        std::thread::scope(|scope| {
+            let copy_handle = copy_job.map(|job| scope.spawn(move || job.run(shards, gate)));
+            let mut active = build_active_inputs(shards, part);
+            let entry_count = prepared.entries.len() as u64;
+            let chunks = prefetch_chunks(active.len(), PREFETCH_MAX_CHUNKS);
             for input in &active {
-                input.set_prefetch_chunks(loc_chunks);
+                input.set_prefetch_chunks(chunks);
             }
-            count_and_replay(
+            let parameters = shards[0].manifest.parameters;
+            let widths = parameters.key_widths();
+            let (mut colors, main_seeds, overflow_seeds) =
+                count_and_rank(&active, widths, entry_count as u32, pool)?;
+            let bucket_bits = choose_bucket_bits(main_seeds).min(widths.main as u8);
+            let overflow_bucket_bits = if overflow_seeds == 0 {
+                0
+            } else {
+                choose_bucket_bits(overflow_seeds).min(widths.overflow as u8)
+            };
+            let shape = SeedFileShape {
+                bucket_bits: u32::from(bucket_bits),
+                overflow_bucket_bits: u32::from(overflow_bucket_bits),
+                widths,
+                page_bits: u32::from(parameters.page_bits),
+                locator_page_bits: u32::from(parameters.locator_page_bits),
+                gate_ranks: parameters.scheme.gate_ranks,
+                entries: entry_count,
+                locators,
+            };
+            let mut writer = open_writer(dest, name, shape)?;
+            let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
+            let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
+            let two_way_ok = locators
+                && active.len() == 2
+                && active[0].keep_all
+                && active[1].keep_all
+                && main_seeds.saturating_add(overflow_seeds) <= MASK_MAX_SEEDS;
+            let mut main_plan = two_way_ok.then(|| TwoWayPlan::new(1usize << main.slice_bits));
+            let written_main = stream_sketch(
                 &active,
-                overflow,
-                (&mut counter, budget),
-                ov_plan.as_ref(),
-                Some(&mut replay),
+                main,
+                &colors,
+                &mut writer,
+                None,
+                main_plan.as_mut(),
                 pool,
             )?;
-            drop(ov_plan);
+            let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+            let mut ov_plan = (two_way_ok && overflow_bucket_bits > 0)
+                .then(|| TwoWayPlan::new(1usize << overflow.slice_bits));
+            let written_overflow = if overflow_bucket_bits > 0 {
+                stream_sketch(
+                    &active,
+                    overflow,
+                    &colors,
+                    &mut writer,
+                    Some(&mut overflow_filter),
+                    ov_plan.as_mut(),
+                    pool,
+                )?
+            } else {
+                0
+            };
+            // Drop lookup hash slots/tags and stale Pass 2A prefetch chunks before writing Sections 3..5.
+            colors.drop_lookup();
             for input in &active {
                 input.clear_prefetch();
             }
-            Some(replay)
-        } else {
-            drop(ov_plan);
-            None
-        };
-        let postings = counter.finish();
-        writer.write_postings(&postings)?;
-        stream_replay(&active, main, &postings, &main_replay, &mut writer, pool)?;
-        drop(main_replay);
-        if let Some(replay) = ov_replay.take() {
-            stream_replay(&active, overflow, &postings, &replay, &mut writer, pool)?;
-        }
-        for input in &active {
-            input.clear_prefetch();
-        }
+            writer.finish_sketch_part(&overflow_filter, colors.sets())?;
+            let color_sets_total = entry_count + colors.len() as u64;
+            // Free ColorTable immediately after Section 4 is written.
+            drop(colors);
+            drop(overflow_filter);
+            // Pass 2B looks up no color sets of an input that keeps all its entries, which no other
+            // output shard reads, so its pinned sets go before the postings are counted.
+            release_pins(shards, &mut active, |input| input.keep_all);
+            // Pass 2B: single-pass locator decode builds both the posting counter and compact replay
+            // chunks, writes Section 9, then encodes Sections 6..8 from replay without re-decoding inputs.
+            if locators {
+                let local_spill = matches!(dest, ShardDestination::Local { .. })
+                    && !active.iter().any(|input| input.is_s3);
+                let spill_dir = local_spill.then(|| options.temporary_directory.clone());
+                let budget = count_budget() / 2;
+                let mut counter = SetCounter::with_seen(budget);
+                let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
+                let mut main_replay = ReplayStore::new(
+                    1usize << main.slice_bits,
+                    if overflow_bucket_bits > 0 {
+                        REPLAY_RAM_CAP * 3 / 4
+                    } else {
+                        REPLAY_RAM_CAP
+                    },
+                    spill_dir.clone(),
+                );
+                for input in &active {
+                    input.set_prefetch_chunks(loc_chunks);
+                }
+                count_and_replay(
+                    &active,
+                    main,
+                    (&mut counter, budget),
+                    main_plan.as_ref(),
+                    Some(&mut main_replay),
+                    pool,
+                )?;
+                drop(main_plan);
+                for input in &active {
+                    input.clear_prefetch();
+                }
+                let mut ov_replay = if overflow_bucket_bits > 0 {
+                    let mut replay = ReplayStore::new(
+                        1usize << overflow.slice_bits,
+                        REPLAY_RAM_CAP / 4,
+                        spill_dir,
+                    );
+                    for input in &active {
+                        input.set_prefetch_chunks(loc_chunks);
+                    }
+                    count_and_replay(
+                        &active,
+                        overflow,
+                        (&mut counter, budget),
+                        ov_plan.as_ref(),
+                        Some(&mut replay),
+                        pool,
+                    )?;
+                    drop(ov_plan);
+                    for input in &active {
+                        input.clear_prefetch();
+                    }
+                    Some(replay)
+                } else {
+                    drop(ov_plan);
+                    None
+                };
+                let postings = counter.finish();
+                writer.write_postings(&postings)?;
+                stream_replay(&active, main, &postings, &main_replay, &mut writer, pool)?;
+                drop(main_replay);
+                if let Some(replay) = ov_replay.take() {
+                    stream_replay(&active, overflow, &postings, &replay, &mut writer, pool)?;
+                }
+                for input in &active {
+                    input.clear_prefetch();
+                }
+            }
+            release_pins(shards, &mut active, ActiveInput::is_finished);
+            let copied_files = match copy_handle {
+                Some(handle) => Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                ),
+                None => None,
+            };
+            Ok::<_, IndexError>((
+                writer,
+                bucket_bits,
+                written_main + written_overflow,
+                color_sets_total,
+                copied_files,
+            ))
+        })?;
+    if let Some(files) = copied_files {
+        prepared.files = files;
     }
-    release_pins(shards, &mut active, ActiveInput::is_finished);
+    let parameters = shards[0].manifest.parameters;
     finish_manifest(
         writer,
         prepared,
@@ -2002,7 +2083,7 @@ fn write_shard(
         part,
         parameters,
         bucket_bits,
-        written_main + written_overflow,
+        stored_seeds,
         color_sets_total,
     )
 }
