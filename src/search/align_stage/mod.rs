@@ -40,7 +40,7 @@ use crate::index::{ExactKey, IndexError, PackedSequence};
 use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
-use reuse::{Claim, ClaimKind, ContigInput, CopyInput, CopySpan, Reused};
+use reuse::{Claim, ClaimKind, ContigInput, CopyInput, CopySpan, Reused, TileProbe};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
@@ -1108,50 +1108,183 @@ impl EntryRequest<'_> {
         Some(claims)
     }
 
-    /// Proves a copied reference span empty via exact-span `ExactReuse::empties` first, then
-    /// hot-tile cached `Rep(t)` `TileAnchors` for shifted single-tile spans.
-    fn prove_copy(
+    /// Reference tile geometry `(tile_index, rel_range)` when `span` fits within one tile and
+    /// empty proofs are enabled; `None` otherwise.
+    fn single_tile_of(
+        &self,
+        contig: usize,
+        span: CopySpan,
+        tile_width: Option<(u64, u64)>,
+    ) -> Option<(usize, Range<usize>)> {
+        let len = span.end.checked_sub(span.start)?;
+        if window::proofs_disabled()
+            || len < u64::from(self.config.anchors.a)
+            || self.query.table.circular()
+            || self.query.table.is_periodic()
+        {
+            return None;
+        }
+        let width = match tile_width {
+            Some((cluster, width)) if cluster == span.cluster => Some(width),
+            _ => self
+                .packed
+                .rep_tile_width(contig)
+                .and_then(|(cluster, width)| (cluster == span.cluster).then_some(width)),
+        }?;
+        if width == 0 {
+            return None;
+        }
+        let tile = span.start / width;
+        if (span.end - 1) / width != tile {
+            return None;
+        }
+        let tile_start = tile * width;
+        Some((
+            tile as usize,
+            (span.start - tile_start) as usize..(span.end - tile_start) as usize,
+        ))
+    }
+
+    /// Checks read-only empty caches (`empties` then already-cached `TileAnchors`) without
+    /// incrementing miss counters or loading tiles.
+    fn prove_cached_copy(
+        &self,
+        contig: usize,
+        span: CopySpan,
+        reuse: &ExactReuse,
+        tile_width: Option<(u64, u64)>,
+    ) -> TileProbe {
+        if let Some(anchors) = reuse.empty_anchors(span) {
+            return TileProbe::Empty(anchors);
+        }
+        let Some((tile_idx, rel)) = self.single_tile_of(contig, span, tile_width) else {
+            return TileProbe::Missed;
+        };
+        reuse.prove_cached_tile(
+            span.cluster,
+            tile_idx,
+            self.query,
+            self.config,
+            rel,
+            span.reverse,
+        )
+    }
+
+    /// Proves an uncached exact copy `span` empty via hot-tile `TileAnchors` build (once warm)
+    /// or direct oriented 2-bit `Rep(t)` scan (cold / cross-tile), caching proven spans.
+    fn prove_uncached_copy(
         &self,
         contig: usize,
         span: CopySpan,
         reuse: &ExactReuse,
         tile_width: Option<(u64, u64)>,
     ) -> Option<usize> {
-        if let Some(anchors) = reuse.empty_anchors(span) {
-            return Some(anchors);
-        }
-        let len = span.end.saturating_sub(span.start);
-        if !window::proofs_disabled()
-            && len >= u64::from(self.config.anchors.a)
-            && !self.query.table.circular()
-            && !self.query.table.is_periodic()
-        {
-            let width = match tile_width {
-                Some((cluster, width)) if cluster == span.cluster => Some(width),
-                _ => self
-                    .packed
-                    .rep_tile_width(contig)
-                    .and_then(|(cluster, width)| (cluster == span.cluster).then_some(width)),
-            };
-            if let Some(width) = width.filter(|&w| w > 0) {
-                let tile = span.start / width;
-                if (span.end - 1) / width == tile {
-                    let tile_start = tile * width;
-                    let rel = (span.start - tile_start) as usize..(span.end - tile_start) as usize;
-                    let tile_idx = tile as usize;
-                    if let Some(anchors) = reuse.prove_tile_empty(
-                        span.cluster,
-                        tile_idx,
-                        self.query,
-                        self.config,
-                        rel,
-                        span.reverse,
-                        || self.packed.rep_tile_of(contig, tile_idx),
-                    ) {
-                        return Some(anchors);
-                    }
-                }
+        if let Some((tile_idx, rel)) = self.single_tile_of(contig, span, tile_width) {
+            match reuse.prove_hot_tile(
+                span.cluster,
+                tile_idx,
+                self.query,
+                self.config,
+                rel,
+                span.reverse,
+                || self.packed.rep_tile_of(contig, tile_idx),
+            ) {
+                TileProbe::Empty(anchors) => return Some(anchors),
+                TileProbe::NonEmpty => return None,
+                TileProbe::Missed => {}
             }
+        }
+        let anchors = self.prove_copy_packed(contig, span, tile_width)?;
+        reuse.cache_empty(span, anchors);
+        Some(anchors)
+    }
+
+    /// Proves an exact copy `span` empty directly from packed 2-bit `Rep(t)` bytes (forward or
+    /// reverse strand, single-tile or two-tile boundary) without ASCII unpacking or second lookup.
+    fn prove_copy_packed(
+        &self,
+        contig: usize,
+        span: CopySpan,
+        tile_width: Option<(u64, u64)>,
+    ) -> Option<usize> {
+        let len = span.end.checked_sub(span.start)?;
+        if window::proofs_disabled()
+            || len < u64::from(self.config.anchors.a)
+            || self.query.table.circular()
+            || self.query.table.is_periodic()
+        {
+            return None;
+        }
+        let width = match tile_width {
+            Some((cluster, width)) if cluster == span.cluster => Some(width),
+            _ => self
+                .packed
+                .rep_tile_width(contig)
+                .and_then(|(cluster, width)| (cluster == span.cluster).then_some(width)),
+        }?;
+        if width == 0 {
+            return None;
+        }
+        let first_tile = (span.start / width) as usize;
+        let last_tile = ((span.end - 1) / width) as usize;
+        let rel_start = (span.start - first_tile as u64 * width) as usize;
+        let len = usize::try_from(len).ok()?;
+        let low = self.query.low.as_ref();
+        let (dense, examined) = (self.config.max_dense_bytes, self.config.max_examined);
+        if first_tile == last_tile {
+            let (pack_id, _, tile_bases, bytes) = self.packed.rep_tile_of(contig, first_tile)?;
+            if pack_id != span.cluster
+                || tile_bases.div_ceil(4) > bytes.len()
+                || rel_start
+                    .checked_add(len)
+                    .is_none_or(|end| end > tile_bases)
+            {
+                return None;
+            }
+            let chunks = [&bytes[..]];
+            let bases = crate::align::PackedBases {
+                chunks: &chunks,
+                first: rel_start,
+                len,
+            };
+            return crate::align::TileAnchors::prove_packed(
+                &self.query.table,
+                low,
+                bases,
+                span.reverse,
+                dense,
+                examined,
+            );
+        }
+        if last_tile == first_tile + 1 {
+            let (pack0, _, bases0, bytes0) = self.packed.rep_tile_of(contig, first_tile)?;
+            let (pack1, _, bases1, bytes1) = self.packed.rep_tile_of(contig, last_tile)?;
+            // First tile must fill exact 4-base packed bytes with zero trailing pad bits.
+            if pack0 != span.cluster
+                || pack1 != span.cluster
+                || bases0 as u64 != width
+                || bytes0.len() * 4 != bases0
+                || bases1.div_ceil(4) > bytes1.len()
+                || rel_start
+                    .checked_add(len)
+                    .is_none_or(|end| end > bases0 + bases1)
+            {
+                return None;
+            }
+            let chunks = [&bytes0[..], &bytes1[..]];
+            let bases = crate::align::PackedBases {
+                chunks: &chunks,
+                first: rel_start,
+                len,
+            };
+            return crate::align::TileAnchors::prove_packed(
+                &self.query.table,
+                low,
+                bases,
+                span.reverse,
+                dense,
+                examined,
+            );
         }
         None
     }
@@ -1251,15 +1384,27 @@ impl EntryRequest<'_> {
                 && key.copies.len() == 1
             {
                 let copy_span = CopySpan::from_key(&key, 0);
-                if let Some(anchors) = copy_span
-                    .and_then(|span| self.prove_copy(contig as usize, span, reuse, tile_width))
+                let cached = match copy_span {
+                    Some(span) => self.prove_cached_copy(contig as usize, span, reuse, tile_width),
+                    None => TileProbe::Missed,
+                };
+                if let TileProbe::Empty(anchors) = cached {
+                    return ContigPlan::proven_one(range.clone(), anchors, length);
+                }
+                let at_start = base == 0;
+                let rel = 0..range.end - base;
+                let ends = range.end == length;
+                if cached == TileProbe::Missed
+                    && let Some(span) = copy_span
+                    && let Some(anchors) =
+                        self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
                 {
                     return ContigPlan::proven_one(range.clone(), anchors, length);
                 }
-                let at_end = vec![range.end == length];
+                let at_end = vec![ends];
                 let copy = CopyInput {
-                    at_start: base == 0,
-                    spans: std::iter::once(0..range.end - base).collect(),
+                    at_start,
+                    spans: std::iter::once(rel).collect(),
                     at_end,
                     key,
                 };
@@ -1355,16 +1500,24 @@ impl EntryRequest<'_> {
             true => self.window_copies(contig as usize, spans, selective || !bases),
             false => (None, Vec::new()),
         };
-        let mut proven: Vec<Option<usize>> = if copied.is_empty() {
-            vec![None; spans.len()]
+        let probes: Vec<TileProbe> = if copied.is_empty() {
+            vec![TileProbe::Missed; spans.len()]
         } else {
             copied
                 .iter()
-                .map(|copy| {
-                    copy.and_then(|span| self.prove_copy(contig as usize, span, reuse, tile_width))
+                .map(|copy| match copy {
+                    Some(span) => self.prove_cached_copy(contig as usize, *span, reuse, tile_width),
+                    None => TileProbe::Missed,
                 })
                 .collect()
         };
+        let mut proven: Vec<Option<usize>> = probes
+            .iter()
+            .map(|probe| match *probe {
+                TileProbe::Empty(anchors) => Some(anchors),
+                TileProbe::Missed | TileProbe::NonEmpty => None,
+            })
+            .collect();
         let make_empty = |proven: &[Option<usize>]| ContigPlan {
             key: Some(ContigKey::Empty(collect_proofs(spans, proven))),
             base,
@@ -1374,6 +1527,21 @@ impl EntryRequest<'_> {
         };
         if proven.iter().all(Option::is_some) {
             return make_empty(&proven);
+        }
+        // Prove remaining uncached exact copies via hot-tile or packed Rep(t).
+        if in_pack {
+            for ((slot, copy), probe) in proven.iter_mut().zip(&copied).zip(&probes) {
+                if *probe == TileProbe::Missed
+                    && let Some(span) = *copy
+                    && let Some(anchors) =
+                        self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
+                {
+                    *slot = Some(anchors);
+                }
+            }
+            if proven.iter().all(Option::is_some) {
+                return make_empty(&proven);
+            }
         }
         let mut buffers = buffers;
         // Standalone contigs prove empty windows via mapped 2-bit frames without touching clusters.

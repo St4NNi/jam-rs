@@ -269,6 +269,17 @@ const TILE_HOT_THRESHOLD: u8 = 4;
 const GROUP_BUDGET: usize = 4 << 20;
 const GROUP_SELECTIVE: usize = 2 << 20;
 
+/// Outcome of probing an already-cached reference-tile anchor index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TileProbe {
+    /// Tile is not cached yet.
+    Missed,
+    /// Tile is cached and proved the window empty with this anchor count.
+    Empty(usize),
+    /// Tile is cached and did not prove the window empty.
+    NonEmpty,
+}
+
 /// How often claims led, hit a done class, found a class being aligned, or went their own way
 /// as the budget was spent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -504,10 +515,45 @@ impl ExactReuse {
         }
     }
 
-    /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
-    /// empty via the cached `TileAnchors` index, gating `load` until `TILE_HOT_THRESHOLD` misses.
+    /// Checks an already-cached `TileAnchors` index for `(cluster, tile)` without incrementing
+    /// miss counters or decoding tile bytes.
+    pub(super) fn prove_cached_tile(
+        &self,
+        cluster: u64,
+        tile: usize,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        range: Range<usize>,
+        reverse: bool,
+    ) -> TileProbe {
+        if !self.has_tiles.load(Ordering::Acquire) {
+            return TileProbe::Missed;
+        }
+        let Some(shards) = self.tiles.get() else {
+            return TileProbe::Missed;
+        };
+        let hash = hash_of(&(cluster, tile));
+        let table = read_lock(&shards[shard_of(hash)]);
+        let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) else {
+            return TileProbe::Missed;
+        };
+        match entry.anchors.prove_empty(
+            &query.table,
+            query.low.is_some(),
+            range,
+            reverse,
+            config.max_dense_bytes,
+            config.max_examined,
+        ) {
+            Some(anchors) => TileProbe::Empty(anchors),
+            None => TileProbe::NonEmpty,
+        }
+    }
+
+    /// Increments the hot-tile miss sketch for `(cluster, tile)` and builds `TileAnchors` once
+    /// misses reach `TILE_HOT_THRESHOLD`, returning `Missed`, `Empty`, or `NonEmpty`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prove_tile_empty(
+    pub(super) fn prove_hot_tile(
         &self,
         cluster: u64,
         tile: usize,
@@ -516,29 +562,11 @@ impl ExactReuse {
         range: Range<usize>,
         reverse: bool,
         load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
-    ) -> Option<usize> {
-        let hash = hash_of(&(cluster, tile));
-        let shard_idx = shard_of(hash);
-        let has_low = query.low.is_some();
-        let (dense, examined) = (config.max_dense_bytes, config.max_examined);
-        if self.has_tiles.load(Ordering::Acquire)
-            && let Some(shards) = self.tiles.get()
-        {
-            let table = read_lock(&shards[shard_idx]);
-            if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
-                return entry.anchors.prove_empty(
-                    &query.table,
-                    has_low,
-                    range,
-                    reverse,
-                    dense,
-                    examined,
-                );
-            }
-        }
+    ) -> TileProbe {
         if self.tile_held.load(Ordering::Relaxed) >= self.tile_budget {
-            return None;
+            return TileProbe::Missed;
         }
+        let hash = hash_of(&(cluster, tile));
         // Only decode and scan all 32 KiB of Rep(t) once repeated misses prove the tile hot.
         let slot = &self.touch_sketch()[(hash as usize) & (TILE_SKETCH - 1)];
         let seen = slot.load(Ordering::Relaxed);
@@ -552,14 +580,22 @@ impl ExactReuse {
             .saturating_add(1)
         };
         if touches < TILE_HOT_THRESHOLD {
-            return None;
+            return TileProbe::Missed;
         }
-        let (loaded_cluster, _, tile_bases, packed) = load()?;
+        let Some((loaded_cluster, _, tile_bases, packed)) = load() else {
+            return TileProbe::Missed;
+        };
         debug_assert_eq!(loaded_cluster, cluster);
-        let anchors = TileAnchors::build(&query.table, query.low.as_ref(), &packed, tile_bases)?;
+        let has_low = query.low.is_some();
+        let (dense, examined) = (config.max_dense_bytes, config.max_examined);
+        let Some(anchors) =
+            TileAnchors::build(&query.table, query.low.as_ref(), &packed, tile_bases)
+        else {
+            return TileProbe::Missed;
+        };
         let proved = anchors.prove_empty(&query.table, has_low, range, reverse, dense, examined);
         let bytes = TILE_OVERHEAD + anchors.bytes();
-        let mut table = write_lock(&self.tiles_shards()[shard_idx]);
+        let mut table = write_lock(&self.tiles_shards()[shard_of(hash)]);
         if table
             .find(hash, |e| e.cluster == cluster && e.tile == tile)
             .is_none()
@@ -574,7 +610,37 @@ impl ExactReuse {
             table.insert_unique(hash, entry, |e| e.hash);
             self.has_tiles.store(true, Ordering::Release);
         }
-        proved
+        match proved {
+            Some(anchors) => TileProbe::Empty(anchors),
+            None => TileProbe::NonEmpty,
+        }
+    }
+
+    /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
+    /// empty via the cached `TileAnchors` index, gating `load` until `TILE_HOT_THRESHOLD` misses.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prove_tile_empty(
+        &self,
+        cluster: u64,
+        tile: usize,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        range: Range<usize>,
+        reverse: bool,
+        load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> Option<usize> {
+        let probe =
+            match self.prove_cached_tile(cluster, tile, query, config, range.clone(), reverse) {
+                TileProbe::Missed => {
+                    self.prove_hot_tile(cluster, tile, query, config, range, reverse, load)
+                }
+                other => other,
+            };
+        match probe {
+            TileProbe::Empty(anchors) => Some(anchors),
+            TileProbe::Missed | TileProbe::NonEmpty => None,
+        }
     }
 
     /// Cached anchor count for a copied cluster span previously proven empty.
