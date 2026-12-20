@@ -1224,11 +1224,12 @@ fn bacterial_codes(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Fixed-point reciprocal division matches `x / d` for all `d` in 1..=255 across u32 edge cases.
+/// Fixed-point 64-bit reciprocal division matches `x / d` for all `d` in 1..=255 and `x < d << 24`.
 #[test]
 fn rans_recip_exact() {
     for d in 1u32..=255 {
-        let recip = RANS_RECIP[d as usize];
+        let (recip, shift) = RANS_RECIP[d as usize];
+        let max_x = (d << 24) - 1;
         let cases = [
             0u32,
             1,
@@ -1238,13 +1239,13 @@ fn rans_recip_exact() {
             RANS_L,
             RANS_L * d - 1,
             RANS_L * d,
-            (d << 24).saturating_sub(1),
-            u32::MAX - d,
-            u32::MAX - 1,
-            u32::MAX,
+            max_x.saturating_sub(d),
+            max_x.saturating_sub(1),
+            max_x,
         ];
         for x in cases {
-            let q = ((u128::from(x) * u128::from(recip)) >> 40) as u32;
+            let prod = u64::from(x).checked_mul(recip).expect("no u64 overflow");
+            let q = (prod >> shift) as u32;
             assert_eq!(q, x / d, "d={d} x={x}");
         }
     }
