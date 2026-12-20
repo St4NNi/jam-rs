@@ -220,12 +220,12 @@ impl Placement {
                 let (mut acc, _, mask) = self.record(block);
                 table.with_block(block, |starts| {
                     let used = starts.len() - 1;
-                    for (word_idx, chunk) in mask.chunks_exact(8).enumerate() {
+                    for (word_idx, chunk) in mask.as_chunks::<8>().0.iter().enumerate() {
                         let base = word_idx * 64;
                         if base >= used {
                             break;
                         }
-                        let bits = u64::from_le_bytes(chunk.try_into().unwrap());
+                        let bits = u64::from_le_bytes(*chunk);
                         let end = (base + 64).min(used);
                         for i in base..end {
                             entry.starts[i] = acc;

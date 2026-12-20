@@ -50,10 +50,10 @@ thread_local! {
 /// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
 fn use_mmap(_source: &dyn ReadAt) -> bool {
     #[cfg(test)]
-    if SKIP_MMAP.with(std::cell::Cell::get) {
-        return false;
-    }
-    true /* W5A wires _source.is_memory_backed() */
+    let allow = !SKIP_MMAP.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let allow = true;
+    allow /* W5A wires && _source.is_memory_backed() */
 }
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;

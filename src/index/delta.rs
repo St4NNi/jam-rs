@@ -55,10 +55,10 @@ thread_local! {
 /// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
 fn use_mmap(_source: &dyn ReadAt) -> bool {
     #[cfg(test)]
-    if SKIP_MMAP.with(std::cell::Cell::get) {
-        return false;
-    }
-    true /* W5A wires _source.is_memory_backed() */
+    let allow = !SKIP_MMAP.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let allow = true;
+    allow /* W5A wires && _source.is_memory_backed() */
 }
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
 const MIN_PIECE: u64 = 48;
@@ -1991,7 +1991,9 @@ impl ClusterSequence {
             return Err(wrong());
         }
         let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
-        (page_at.shrink(), rep_at.shrink(), lit_tiles.shrink());
+        page_at.shrink();
+        rep_at.shrink();
+        lit_tiles.shrink();
         Ok(Self {
             source,
             local,
@@ -3345,12 +3347,12 @@ impl ClusterSequence {
         let mut to_read = [(0usize, 0u64, 0usize); LEND_TILES];
         let mut read_n = 0usize;
         let mut total_bytes = 0usize;
-        for i in 0..count {
+        for (i, slot) in held.iter_mut().enumerate().take(count) {
             let t = first_tile + i;
             if let Some(entry) = self.decoded.get().get(&(self.id, Block::Rep(t)))
                 && let Decoded::Tile(tile) = entry.value()
             {
-                held[i] = Some(tile.clone());
+                *slot = Some(tile.clone());
                 continue;
             }
             if !self.is_raw_rep(t) {
@@ -7742,10 +7744,9 @@ fn pack_meta(
     Ok((meta, chunks, table))
 }
 
-fn pack_meta_codes(
-    contigs: EntryContigs<'_>,
-    keep_codes: bool,
-) -> Result<(ContigMeta, Vec<Vec<u8>>, ContigTable, Vec<u8>), IndexError> {
+type PackedMeta = (ContigMeta, Vec<Vec<u8>>, ContigTable, Vec<u8>);
+
+fn pack_meta_codes(contigs: EntryContigs<'_>, keep_codes: bool) -> Result<PackedMeta, IndexError> {
     let total_bases: usize = contigs.iter().map(|(_, b)| b.len()).sum();
     let mut name_chunks = Vec::with_capacity(contigs.len().div_ceil(NAME_CHUNK));
     let mut chunk_buf = Vec::new();
