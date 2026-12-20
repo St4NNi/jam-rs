@@ -10,7 +10,7 @@ use super::contig_table::{CONTIG_BLOCK, ContigTable};
 #[cfg(test)]
 use super::delta::encode_slots;
 use super::delta::{
-    BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, STASH_CAP, encode_slots_with,
+    BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, STASH_CAP, encode_slots_guarded,
 };
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
@@ -1395,14 +1395,31 @@ fn encode_pack(
         group: SLOT_GROUP,
         ..DeltaOptions::default()
     };
-    let encoded = encode_slots_with(rep, &slots[..], seeder, &options, Some(stash_left), leaders)?;
     let raw: u64 = pack
         .iter()
         .map(|&owner| routes.length(owner).div_ceil(4))
         .sum();
-    let bytes = encoded.bytes.len() as u64;
-    let cost = bytes + 4 * pack.len() as u64 + BLOCK_BYTES;
     let (share, whole) = PACK_SHARE;
+    let overhead = 4 * pack.len() as u64 + BLOCK_BYTES;
+    let max_bytes = (raw * share / whole).saturating_sub(overhead);
+    let Some(encoded) = encode_slots_guarded(
+        rep,
+        &slots[..],
+        seeder,
+        &options,
+        Some(stash_left),
+        leaders,
+        Some(max_bytes),
+    )?
+    else {
+        return Ok(Guarded {
+            kept: None,
+            bytes: raw,
+            raw,
+        });
+    };
+    let bytes = encoded.bytes.len() as u64;
+    let cost = bytes + overhead;
     let kept = match cost * whole > raw * share {
         true => None,
         false => Some((

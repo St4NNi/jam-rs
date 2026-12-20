@@ -81,8 +81,8 @@ const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
-/// Larger fixed batch for small-contig slot packs so Rayon stays saturated without bloating RAM.
-const SLOT_BATCH: usize = 64;
+/// Larger fixed batch for small-contig slot packs and clonal clusters once novel bases drop.
+const SLOT_BATCH: usize = 128;
 /// The smallest tile of a short representative, in bases.
 const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
@@ -310,7 +310,8 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
-    encode(rep, members, seeder, options, Form::Contigs, None, 0)
+    encode(rep, members, seeder, options, Form::Contigs, None, 0, None)?
+        .ok_or_else(layout_wrong)
 }
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
@@ -327,6 +328,7 @@ pub(crate) fn encode_slots<S: Slots + ?Sized>(
 
 /// Encodes a slot pack with an optional shared literal-stash budget across concurrent builds and
 /// `leader_count` leading slots whose repeat rescue is skipped.
+#[cfg(test)]
 pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
     rep: &[u8],
     slots: &S,
@@ -335,6 +337,21 @@ pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
     stash_left: Option<&AtomicUsize>,
     leader_count: usize,
 ) -> Result<EncodedCluster, IndexError> {
+    encode_slots_guarded(rep, slots, seeder, options, stash_left, leader_count, None)?
+        .ok_or_else(layout_wrong)
+}
+
+/// Encodes a slot pack, aborting early before slicing and tile coding when the post-prune
+/// lower bound on packed bytes already exceeds `max_bytes`.
+pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
+    rep: &[u8],
+    slots: &S,
+    seeder: &Seeder,
+    options: &DeltaOptions,
+    stash_left: Option<&AtomicUsize>,
+    leader_count: usize,
+    max_bytes: Option<u64>,
+) -> Result<Option<EncodedCluster>, IndexError> {
     let members = SlotMembers(slots);
     encode(
         &[(&[][..], rep)],
@@ -344,11 +361,13 @@ pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
         Form::Slots,
         stash_left,
         leader_count,
+        max_bytes,
     )
 }
 
 /// Encodes the entries of either form into one file: the header, the directory block, then the
 /// reference tiles each followed by its nonempty slices, then the literal tiles of each entry.
+#[allow(clippy::too_many_arguments)]
 fn encode<M: Members + ?Sized>(
     rep: EntryContigs<'_>,
     members: &M,
@@ -357,7 +376,8 @@ fn encode<M: Members + ?Sized>(
     form: Form,
     stash_budget: Option<&AtomicUsize>,
     leader_count: usize,
-) -> Result<EncodedCluster, IndexError> {
+    max_bytes: Option<u64>,
+) -> Result<Option<EncodedCluster>, IndexError> {
     options.validate()?;
     let (mut rep_shape, _) = form.describe(rep)?;
     rep_shape.set_order(members.rep_order());
@@ -374,64 +394,146 @@ fn encode<M: Members + ?Sized>(
         Form::Contigs => MIN_PIECE,
         Form::Slots => MIN_SLOT_PIECE,
     };
-    let mut first = 0usize;
-    while first < count {
-        let end = (first + step).min(count);
-        let mapper = Mapper {
-            reference: &reference,
-            seeder,
-            tile,
-            min_piece,
-        };
-        let mapped = (first..end)
+    if form == Form::Slots && leader_count > 1 && count > 0 {
+        // Multi-leader slot pack: seed all distinct router leaders into the reference in one
+        // pass, orient once, then map all followers in one parallel pass; `prune_lone` drops
+        // any uncopied leader stretches automatically.
+        let leaders_after = (leader_count - 1).min(count);
+        let prepared = (0..leaders_after)
             .into_par_iter()
             .map_init(
                 || SeedScratch::new(seeder.scheme()),
                 |scratch, at| {
-                    let member = at as u32 + 1;
-                    let allow_rescue = (member as usize) >= leader_count;
                     members.with_member(at, |contigs| {
-                        mapper.member(
-                            contigs,
-                            member,
-                            form,
-                            least,
-                            allow_rescue,
-                            stash_left,
-                            scratch,
-                        )
+                        let bases = contigs.first().map_or(&[][..], |&(_, b)| b);
+                        let codes: Vec<u8> =
+                            bases.iter().map(|&b| base_code(b).unwrap_or(0)).collect();
+                        let mut seeds = Vec::new();
+                        if bases.len() as u64 >= least {
+                            seeder.seeds_into(bases, scratch, |kmer| {
+                                if let Some(seed) = Seed::from_kmer(kmer) {
+                                    seeds.push(seed);
+                                }
+                            });
+                        }
+                        Ok((codes, seeds))
                     })
                 },
             )
             .collect::<Result<Vec<_>, _>>()?;
-        let mut fresh = Reference::after(&reference);
-        let mut fresh_dirty = false;
-        for mut draft in mapped {
-            if !draft.pending.is_empty() {
-                if fresh_dirty && fresh.length() > 0 {
-                    fresh.orient();
-                    fresh_dirty = false;
+        for (at, (codes, seeds)) in prepared.into_iter().enumerate() {
+            let member = at as u32 + 1;
+            let len = codes.len() as u64;
+            let shape = Shape::Slot(len);
+            let table = ContigTable::new([len], Vec::new());
+            let pieces = if len >= least {
+                let start = reference.append(&codes, &seeds)?;
+                let mut pieces = exact_pieces(start, 0..len, tile, true, min_piece);
+                for piece in &mut pieces {
+                    piece.place(member, 0, 0, len);
                 }
-                let allow_rescue = (draft.member as usize) >= leader_count;
-                if draft.add_novel(
-                    &mut fresh,
-                    seeder,
-                    tile,
-                    (least, min_piece),
-                    allow_rescue,
-                    stash_left,
-                )? {
-                    fresh_dirty = true;
+                pieces
+            } else {
+                Vec::new()
+            };
+            drafts.push(Draft {
+                member,
+                placement: Placement::default(),
+                shape,
+                table,
+                pieces,
+                pending: Vec::new(),
+                stashed: None,
+            });
+        }
+        reference.orient();
+        if leaders_after < count {
+            let mapper = Mapper {
+                reference: &reference,
+                seeder,
+                tile,
+                min_piece,
+            };
+            let followers = (leaders_after..count)
+                .into_par_iter()
+                .map_init(
+                    || SeedScratch::new(seeder.scheme()),
+                    |scratch, at| {
+                        let member = at as u32 + 1;
+                        members.with_member(at, |contigs| {
+                            mapper.member(
+                                contigs,
+                                member,
+                                form,
+                                u64::MAX,
+                                true,
+                                stash_left,
+                                scratch,
+                            )
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()?;
+            drafts.extend(followers);
+        }
+    } else {
+        let mut first = 0usize;
+        while first < count {
+            let end = (first + step).min(count);
+            let mapper = Mapper {
+                reference: &reference,
+                seeder,
+                tile,
+                min_piece,
+            };
+            let mapped = (first..end)
+                .into_par_iter()
+                .map_init(
+                    || SeedScratch::new(seeder.scheme()),
+                    |scratch, at| {
+                        let member = at as u32 + 1;
+                        let allow_rescue = (member as usize) >= leader_count;
+                        members.with_member(at, |contigs| {
+                            mapper.member(
+                                contigs,
+                                member,
+                                form,
+                                least,
+                                allow_rescue,
+                                stash_left,
+                                scratch,
+                            )
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut fresh = Reference::after(&reference);
+            let mut fresh_dirty = false;
+            for mut draft in mapped {
+                if !draft.pending.is_empty() {
+                    if fresh_dirty && fresh.length() > 0 {
+                        fresh.orient();
+                        fresh_dirty = false;
+                    }
+                    let allow_rescue = (draft.member as usize) >= leader_count;
+                    if draft.add_novel(
+                        &mut fresh,
+                        seeder,
+                        tile,
+                        (least, min_piece),
+                        allow_rescue,
+                        stash_left,
+                    )? {
+                        fresh_dirty = true;
+                    }
                 }
+                drafts.push(draft);
             }
-            drafts.push(draft);
-        }
-        let added = fresh.length();
-        if added > 0 {
-            reference.absorb(fresh)?;
-        }
-        first = end;
-        if form == Form::Slots {
+            let added = fresh.length();
+            if added > 0 {
+                reference.absorb(fresh)?;
+            }
+            first = end;
             step = if added < 8_192 {
                 (step * 2).min(SLOT_BATCH)
             } else {
@@ -444,6 +546,29 @@ fn encode<M: Members + ?Sized>(
     (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
     let _ = std::mem::take(&mut reference.seeds);
     reference.copies = None;
+    if let Some(cap) = max_bytes {
+        let mut mapped_bases = 0u64;
+        let mut piece_count = 0u64;
+        for draft in &drafts {
+            for piece in &draft.pieces {
+                if !piece.literal {
+                    mapped_bases += u64::from(piece.record.length);
+                    piece_count += 1;
+                }
+            }
+        }
+        let lit_bases = members.bases().saturating_sub(mapped_bases);
+        let floor = (reference.length() + lit_bases).div_ceil(4) * 74 / 100 + piece_count * 6;
+        if floor > cap {
+            for draft in &mut drafts {
+                if let Some(stashed) = draft.stashed.take() {
+                    let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
+                    stash_left.fetch_add(held, Ordering::Relaxed);
+                }
+            }
+            return Ok(None);
+        }
+    }
     let slot_pack = form == Form::Slots;
     let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
     let collected = (drafts.par_iter_mut().enumerate())
@@ -502,7 +627,8 @@ fn encode<M: Members + ?Sized>(
             &markov_model,
             &drafts,
             stats,
-        );
+        )
+        .map(Some);
     }
     let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
     let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
@@ -628,7 +754,7 @@ fn encode<M: Members + ?Sized>(
     for chunk in &name_blocks {
         bytes.extend_from_slice(chunk);
     }
-    Ok(EncodedCluster { bytes, stats })
+    Ok(Some(EncodedCluster { bytes, stats }))
 }
 
 /// Serializes a `Form::Slots` pack as a tiny `PackHeader` plus lazy 256-slot `SlotPage` blocks,
