@@ -10,7 +10,8 @@ use super::contig_table::{CONTIG_BLOCK, ContigTable};
 #[cfg(test)]
 use super::delta::encode_slots;
 use super::delta::{
-    BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, STASH_CAP, encode_slots_guarded,
+    BATCH, ClusterStats, CodeSlots, DeltaOptions, EntryContigs, Members, RawMember, STASH_CAP,
+    encode_raw, encode_slots_guarded,
 };
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
@@ -21,7 +22,8 @@ use super::order::{
 };
 use super::packed::{
     BLOCK_BYTES, MarkovModel, PackedSequence, PackedWriter, encode_superblocks, frame_bytes,
-    patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_slice, unpack_raw_frames,
+    patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_codes, unpack_2bit_slice,
+    unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
@@ -992,16 +994,13 @@ fn order_gc_pack(groups: &[Vec<Owner>], held: &[(Owner, Vec<u8>)], routes: &Rout
     pack
 }
 
-/// GC content of ASCII DNA `bases` in permille (`0..=1000`).
-fn bases_gc(bases: &[u8]) -> u16 {
-    if bases.is_empty() {
+/// GC content of 0..=3 base `codes` in permille (`0..=1000`).
+fn bases_gc(codes: &[u8]) -> u16 {
+    if codes.is_empty() {
         return 500;
     }
-    let gc = bases
-        .iter()
-        .filter(|&&b| matches!(b, b'C' | b'c' | b'G' | b'g'))
-        .count();
-    ((gc * 1_000) / bases.len()) as u16
+    let gc = codes.iter().filter(|&&c| c == 1 || c == 2).count();
+    ((gc * 1_000) / codes.len()) as u16
 }
 
 /// Maximum open batch files kept at once when partitioning routed contigs sequentially.
@@ -1149,7 +1148,7 @@ fn partition_batches(
     Ok(paths)
 }
 
-/// Reads and deletes one partitioned 2-bit batch file into sorted `(Owner, ASCII)` entries.
+/// Reads and deletes one partitioned 2-bit batch file into sorted `(Owner, codes)` entries.
 fn load_batch_file(path: &Path) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
     let raw = std::fs::read(path).at(path)?;
     let _ = std::fs::remove_file(path);
@@ -1172,9 +1171,9 @@ fn load_batch_file(path: &Path) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
     let mut held: Vec<(Owner, Vec<u8>)> = records
         .into_par_iter()
         .map(|(own, span, len)| {
-            let mut bases = Vec::with_capacity(len);
-            unpack_2bit_slice(&raw[span], 0, 0..len as u64, &mut bases);
-            (own, bases)
+            let mut codes = Vec::with_capacity(len);
+            unpack_2bit_codes(&raw[span], 0, 0..len as u64, &mut codes);
+            (own, codes)
         })
         .collect();
     held.sort_unstable_by_key(|(own, _)| *own);
@@ -1394,8 +1393,8 @@ fn gather_contigs(
             let sample = parts(wanted[0]).0;
             let contigs: Vec<usize> = wanted.iter().map(|&owner| parts(owner).1).collect();
             let mut held = Vec::with_capacity(wanted.len());
-            pieces.read(sample, Some(&contigs), &mut |contig, bases| {
-                held.push((owner(sample, contig), bases.to_vec()));
+            pieces.read_codes(sample, Some(&contigs), &mut |contig, codes| {
+                held.push((owner(sample, contig), codes.to_vec()));
                 Ok(())
             })?;
             Ok(held)
@@ -1444,7 +1443,7 @@ fn encode_pack(
     let max_bytes = (raw * share / whole).saturating_sub(overhead);
     let Some(encoded) = encode_slots_guarded(
         rep,
-        &slots[..],
+        &CodeSlots(&slots),
         seeder,
         &options,
         Some(stash_left),
@@ -1816,6 +1815,14 @@ impl RawFrameReader {
         Ok(())
     }
 
+    fn unpack_codes(&mut self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+        out.clear();
+        out.reserve((range.end - range.start) as usize);
+        self.visit_span(range, |data, in_frame, take| {
+            unpack_2bit_codes(data, 0, in_frame as u64..(in_frame + take) as u64, out);
+        })
+    }
+
     fn unpack_contig(
         &mut self,
         table: &ContigTable,
@@ -1889,6 +1896,59 @@ impl<'a> Pieces<'a> {
         }
         self.table_info(sample)?;
         Ok(self.base_bytes[sample].load(Ordering::Acquire))
+    }
+
+    /// Calls `visit(contig, codes)` with unpacked 0..=3 base codes for `wanted` contigs.
+    fn read_codes(
+        &self,
+        sample: usize,
+        wanted: Option<&[usize]>,
+        visit: &mut ContigVisit<'_>,
+    ) -> Result<(), IndexError> {
+        let (table, frames_at, compressed) = self.table_info(sample)?;
+        if !compressed {
+            let sparse = wanted.is_some_and(|w| w.len().saturating_mul(16) < table.contig_count());
+            let mut reader = if sparse {
+                RawFrameReader::open_sparse(&self.paths[sample], frames_at, table.bases())?
+            } else {
+                RawFrameReader::open(&self.paths[sample], frames_at, table.bases())?
+            };
+            let blocks = table.contig_count().div_ceil(CONTIG_BLOCK);
+            let (mut ranges, mut codes) = (Vec::with_capacity(CONTIG_BLOCK), Vec::new());
+            let (mut block, mut next) = (0, 0);
+            while block < blocks {
+                if let Some(wanted) = wanted {
+                    let Some(&contig) = wanted.get(next) else {
+                        break;
+                    };
+                    block = block.max(contig / CONTIG_BLOCK);
+                }
+                table.block_contigs(block, |contig, range| ranges.push((contig, range)))?;
+                for (contig, range) in ranges.drain(..) {
+                    if let Some(wanted) = wanted {
+                        if wanted.get(next) != Some(&contig) {
+                            continue;
+                        }
+                        next += 1;
+                    }
+                    reader.unpack_codes(range, &mut codes)?;
+                    visit(contig, &codes)?;
+                }
+                block += 1;
+            }
+            return Ok(());
+        }
+        let mut codes = Vec::new();
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&self.paths[sample])?);
+        read_contigs(source, table, wanted, &mut |contig, bases| {
+            codes.clear();
+            codes.extend(
+                bases
+                    .iter()
+                    .map(|&b| crate::seeds::base_code(b).unwrap_or(0)),
+            );
+            visit(contig, &codes)
+        })
     }
 
     /// Calls `visit(contig, bases)` for the contigs `wanted`, sorted, of the piece of `sample`,
@@ -2245,15 +2305,15 @@ fn encode_slab_members(
     (slabs, records, bases): (&SlabStore, &[&SequenceRecord], u64),
     (seeder, options): (&Seeder, &DeltaOptions),
 ) -> Result<ClusterRecord, IndexError> {
-    let rep = PieceContigs::read_source(slabs.slice(records[0])?)?;
-    let rep_bases = rep.bases.len() as u64;
+    let rep = PieceContigs::read_source_codes(slabs.slice(records[0])?)?;
+    let rep_bases = rep.codes.len() as u64;
     let others = SlabMembers {
         slabs,
         records: &records[1..],
         bases: bases - rep_bases,
     };
-    let view = rep.contigs();
-    write_cluster(path, &view, &others, seeder, options)
+    let encoded = encode_raw(&rep, &others, seeder, options)?;
+    write_encoded(path, &encoded, records.len() as u32)
 }
 
 struct SlabMembers<'a> {
@@ -2279,6 +2339,15 @@ impl Members for SlabMembers<'_> {
         let piece = PieceContigs::read_source(self.slabs.slice(self.records[index])?)?;
         visit(&piece.contigs())
     }
+
+    fn with_codes<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(&RawMember) -> Result<T, IndexError>,
+    ) -> Result<Option<T>, IndexError> {
+        let raw = PieceContigs::read_source_codes(self.slabs.slice(self.records[index])?)?;
+        visit(&raw).map(Some)
+    }
 }
 
 fn encode_members<'a>(
@@ -2289,16 +2358,29 @@ fn encode_members<'a>(
 ) -> Result<ClusterRecord, IndexError> {
     let paths: Vec<PathBuf> = members.iter().map(|&e| piece_path(e as usize)).collect();
     let orders: Vec<_> = members.iter().map(|&e| order_of(e as usize)).collect();
-    let rep = PieceContigs::read(&paths[0])?;
-    let rep_bases = rep.bases.len() as u64;
-    let others = PieceMembers {
-        paths: &paths[1..],
-        rep_order: orders[0],
-        orders: &orders[1..],
-        bases: bases - rep_bases,
+    let record = if orders[0].is_none() {
+        let rep = PieceContigs::read_codes(&paths[0])?;
+        let rep_bases = rep.codes.len() as u64;
+        let others = PieceMembers {
+            paths: &paths[1..],
+            rep_order: None,
+            orders: &orders[1..],
+            bases: bases - rep_bases,
+        };
+        let encoded = encode_raw(&rep, &others, seeder, options)?;
+        write_encoded(path, &encoded, members.len() as u32)?
+    } else {
+        let rep = PieceContigs::read(&paths[0])?;
+        let rep_bases = rep.bases.len() as u64;
+        let others = PieceMembers {
+            paths: &paths[1..],
+            rep_order: orders[0],
+            orders: &orders[1..],
+            bases: bases - rep_bases,
+        };
+        let view = ordered(rep.contigs(), orders[0]);
+        write_cluster(path, &view, &others, seeder, options)?
     };
-    let view = ordered(rep.contigs(), orders[0]);
-    let record = write_cluster(path, &view, &others, seeder, options)?;
     for piece in &paths {
         std::fs::remove_file(piece).at(piece)?;
     }
@@ -2343,6 +2425,18 @@ impl Members for PieceMembers<'_> {
         visit(&ordered(piece.contigs(), self.orders[index]))
     }
 
+    fn with_codes<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(&RawMember) -> Result<T, IndexError>,
+    ) -> Result<Option<T>, IndexError> {
+        if self.orders[index].is_some() {
+            return Ok(None);
+        }
+        let raw = PieceContigs::read_codes(&self.paths[index])?;
+        visit(&raw).map(Some)
+    }
+
     fn rep_order(&self) -> &[u32] {
         self.rep_order.unwrap_or_default()
     }
@@ -2370,6 +2464,82 @@ struct PieceContigs {
 }
 
 impl PieceContigs {
+    fn read_source_codes(source: Arc<dyn ReadAt>) -> Result<RawMember, IndexError> {
+        let (table, header_names) = read_table_header(source.as_ref())?;
+        let bases = table.bases();
+        let raw = header_names.base_bytes.is_none();
+        let frames_at = if raw {
+            Some(piece_frames_at(source.as_ref())?)
+        } else {
+            None
+        };
+        let table = Arc::new(table);
+        let packed = PackedSequence::open_checked(source.clone(), table.clone(), header_names);
+        let mut codes = Vec::with_capacity(bases as usize);
+        if let Some(frames_at) = frames_at {
+            let total_frames = bases.div_ceil(FRAME_BASES);
+            if total_frames > 0 {
+                let mut buf = vec![0u8; (total_frames * BLOCK_BYTES) as usize];
+                source.read_exact_at(frames_at, &mut buf)?;
+                let mut left = bases;
+                for frame in buf.as_chunks::<{ BLOCK_BYTES as usize }>().0 {
+                    let take = left.min(FRAME_BASES);
+                    unpack_2bit_codes(&frame[..BLOCK_DATA as usize], 0, 0..take, &mut codes);
+                    left -= take;
+                }
+            }
+        } else {
+            let mut ascii = Vec::new();
+            packed.read_bases(0..bases, &mut ascii)?;
+            codes.extend(
+                ascii
+                    .iter()
+                    .map(|&b| crate::seeds::base_code(b).unwrap_or(0)),
+            );
+        }
+        let names = packed.contig_names()?;
+        let table = Arc::try_unwrap(table).unwrap_or_else(|t| (*t).clone());
+        Ok(RawMember {
+            table,
+            names,
+            codes,
+        })
+    }
+
+    fn read_codes(path: &Path) -> Result<RawMember, IndexError> {
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
+        let (table, header_names) = read_table_header(source.as_ref())?;
+        let bases = table.bases();
+        let raw = header_names.base_bytes.is_none();
+        let frames_at = if raw {
+            Some(piece_frames_at(source.as_ref())?)
+        } else {
+            None
+        };
+        let table = Arc::new(table);
+        let packed = PackedSequence::open_checked(source, table.clone(), header_names);
+        let mut codes = Vec::with_capacity(bases as usize);
+        if let Some(frames_at) = frames_at {
+            let mut reader = RawFrameReader::open(path, frames_at, bases)?;
+            reader.unpack_codes(0..bases, &mut codes)?;
+        } else {
+            let mut ascii = Vec::new();
+            packed.read_bases(0..bases, &mut ascii)?;
+            codes.extend(
+                ascii
+                    .iter()
+                    .map(|&b| crate::seeds::base_code(b).unwrap_or(0)),
+            );
+        }
+        let names = packed.contig_names()?;
+        let table = Arc::try_unwrap(table).unwrap_or_else(|t| (*t).clone());
+        Ok(RawMember {
+            table,
+            names,
+            codes,
+        })
+    }
+
     fn read_source(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
         let (table, header_names) = read_table_header(source.as_ref())?;
         let table = Arc::new(table);
