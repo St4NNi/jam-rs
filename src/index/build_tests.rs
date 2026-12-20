@@ -2649,6 +2649,57 @@ fn deferred_raw_digests() {
     assert_eq!(got, expected);
 }
 
+/// Direct 2-bit bit-copy and streaming raw frames match `PackedWriter::add_contig` + `into_frames`
+/// byte for byte across all bit alignments, frame boundaries, and ambiguity runs.
+#[test]
+fn packed_copy_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0x2b17_c091);
+    let mut contigs = Vec::new();
+    for len in [0, 1, 2, 3, 4, 5, 7, 13, 64, 16_367, 16_368, 16_369, 25_001] {
+        let mut seq = random_bases(&mut random, len);
+        if len >= 20 {
+            seq[5..9].fill(b'N');
+        }
+        contigs.push(seq);
+    }
+    let piece = dir.path().join("piece");
+    let mut writer = PackedWriter::new();
+    for (i, seq) in contigs.iter().enumerate() {
+        writer.add_contig(format!("c{i}").as_bytes(), seq).unwrap();
+    }
+    let rec = write_packed(writer, &piece, false).unwrap();
+    let keep = [1, 3, 5, 6, 8, 9, 11, 12];
+    let mut ref_writer = PackedWriter::new();
+    for &idx in &keep {
+        ref_writer.add_contig(b"own", &contigs[idx]).unwrap();
+    }
+    let (want_frames, want_comp) = ref_writer.into_frames().unwrap();
+    assert!(!want_comp);
+    let source = LocalFile::open(&piece).unwrap();
+    let (table, _) = read_table_header(&source).unwrap();
+    let mut reader = RawFrameReader::open(&piece, rec.meta_bytes, table.bases()).unwrap();
+    let mut packed = Vec::new();
+    let mut copied = 0u64;
+    for &idx in &keep {
+        let range = table.contig_range(idx).unwrap();
+        reader
+            .visit_span(range, |data, off, len| {
+                append_packed_bits(&mut packed, &mut copied, data, off, len);
+            })
+            .unwrap();
+    }
+    let mut got_frames = Vec::new();
+    let mut digest = Sha256::new();
+    let written = write_raw_frames(&packed, &mut got_frames, &mut digest, &piece).unwrap();
+    assert_eq!(written as usize, want_frames.len());
+    assert_eq!(got_frames, want_frames);
+    assert_eq!(
+        hex::encode(digest.finalize()),
+        hex::encode(Sha256::digest(&want_frames))
+    );
+}
+
 /// Unchecked Pass-1 `PieceContigs::read` and `Pieces::read` match `PackedSequence::read_bases`
 /// across multi-block (>256 contigs) raw pieces with N runs.
 #[test]

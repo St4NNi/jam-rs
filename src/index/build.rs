@@ -16,8 +16,8 @@ use super::order::{
     ContigMaps, EntryOrder, OrderPlan, Profile, contig_n50, plan_layouts, plan_order,
 };
 use super::packed::{
-    BLOCK_BYTES, PackedSequence, PackedWriter, encode_superblocks, frame_bytes, patch_meta_frames,
-    read_table_header, train_raw_frames, unpack_2bit_slice, unpack_raw_frames,
+    BLOCK_BYTES, MarkovModel, PackedSequence, PackedWriter, encode_superblocks, frame_bytes,
+    patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_slice, unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
@@ -57,7 +57,7 @@ const READ_AHEAD: usize = 64;
 const READ_AHEAD_BYTES: u64 = 64 << 20;
 /// Bases that the clusters encoded at once hold as bytes: each reads its representative and one
 /// batch of members at a time. A cluster that holds more is encoded alone.
-const CLUSTER_BASES: u64 = 256 << 20;
+const CLUSTER_BASES: u64 = 128 << 20;
 /// Entries of at most this many bases, plasmids and small genomes, are packed; larger ones, such
 /// as metagenome assemblies, keep a file of their own, as do the clusters they lead.
 const SMALL_BASES: u64 = 256_000;
@@ -653,6 +653,7 @@ fn share_contigs(
     }
     let settled = (&records[..], &mut out[..]);
     let sizes = settle_samples(&mut packs, sources, settled, directory, &mut counts)?;
+    drop(pieces);
     drop_cohorts(&mut packs, &sizes, &records, &mut counts)?;
     let sources = (&paths[..], &records[..], &routes);
     let commit = ((packs, &sizes[..]), (first, directory));
@@ -1213,6 +1214,106 @@ fn encode_pack(
     Ok(Guarded { kept, bytes, raw })
 }
 
+/// Bases per compressed superblock in packed sequences (`8 KiB` raw 2-bit).
+const SUPER_BASES: u64 = 32_768;
+
+/// Appends `len` LSB-first 2-bit bases starting at base offset `src_off` in `src` onto `dst`,
+/// which holds `dst_bases` bases with unused high bits of its last byte zeroed.
+fn append_packed_bits(
+    dst: &mut Vec<u8>,
+    dst_bases: &mut u64,
+    src: &[u8],
+    src_off: usize,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    let mut s_pos = src_off;
+    let s_end = src_off + len;
+    while s_pos < s_end && (*dst_bases & 3) != 0 {
+        let code = (src[s_pos >> 2] >> (2 * (s_pos & 3))) & 3;
+        let slot = (*dst_bases & 3) as u32;
+        if let Some(last) = dst.last_mut() {
+            *last |= code << (2 * slot);
+        }
+        *dst_bases += 1;
+        s_pos += 1;
+    }
+    let whole_bytes = (s_end - s_pos) / 4;
+    if whole_bytes > 0 {
+        let shift = (s_pos & 3) * 2;
+        let at = s_pos >> 2;
+        if shift == 0 {
+            dst.extend_from_slice(&src[at..at + whole_bytes]);
+        } else {
+            let lshift = 8 - shift;
+            dst.reserve(whole_bytes);
+            for i in 0..whole_bytes {
+                dst.push((src[at + i] >> shift) | (src[at + i + 1] << lshift));
+            }
+        }
+        s_pos += whole_bytes * 4;
+        *dst_bases += (whole_bytes * 4) as u64;
+    }
+    if s_pos < s_end {
+        let mut byte = 0u8;
+        let mut slot = 0u32;
+        while s_pos < s_end {
+            let code = (src[s_pos >> 2] >> (2 * (s_pos & 3))) & 3;
+            byte |= code << (2 * slot);
+            slot += 1;
+            s_pos += 1;
+            *dst_bases += 1;
+        }
+        dst.push(byte);
+    }
+}
+
+/// Gates and encodes contiguous 2-bit `packed` bases with Markov-rANS; returns `None` when
+/// below 16 KiB or failing the `1/16` saving gate before allocating superblocks.
+fn try_compress_packed(packed: &[u8], bases: u64) -> Result<Option<Vec<u8>>, IndexError> {
+    if bases < 16_384 {
+        return Ok(None);
+    }
+    let order = if bases >= 262_144 { 5 } else { 4 };
+    let blocks = bases.div_ceil(SUPER_BASES) as usize;
+    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
+    let Some(model) = MarkovModel::train_packed(packed, bases as usize, order, overhead) else {
+        return Ok(None);
+    };
+    encode_superblocks(packed, bases, &model)
+}
+
+/// Streams contiguous 2-bit `packed` bytes as 4 KiB CRC-checked frames into `out` and `digest`
+/// without allocating a second frame buffer; returns bytes written.
+fn write_raw_frames(
+    packed: &[u8],
+    out: &mut impl Write,
+    digest: &mut Sha256,
+    path: &Path,
+) -> Result<u64, IndexError> {
+    let data = BLOCK_DATA as usize;
+    let mut pad = [0u8; BLOCK_DATA as usize];
+    let mut written = 0u64;
+    for chunk in packed.chunks(data) {
+        let block = if chunk.len() == data {
+            chunk
+        } else {
+            pad[..chunk.len()].copy_from_slice(chunk);
+            pad[chunk.len()..].fill(0);
+            &pad[..]
+        };
+        let crc = crc32fast::hash(block).to_le_bytes();
+        out.write_all(block).at(path)?;
+        out.write_all(&crc).at(path)?;
+        digest.update(block);
+        digest.update(crc);
+        written += BLOCK_BYTES;
+    }
+    Ok(written)
+}
+
 /// Writes the own region of a mixed sample from its piece at `input` to `output`: the metadata
 /// of all its contigs, the frames of those not `placed` (contig, cluster, slot), the names and
 /// the placement map.
@@ -1234,26 +1335,77 @@ fn write_mixed(
         slots[contig] = Some(Slot { pack, slot });
     }
     let mut lengths = Vec::with_capacity(table.contig_count());
+    let mut own_ranges = Vec::new();
+    let mut own_bases = 0u64;
     for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
-        table.block_contigs(block, |_, range| lengths.push(range.end - range.start))?;
+        table.block_contigs(block, |contig, range| {
+            let len = range.end - range.start;
+            lengths.push(len);
+            if slots[contig].is_none() {
+                own_bases += len;
+                own_ranges.push(range);
+            }
+        })?;
     }
     let map = Placement::encode(&lengths, &slots)?;
-    let own: Vec<usize> = (0..slots.len()).filter(|&c| slots[c].is_none()).collect();
-    let mut writer = PackedWriter::new();
     let bases_at = record.meta_bytes + header_names.stored_base_bytes(table.bases());
-    read_contigs(source.clone(), table, Some(&own), &mut |_, bases| {
-        writer.add_contig(b"own", bases)
-    })?;
-    let local_bases = writer.bases();
-    let (frames, compressed) = writer.into_frames()?;
     let mut meta = vec![0; record.meta_bytes as usize];
     source.read_exact_at(0, &mut meta).at(input)?;
-    let meta = patch_meta_frames(&meta, compressed, frames.len() as u64)?;
     let mut names = vec![0; (source.size() - bases_at) as usize];
-    source.read_exact_at(bases_at, &mut names).at(input)?;
+    if !names.is_empty() {
+        source.read_exact_at(bases_at, &mut names).at(input)?;
+    }
     let mut digest = Sha256::new();
-    let mut out = std::io::BufWriter::new(std::fs::File::create_new(output).at(output)?);
-    for part in [&meta, &frames, &names, &map] {
+    let est = (record.meta_bytes + frame_bytes(own_bases) + (names.len() + map.len()) as u64)
+        .clamp(4_096, 1 << 20) as usize;
+    let mut out =
+        std::io::BufWriter::with_capacity(est, std::fs::File::create_new(output).at(output)?);
+    let (meta, frame_len, local_bases) = if header_names.base_bytes.is_none() {
+        // Copy unrouted 2-bit bases directly from Pass-1 raw frames, skipping ASCII unpack.
+        let mut packed = Vec::with_capacity(own_bases.div_ceil(4) as usize);
+        let mut copied = 0u64;
+        if own_bases > 0 {
+            let mut reader = RawFrameReader::open(input, record.meta_bytes, table.bases())?;
+            for range in own_ranges {
+                reader.visit_span(range, |data, off, len| {
+                    append_packed_bits(&mut packed, &mut copied, data, off, len);
+                })?;
+            }
+        }
+        debug_assert_eq!(copied, own_bases);
+        if let Some(comp) = try_compress_packed(&packed, copied)? {
+            drop(packed);
+            let meta = patch_meta_frames(&meta, true, comp.len() as u64)?;
+            out.write_all(&meta).at(output)?;
+            digest.update(&meta);
+            out.write_all(&comp).at(output)?;
+            digest.update(&comp);
+            (meta, comp.len() as u64, copied)
+        } else {
+            let frame_len = frame_bytes(copied);
+            let meta = patch_meta_frames(&meta, false, frame_len)?;
+            out.write_all(&meta).at(output)?;
+            digest.update(&meta);
+            let written = write_raw_frames(&packed, &mut out, &mut digest, output)?;
+            debug_assert_eq!(written, frame_len);
+            (meta, written, copied)
+        }
+    } else {
+        let own: Vec<usize> = (0..slots.len()).filter(|&c| slots[c].is_none()).collect();
+        let mut writer = PackedWriter::new();
+        read_contigs(source.clone(), table, Some(&own), &mut |_, bases| {
+            writer.add_contig(b"own", bases)
+        })?;
+        let local_bases = writer.bases();
+        let (frames, compressed) = writer.into_frames()?;
+        let meta = patch_meta_frames(&meta, compressed, frames.len() as u64)?;
+        out.write_all(&meta).at(output)?;
+        digest.update(&meta);
+        out.write_all(&frames).at(output)?;
+        digest.update(&frames);
+        (meta, frames.len() as u64, local_bases)
+    };
+    for part in [&names, &map] {
         out.write_all(part).at(output)?;
         digest.update(part);
     }
@@ -1262,7 +1414,7 @@ fn write_mixed(
     let sequence = SequenceRecord {
         meta_bytes,
         offset: meta_bytes,
-        bytes: (frames.len() + names.len() + map.len()) as u64,
+        bytes: frame_len + (names.len() + map.len()) as u64,
         sha256: hex::encode(digest.finalize()),
         ..record.clone()
     };
@@ -2376,18 +2528,19 @@ fn write_packed(
     };
     let table_bytes = packed.table_bytes();
     let meta_bytes = packed.meta.len() as u64;
+    let parts = packed.parts();
+    let total: usize = parts.iter().map(|part| part.len()).sum();
     let file = std::fs::File::create_new(path).at(path)?;
     let mut digest = compress.then(Sha256::new);
-    let mut bytes = 0;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    for part in packed.parts() {
+    let mut out = std::io::BufWriter::with_capacity(total.clamp(4_096, 1 << 20), file);
+    for part in parts {
         out.write_all(part).at(path)?;
         if let Some(digest) = &mut digest {
             digest.update(part);
         }
-        bytes += part.len() as u64;
     }
     out.flush().at(path)?;
+    let bytes = total as u64;
     Ok(SequenceRecord {
         file: 0,
         meta_offset: 0,
