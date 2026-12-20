@@ -53,7 +53,7 @@ fn use_mmap(source: &dyn ReadAt) -> bool {
     let allow = !SKIP_MMAP.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let allow = true;
-    allow && source.is_memory_backed()
+    allow && source.read_cost() == ReadCost::Local
 }
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
@@ -2503,7 +2503,9 @@ impl PackedSequence {
                 .with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
                     result = Some(visit(offset, PackedSpan::Mapped(bytes)));
                 });
-            return result;
+            if let Some(res) = result {
+                return Some(res);
+            }
         }
         let len = usize::try_from(stored.end - stored.start).ok()?;
         let mut buf = vec![0u8; len];
@@ -2657,7 +2659,9 @@ impl PackedSequence {
                         Some(lend_frames(blocks, (first, length), visit))
                     }));
                 });
-            return lent.transpose().map(Option::flatten);
+            if let Some(res) = lent {
+                return res;
+            }
         }
         if self.source.read_cost_at(stored.start, length_bytes) != ReadCost::Local {
             return Ok(None);

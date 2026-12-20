@@ -56,7 +56,7 @@ fn use_mmap(source: &dyn ReadAt) -> bool {
     let allow = !SKIP_MMAP.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let allow = true;
-    allow && source.is_memory_backed()
+    allow && source.read_cost() == ReadCost::Local
 }
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
 const MIN_PIECE: u64 = 48;
@@ -2827,30 +2827,32 @@ impl ClusterSequence {
         if !self.is_raw_rep(tile) {
             return Ok(false);
         }
-        if !use_mmap(self.source.as_ref()) {
-            if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, Block::Rep(tile)) {
-                visit(&packed);
-                return Ok(true);
-            }
-            let range = self.rep_at.get(tile);
-            let bases = self.tile_bases(tile) as usize;
-            let mut cached: Option<Arc<[u8]>> = None;
-            let mut visit = Some(visit);
-            let ok = self.with_raw_tile(range, bases, &self.verified_rep, tile, |payload| {
-                cached = Some(Arc::from(payload));
-                if let Some(f) = visit.take() {
-                    f(payload);
-                }
-            })?;
-            if let Some(packed) = cached {
-                self.decoded
-                    .insert((self.id, Block::Rep(tile)), Decoded::Tile(packed));
-            }
-            return Ok(ok);
-        }
         let range = self.rep_at.get(tile);
         let bases = self.tile_bases(tile) as usize;
-        self.with_raw_tile(range, bases, &self.verified_rep, tile, visit)
+        let mut visit = Some(visit);
+        if let Some(hit) =
+            self.with_raw_mapped(range.clone(), bases, &self.verified_rep, tile, &mut visit)?
+        {
+            return Ok(hit);
+        }
+        if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, Block::Rep(tile)) {
+            if let Some(f) = visit.take() {
+                f(&packed);
+            }
+            return Ok(true);
+        }
+        let mut cached: Option<Arc<[u8]>> = None;
+        let ok = self.with_raw_pread(range, bases, &self.verified_rep, tile, |payload| {
+            cached = Some(Arc::from(payload));
+            if let Some(f) = visit.take() {
+                f(payload);
+            }
+        })?;
+        if let Some(packed) = cached {
+            self.decoded
+                .insert((self.id, Block::Rep(tile)), Decoded::Tile(packed));
+        }
+        Ok(ok)
     }
 
     /// Borrows `BLOCK_RAW` literal tile `t` (mmap or `pread` scratch), verifying CRC-32 once.
@@ -2860,10 +2862,56 @@ impl ClusterSequence {
         if range.end - range.start != bases.div_ceil(4) as u64 + 5 {
             return Ok(false);
         }
-        self.with_raw_tile(range, bases, &self.verified_lit, tile, visit)
+        let mut visit = Some(visit);
+        if let Some(hit) =
+            self.with_raw_mapped(range.clone(), bases, &self.verified_lit, tile, &mut visit)?
+        {
+            return Ok(hit);
+        }
+        self.with_raw_pread(range, bases, &self.verified_lit, tile, |payload| {
+            if let Some(f) = visit.take() {
+                f(payload);
+            }
+        })
     }
 
-    fn with_raw_tile<F: FnOnce(&[u8])>(
+    /// Tries to lend a mapped `BLOCK_RAW` tile; returns `None` when the source does not map.
+    fn with_raw_mapped<F: FnOnce(&[u8])>(
+        &self,
+        range: Range<u64>,
+        bases: usize,
+        bits: &[AtomicU64],
+        idx: usize,
+        visit: &mut Option<F>,
+    ) -> Result<Option<bool>, IndexError> {
+        if !self.local || !use_mmap(self.source.as_ref()) {
+            return Ok(None);
+        }
+        let len = range.end - range.start;
+        if len < 5 {
+            return Ok(Some(false));
+        }
+        let verified = is_verified(bits, idx);
+        let mut outcome: Option<Result<bool, IndexError>> = None;
+        self.source.with_mapped(range.start, len, &mut |bytes| {
+            outcome = Some(match raw_tile_payload(bytes, bases, verified) {
+                Ok(Some(payload)) => {
+                    if !verified {
+                        mark_verified(bits, idx);
+                    }
+                    if let Some(f) = visit.take() {
+                        f(payload);
+                    }
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(err) => Err(err),
+            });
+        });
+        outcome.transpose()
+    }
+
+    fn with_raw_pread<F: FnOnce(&[u8])>(
         &self,
         range: Range<u64>,
         bases: usize,
@@ -2880,25 +2928,6 @@ impl ClusterSequence {
         }
         let verified = is_verified(bits, idx);
         let mut visit = Some(visit);
-        if use_mmap(self.source.as_ref()) {
-            let mut outcome: Option<Result<bool, IndexError>> = None;
-            self.source.with_mapped(range.start, len, &mut |bytes| {
-                outcome = Some(match raw_tile_payload(bytes, bases, verified) {
-                    Ok(Some(payload)) => {
-                        if !verified {
-                            mark_verified(bits, idx);
-                        }
-                        if let Some(f) = visit.take() {
-                            f(payload);
-                        }
-                        Ok(true)
-                    }
-                    Ok(None) => Ok(false),
-                    Err(err) => Err(err),
-                });
-            });
-            return outcome.transpose().map(|opt| opt.unwrap_or(false));
-        }
         let len_usize = len as usize;
         let check_and_visit = |bytes: &[u8], visit: &mut Option<F>| -> Result<bool, IndexError> {
             match raw_tile_payload(bytes, bases, verified)? {
@@ -3376,9 +3405,8 @@ impl ClusterSequence {
                 {
                     return res;
                 }
-            } else {
-                return self.lend_multi_pread(span, first_tile, count, first, len, visit);
             }
+            return self.lend_multi_pread(span, first_tile, count, first, len, visit);
         }
         lend_multi(None)
     }
