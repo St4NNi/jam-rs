@@ -2913,10 +2913,9 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
     active
 }
 
-/// Target seeds per streaming merge slice (~32k seeds) so small shards read each 64 KiB page once
-/// instead of thousands of times while huge multi-billion-seed shards stay bounded up to
-/// `2^max_bits` slices.
-const SEEDS_PER_SLICE: u64 = 32_768;
+/// Target seeds per streaming merge slice (~256k seeds) so locator slices span >= ~512 KiB
+/// and avoid 64 KiB page-boundary re-reads while multi-billion-seed shards stay bounded.
+const SEEDS_PER_SLICE: u64 = 262_144;
 
 fn choose_slice_bits(estimated_seeds: u64, max_bits: u32) -> u32 {
     if max_bits == 0 || estimated_seeds < SEEDS_PER_SLICE {
