@@ -2528,11 +2528,24 @@ impl PackedSequence {
         let Ok(bounds) = self.contig_range(contig) else {
             return Ok(None);
         };
-        if range.is_empty() || range.end > bounds.end - bounds.start || self.cluster.is_some() {
+        if range.is_empty() || range.end > bounds.end - bounds.start {
             return Ok(None);
         }
         let absolute = bounds.start + range.start..bounds.start + range.end;
         if self.table.runs_in(absolute.clone()).next().is_some() {
+            return Ok(None);
+        }
+        if let Some(member) = &self.cluster {
+            if let Some(whole) = member.cluster.cached_whole(member.local) {
+                let frame = 4 * BLOCK_DATA;
+                let (first, last) = (absolute.start / frame, (absolute.end - 1) / frame);
+                if let Some(slice) = whole.get(first as usize..=last as usize) {
+                    let blocks = slice.iter().map(|block| &block[..]);
+                    let off = (absolute.start % frame) as usize;
+                    let len = (absolute.end - absolute.start) as usize;
+                    return Ok(Some(lend_frames(blocks, (off, len), visit)));
+                }
+            }
             return Ok(None);
         }
         let Some(absolute) = self.local_span(contig, bounds.start, range) else {
@@ -2777,6 +2790,20 @@ impl PackedSequence {
     pub(crate) fn in_pack(&self, contig: usize) -> bool {
         let slotted = |mixed: &Arc<MixedSample>| mixed.placement.slot(contig).is_some();
         self.cluster.is_some() || self.mixed.as_ref().is_some_and(slotted)
+    }
+
+    /// Warms whole-entry 2-bit blocks for a hot small clustered entry on its 2nd+ touch.
+    pub(crate) fn warm_whole(&self) -> bool {
+        self.cluster
+            .as_ref()
+            .is_some_and(|member| member.cluster.warm_whole(member.local))
+    }
+
+    /// Whether whole-entry 2-bit blocks for this clustered entry are cached in RAM.
+    pub(crate) fn has_whole(&self) -> bool {
+        self.cluster
+            .as_ref()
+            .is_some_and(|member| member.cluster.cached_whole(member.local).is_some())
     }
 
     /// As `exact_key`, from local or decoded bytes of a cluster or pack that is open already:

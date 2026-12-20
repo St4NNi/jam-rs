@@ -5,12 +5,10 @@
 
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
-#[cfg(test)]
-use super::packed::packed_blocks;
 use super::packed::{
     BLOCK_RAW, CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block,
-    decode_tile_models, encode_block, encode_tile_bank, pack_codes, raw_tile_payload,
-    unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
+    decode_tile_models, encode_block, encode_tile_bank, pack_codes, packed_blocks,
+    raw_tile_payload, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
@@ -2571,6 +2569,34 @@ impl ClusterSequence {
         }
     }
 
+    /// Warms whole-entry 2-bit blocks for a hot small clustered entry on its 2nd+ screen touch,
+    /// returning `true` when `Block::Whole(entry)` is resident in `DecodedCache`.
+    pub(crate) fn warm_whole(&self, entry: usize) -> bool {
+        if !self.local || entry >= self.entry_count || !matches!(self.dir, ClusterDir::Contigs(_)) {
+            return false;
+        }
+        let Ok(bases) = self.slot_bases(entry, None) else {
+            return false;
+        };
+        if bases > WHOLE_BASES {
+            return false;
+        }
+        let (cache, key) = (self.decoded.get(), (self.id, Block::Whole(entry)));
+        if cache.contains(&key) {
+            return true;
+        }
+        if !self.decoded.touch_super(self.id, 0, entry) {
+            return false;
+        }
+        let mut full = Vec::with_capacity(bases as usize);
+        if self.rebuild(entry, None, &(0..bases), &mut full).is_err() {
+            return false;
+        }
+        let blocks: WholeBlocks = packed_blocks(&full).into();
+        self.decoded.insert(key, Decoded::Whole(blocks));
+        self.decoded.get().contains(&key)
+    }
+
     /// Appends bases `range` of an entry, rebuilt from its stored blocks, with the bytes of its
     /// ambiguity runs as A.
     fn rebuild(
@@ -2720,14 +2746,24 @@ impl ClusterSequence {
                 unpack_2bit_slice(packed, 0, offset..offset + count, out);
             })?;
             if !lent {
-                let packed = match last_lit {
-                    Some((cached, bytes)) if *cached == tile => bytes.as_slice(),
-                    _ => {
-                        let bytes = self.decode_lit_direct(tile, tile_bases)?;
-                        last_lit.insert((tile, bytes)).1.as_slice()
+                if let Some((cached, bytes)) = last_lit.as_ref()
+                    && *cached == tile
+                {
+                    unpack_2bit_slice(bytes, 0, offset..offset + count, out);
+                } else if let Some(entry) = self.decoded.get().get(&(self.id, Block::Literal(tile)))
+                    && let Decoded::Tile(packed) = entry.value()
+                {
+                    unpack_2bit_slice(packed, 0, offset..offset + count, out);
+                } else {
+                    let bytes = self.decode_lit_direct(tile, tile_bases)?;
+                    if self.decoded.touch_super(self.id, 1, tile) {
+                        let cached: Arc<[u8]> = Arc::from(bytes.as_slice());
+                        self.decoded
+                            .insert((self.id, Block::Literal(tile)), Decoded::Tile(cached));
                     }
-                };
-                unpack_2bit_slice(packed, 0, offset..offset + count, out);
+                    let packed = last_lit.insert((tile, bytes)).1.as_slice();
+                    unpack_2bit_slice(packed, 0, offset..offset + count, out);
+                }
             }
             (base, position) = (base + count, position + count);
         }

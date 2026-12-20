@@ -1581,19 +1581,48 @@ fn packed_matches(
     control: SearchControl<'_>,
 ) -> Result<Vec<Option<usize>>, ScreenError> {
     let packed = |window: WindowRef| &located[window.cand_index].packed;
+    // Warm hot small clustered entries once in parallel so repeated batches hash in 2-bit RAM.
+    let mut cands: Vec<usize> = tasks
+        .iter()
+        .filter_map(|&(window, _)| {
+            let seq = packed(window);
+            (seq.in_pack(window.contig as usize) && !seq.has_whole()).then_some(window.cand_index)
+        })
+        .collect();
+    cands.sort_unstable();
+    cands.dedup();
+    if rayon::current_thread_index().is_some() && cands.len() >= 4 {
+        cands.par_iter().for_each(|&cand| {
+            let _ = located[cand].packed.warm_whole();
+        });
+    } else {
+        for cand in cands {
+            let _ = located[cand].packed.warm_whole();
+        }
+    }
     let mut matches = vec![None; tasks.len()];
-    let mut exact_first: FastMap<ExactSpanKey, usize> = FastMap::default();
+    let mut pack_indices: Vec<usize> = Vec::new();
     let mut plain_indices: Vec<usize> = Vec::new();
-    for (index, &(window, skip)) in tasks.iter().enumerate() {
-        control.check()?;
+    for (index, &(window, _)) in tasks.iter().enumerate() {
         let seq = packed(window);
-        if seq.in_pack(window.contig as usize) {
+        if seq.in_pack(window.contig as usize) && !seq.has_whole() {
+            pack_indices.push(index);
+        } else {
+            plain_indices.push(index);
+        }
+    }
+    if !pack_indices.is_empty() {
+        let exact_of = |&idx: &usize| {
+            let (window, skip) = tasks[idx];
             let range = window.range();
-            if let Some(key) =
-                seq.resident_key(window.contig as usize, std::slice::from_ref(&range))
-                && let [span] = key.copies.as_slice()
-            {
-                let exact_key = (
+            let key = packed(window)
+                .resident_key(window.contig as usize, std::slice::from_ref(&range))?;
+            let [span] = key.copies.as_slice() else {
+                return None;
+            };
+            Some((
+                idx,
+                (
                     key.cluster,
                     span.reverse,
                     span.start,
@@ -1601,12 +1630,22 @@ fn packed_matches(
                     window.cut_left,
                     window.cut_right,
                     skip,
-                );
-                let earlier = *exact_first.entry(exact_key).or_insert(index);
-                matches[index] = (earlier != index).then_some(earlier);
-            }
+                ),
+            ))
+        };
+        let keys: Vec<_> = if rayon::current_thread_index().is_some() && pack_indices.len() >= 16 {
+            pack_indices.par_iter().map(exact_of).collect()
         } else {
-            plain_indices.push(index);
+            pack_indices.iter().map(exact_of).collect()
+        };
+        let mut exact_first: FastMap<ExactSpanKey, usize> = FastMap::default();
+        for item in keys {
+            control.check()?;
+            let Some((index, exact_key)) = item else {
+                continue;
+            };
+            let earlier = *exact_first.entry(exact_key).or_insert(index);
+            matches[index] = (earlier != index).then_some(earlier);
         }
     }
     if plain_indices.is_empty() {
