@@ -274,15 +274,19 @@ fn write_chunk<'a>(
         if bases && prefix.is_none() {
             prefix = Some((offset, hex::encode(digest.clone().finalize())));
         }
-        let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
-        source.seek(SeekFrom::Start(range.start)).at(&piece.path)?;
         let mut left = range.end - range.start;
-        while left > 0 {
-            let length = left.min(buffer.len() as u64) as usize;
-            source.read_exact(&mut buffer[..length]).at(&piece.path)?;
-            digest.update(&buffer[..length]);
-            out.write_all(&buffer[..length]).at(path)?;
-            left -= length as u64;
+        if left > 0 {
+            let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
+            if range.start > 0 {
+                source.seek(SeekFrom::Start(range.start)).at(&piece.path)?;
+            }
+            while left > 0 {
+                let length = left.min(buffer.len() as u64) as usize;
+                source.read_exact(&mut buffer[..length]).at(&piece.path)?;
+                digest.update(&buffer[..length]);
+                out.write_all(&buffer[..length]).at(path)?;
+                left -= length as u64;
+            }
         }
         written = offset + (range.end - range.start);
         if remove && bases {

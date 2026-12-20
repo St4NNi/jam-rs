@@ -193,6 +193,7 @@ pub fn build_shard(
                 index_files(inputs, &context)?
             };
             rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
+            context.spill.flush_writers()?;
             check_names(built.iter().map(|entry| entry.record.name.as_str()))?;
             // Each chunk holds an entry at least, whatever clusters store them.
             let most = built.len().max(1);
@@ -223,45 +224,40 @@ pub fn build_shard(
                 names,
                 maps: maps.as_ref(),
             };
-            // The chunks are written while the seeds are, as both take long. Clusters are
-            // encoded in the pool, since a thread outside it that waits for the pool could wait
-            // for itself; the chunks are copied on a thread of their own.
+            // Encode clusters and slot packs first so their working sets drop before seed
+            // spilling runs; overlap write_seeds only with sequential sequence-file disk copy.
+            let stored = store_sequences(
+                &entries,
+                plan.as_ref(),
+                &output,
+                &context.seeder,
+                !context.compress_pass1,
+            )?;
             let parameters = options.parameters;
-            std::thread::scope(|scope| {
+            let (seeds, copied) = std::thread::scope(|scope| {
+                let (paths, names) = (output.paths, output.names);
+                let copying = scope.spawn(move || {
+                    let (pieces, places) = (&stored.pieces, &stored.places);
+                    let files = write_sequence_files(paths, names, pieces, places, true)?;
+                    Ok::<_, IndexError>((files, stored))
+                });
                 let remap = (plan.as_ref())
                     .filter(|plan| !plan.is_identity())
                     .map(|plan| plan.to_physical.as_slice());
-                let (seeds, copying) = rayon::join(
-                    || {
-                        let bucket_bits = options.bucket_bits;
-                        let (spill, kind) = (context.spill, (locators, remap, maps.as_ref()));
-                        write_seeds(index, parameters, &entries, spill, bucket_bits, kind)
-                    },
-                    || {
-                        let stored = store_sequences(
-                            &entries,
-                            plan.as_ref(),
-                            &output,
-                            &context.seeder,
-                            !context.compress_pass1,
-                        )?;
-                        let (paths, names) = (output.paths, output.names);
-                        Ok::<_, IndexError>(scope.spawn(move || {
-                            let (pieces, places) = (&stored.pieces, &stored.places);
-                            let files = write_sequence_files(paths, names, pieces, places, true)?;
-                            Ok::<_, IndexError>((files, stored))
-                        }))
-                    },
-                );
-                let (files, stored) = copying?
+                let bucket_bits = options.bucket_bits;
+                let (spill, kind) = (context.spill, (locators, remap, maps.as_ref()));
+                let seeds = write_seeds(index, parameters, &entries, spill, bucket_bits, kind);
+                let copied = copying
                     .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-                let places = (stored.sequences.into_iter().zip(stored.refs)).zip(stored.mixed);
-                for (entry, ((sequence, cluster), mixed)) in entries.iter_mut().zip(places) {
-                    (entry.sequence, entry.cluster, entry.mixed) = (sequence, cluster, mixed);
-                }
-                finish_index(seeds?, entries, (files, stored.clusters), plan)
-            })
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                (seeds, copied)
+            });
+            let (files, stored) = copied?;
+            let places = (stored.sequences.into_iter().zip(stored.refs)).zip(stored.mixed);
+            for (entry, ((sequence, cluster), mixed)) in entries.iter_mut().zip(places) {
+                (entry.sequence, entry.cluster, entry.mixed) = (sequence, cluster, mixed);
+            }
+            finish_index(seeds?, entries, (files, stored.clusters), plan)
         })
     })
 }
@@ -398,14 +394,24 @@ fn store_sequences(
         }
         clusters.extend(shared.packs);
     }
-    // Compress remaining final standalone raw pieces only when Markov-rANS passes the 1/16 gate.
+    // Compress remaining final standalone raw pieces only when Markov-rANS passes the 1/16 gate,
+    // and compute the canonical SHA-256 on surviving raw pieces whose Pass-1 digest was skipped.
     if raw_pieces && !output.paths.is_empty() {
         let updated = (0..entries.len())
             .into_par_iter()
             .filter(|&e| refs[e].is_none() && mixed[e].is_none() && sequences[e].is_some())
             .map(|e| {
+                let path = piece_path(e);
                 let record = sequences[e].as_ref().ok_or(IndexError::SketchOnly)?;
-                compress_piece(&piece_path(e), record).map(|next| (e, next))
+                if let Some(compressed) = compress_piece(&path, record)? {
+                    return Ok((e, Some(compressed)));
+                }
+                if record.sha256.is_empty() {
+                    let mut next = record.clone();
+                    next.sha256 = sha256_file(&path)?;
+                    return Ok((e, Some(next)));
+                }
+                Ok((e, None))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         for (e, next) in updated {
@@ -2150,8 +2156,8 @@ fn seed_contig(
     });
 }
 
-/// Writes the packed sequence of an entry to `path`; its record has its size and digest, and
-/// gets its place when the chunks are written.
+/// Writes the packed sequence of an entry to `path`; its record has its size and digest (or an
+/// empty digest when `!compress` defers hashing to surviving standalone pieces).
 fn write_packed(
     writer: PackedWriter,
     path: &Path,
@@ -2165,12 +2171,14 @@ fn write_packed(
     let table_bytes = packed.table_bytes();
     let meta_bytes = packed.meta.len() as u64;
     let file = std::fs::File::create_new(path).at(path)?;
-    let mut digest = Sha256::new();
+    let mut digest = compress.then(Sha256::new);
     let mut bytes = 0;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     for part in packed.parts() {
         out.write_all(part).at(path)?;
-        digest.update(part);
+        if let Some(digest) = &mut digest {
+            digest.update(part);
+        }
         bytes += part.len() as u64;
     }
     out.flush().at(path)?;
@@ -2181,8 +2189,23 @@ fn write_packed(
         offset: meta_bytes,
         bytes: bytes - meta_bytes,
         table_bytes,
-        sha256: hex::encode(digest.finalize()),
+        sha256: digest.map_or_else(String::new, |d| hex::encode(d.finalize())),
     })
+}
+
+/// Streams the full file at `path` into SHA-256 and returns the lowercase hex digest.
+fn sha256_file(path: &Path) -> Result<String, IndexError> {
+    let mut file = std::fs::File::open(path).at(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 256 << 10];
+    loop {
+        let read = file.read(&mut buffer).at(path)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// Compresses a final standalone raw piece at `path` in place when Markov-rANS saves at least

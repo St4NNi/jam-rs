@@ -103,30 +103,48 @@ impl SpillCache {
     }
 
     fn put(&self, tier: usize, part: usize, records: &mut Vec<SpillRecord>) {
-        let bytes = records.len() * size_of::<SpillRecord>();
-        if bytes == 0 {
+        if records.is_empty() {
             *lock(&self.tiers[tier][part]) = Some(Vec::new());
             return;
         }
+        // Take in place only with <= 25% slack; otherwise copy exact so budget matches capacity.
+        let tight = records.capacity() <= records.len() + records.len() / 4 + 64;
+        let need = if tight {
+            records.capacity()
+        } else {
+            records.len()
+        } * size_of::<SpillRecord>();
         let reserved = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                cur.checked_add(bytes).filter(|&next| next <= self.budget)
+                cur.checked_add(need).filter(|&next| next <= self.budget)
             });
         if reserved.is_err() {
             return;
         }
-        let saved = if records.capacity() <= records.len() * 2 + 64 {
+        let saved = if tight {
             std::mem::take(records)
         } else {
-            records.to_vec()
+            let mut exact = Vec::with_capacity(records.len());
+            exact.extend_from_slice(records);
+            exact
         };
+        let actual = saved.capacity() * size_of::<SpillRecord>();
+        match actual.cmp(&need) {
+            std::cmp::Ordering::Greater => {
+                self.used.fetch_add(actual - need, Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Less => {
+                self.used.fetch_sub(need - actual, Ordering::Relaxed);
+            }
+            std::cmp::Ordering::Equal => {}
+        }
         *lock(&self.tiers[tier][part]) = Some(saved);
     }
 
     fn take(&self, tier: usize, part: usize) -> Option<Vec<SpillRecord>> {
         let records = lock(&self.tiers[tier][part]).take()?;
-        let bytes = records.len() * size_of::<SpillRecord>();
+        let bytes = records.capacity() * size_of::<SpillRecord>();
         if bytes > 0 {
             self.used.fetch_sub(bytes, Ordering::Relaxed);
         }
@@ -134,9 +152,9 @@ impl SpillCache {
     }
 }
 
-/// Memory budget for caching sorted spill partitions between Pass 1 and Pass 2 (`<= 1 GiB`).
+/// Memory budget for caching sorted spill partitions between Pass 1 and Pass 2 (`<= 192 MiB`).
 fn cache_budget(free: Option<u64>) -> usize {
-    free.map_or(256 << 20, |free| (free / 6).min(1 << 30)) as usize
+    free.map_or(192 << 20, |free| (free / 6).min(192 << 20)) as usize
 }
 
 /// Reusable per-thread buffers for reading and radix-sorting spill partitions.
@@ -232,7 +250,7 @@ impl SeedSpill {
             KeySplit::new(widths.main, PARTITION_BITS),
             KeySplit::new(widths.overflow, OVERFLOW_PARTITION_BITS),
         ];
-        let (main_paths, main_writers) = make("main", 1 << splits[0].file_bits, 1 << 16)?;
+        let (main_paths, main_writers) = make("main", 1 << splits[0].file_bits, 1 << 14)?;
         let (overflow_paths, overflow_writers) =
             make("overflow", 1 << splits[1].file_bits, 1 << 14)?;
         Ok(Self {
@@ -245,6 +263,20 @@ impl SeedSpill {
             positions,
             anchors: positions.then(AnchorStore::new),
         })
+    }
+
+    /// Flushes and closes all spill writers so buffers and descriptors drop before Pass 2.
+    pub(crate) fn flush_writers(&mut self) -> Result<(), IndexError> {
+        for (writers, paths) in self.writers.iter_mut().zip(&self.paths) {
+            for (writer, path) in writers.drain(..).zip(paths) {
+                let writer = writer.into_inner().unwrap_or_else(PoisonError::into_inner);
+                writer
+                    .into_inner()
+                    .map_err(|error| error.into_error())
+                    .at(path)?;
+            }
+        }
+        Ok(())
     }
 
     /// The sorted anchors of each entry with any, empty when the spill keeps none.
@@ -374,7 +406,7 @@ impl SeedSpill {
 
     #[allow(clippy::too_many_arguments)]
     fn write_cached(
-        self,
+        mut self,
         path: &Path,
         forced_bucket_bits: Option<u8>,
         parameters: &Parameters,
@@ -390,18 +422,7 @@ impl SeedSpill {
         if remap.is_some_and(|remap| remap.len() as u64 != entries) {
             return Err(IndexError::Input("an entry order of another shard".into()));
         }
-        for (writer, path) in self
-            .writers
-            .into_iter()
-            .flatten()
-            .zip(self.paths.iter().flatten())
-        {
-            let writer = writer.into_inner().unwrap_or_else(PoisonError::into_inner);
-            writer
-                .into_inner()
-                .map_err(|error| error.into_error())
-                .at(path)?;
-        }
+        self.flush_writers()?;
         let tiers = self.paths.each_ref().map(Vec::as_slice);
         let cache = (spill_budget > 0)
             .then(|| SpillCache::new([tiers[0].len(), tiers[1].len()], spill_budget));
@@ -1674,5 +1695,54 @@ mod tests {
             .map(|_| (random.random::<u64>(), random.random::<u32>()))
             .collect();
         assert_entry_radix_matches(full, &mut scratch);
+    }
+
+    #[test]
+    fn spill_cache_capacity() {
+        assert_eq!(cache_budget(None), 192 << 20);
+        assert_eq!(cache_budget(Some(16 << 30)), 192 << 20);
+        assert_eq!(cache_budget(Some(600 << 20)), 100 << 20);
+        let item = size_of::<SpillRecord>();
+        let cache = SpillCache::new([4, 0], 100 * item);
+        // Oversized buffer copies tightly so capacity stays within budget.
+        let mut big = Vec::with_capacity(1_000);
+        big.resize(
+            40,
+            SpillRecord {
+                key: 1,
+                entry: 0,
+                location: 0,
+            },
+        );
+        cache.put(0, 0, &mut big);
+        assert_eq!(big.capacity(), 1_000);
+        assert_eq!(cache.used.load(Ordering::Relaxed), 40 * item);
+        // Tight buffer is taken in place and charged by full capacity.
+        let mut tight = Vec::with_capacity(55);
+        tight.resize(
+            50,
+            SpillRecord {
+                key: 2,
+                entry: 0,
+                location: 1,
+            },
+        );
+        cache.put(0, 1, &mut tight);
+        assert_eq!(tight.capacity(), 0);
+        assert_eq!(cache.used.load(Ordering::Relaxed), 95 * item);
+        // A third insert exceeding the budget is skipped.
+        let mut extra = vec![
+            SpillRecord {
+                key: 3,
+                entry: 0,
+                location: 2,
+            };
+            10
+        ];
+        cache.put(0, 2, &mut extra);
+        assert!(cache.take(0, 2).is_none());
+        assert_eq!(cache.take(0, 0).unwrap().len(), 40);
+        assert_eq!(cache.take(0, 1).unwrap().len(), 50);
+        assert_eq!(cache.used.load(Ordering::Relaxed), 0);
     }
 }

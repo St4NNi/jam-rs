@@ -2613,3 +2613,38 @@ fn compress_piece_standalone() {
         "standalone bacterial entries should compress below 0.23 B/bp: {jamseq} / {bases}"
     );
 }
+
+/// Similarity builds skip Pass-1 SHA-256 on raw pieces, yet surviving standalone raw entries
+/// receive the exact canonical manifest digest matching an Input-order build.
+#[test]
+fn deferred_raw_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5a25);
+    let entries = vec![
+        vec![
+            random_bases(&mut random, 260_000),
+            random_bases(&mut random, 40_000),
+        ],
+        vec![
+            random_bases(&mut random, 260_000),
+            random_bases(&mut random, 40_000),
+        ],
+    ];
+    let inputs = write_entries(dir.path(), &entries);
+    let input = built(dir.path(), "input", &inputs, EntryOrder::Input);
+    let similar = built(dir.path(), "similar", &inputs, EntryOrder::Similarity);
+    similar.verify().unwrap();
+    assert_exact(&[&similar], &entries);
+    let digests = |shard: &Shard| -> BTreeMap<String, String> {
+        shard
+            .manifest()
+            .entries
+            .iter()
+            .map(|e| (e.name.clone(), e.sequence.as_ref().unwrap().sha256.clone()))
+            .collect()
+    };
+    let expected = digests(&input);
+    let got = digests(&similar);
+    assert!(got.values().all(|hex| hex.len() == 64));
+    assert_eq!(got, expected);
+}
