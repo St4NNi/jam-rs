@@ -1536,7 +1536,7 @@ const SHARED_PAIRS: u64 = 1 << 29;
 /// Header bytes of a packed bucket: its first word, values, seeds and stream bytes.
 const PACKED_HEADER_BYTES: usize = 16;
 /// The zstd level of packed buckets.
-const PACKED_LEVEL: i32 = 3;
+const PACKED_LEVEL: i32 = 1;
 /// A packed bucket replaces the smallest bit-packed one only at this percentage of its size
 /// or less, since reading it decompresses the whole bucket.
 const PACKED_PERCENT: usize = 88;
@@ -1546,7 +1546,7 @@ const WRAPPED: u32 = SHARED_FLAG | PACKED_FLAG;
 /// Header bytes of a wrapped bucket.
 const WRAP_HEADER_BYTES: usize = 8;
 /// Smaller buckets stay plain, so a lookup reads them in place.
-const WRAP_BYTES: usize = 128;
+const WRAP_BYTES: usize = 256;
 /// The most bytes of packed buffers a thread keeps for its next bucket.
 const SPARE_BYTES: usize = 4 << 20;
 
@@ -1924,8 +1924,9 @@ fn encode_locator_with(
     let mut inline_plan = None;
     let mut id_spec = ValueSpec::default();
 
-    // Evaluate Plain only when it can realistically beat Layered/Named uncompressed.
-    let need_plain = !can_layer || (simple_count * 2 <= work.other_pairs.len() + 64);
+    // Evaluate Plain and Layered only when Named cannot already dominate uncompressed.
+    let need_plain =
+        (!can_layer && !can_name) || (simple_count * 2 <= work.other_pairs.len() + 64 && named_count < 4);
     if need_plain {
         let plan = plan_plain(
             seed_pairs,
@@ -1940,7 +1941,7 @@ fn encode_locator_with(
         plain_plan = Some(plan);
     }
 
-    if can_layer {
+    if can_layer && !(can_name && named_count >= 4) {
         let inner = if work.other_pairs.is_empty() {
             0
         } else {
