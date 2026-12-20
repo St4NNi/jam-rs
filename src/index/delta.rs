@@ -11,7 +11,9 @@ use super::packed::{
     raw_tile_payload, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
-use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
+use crate::seeds::Seeder;
+#[cfg(test)]
+use crate::seeds::{Kmer, SeedScratch, base_code};
 use crate::storage::{ReadAt, ReadCost, lock};
 use hashbrown::hash_map::Entry;
 use integer_encoding::VarInt;
@@ -159,6 +161,20 @@ impl DeltaOptions {
 /// The contigs of one entry, each a name and its bases.
 pub(crate) type EntryContigs<'a> = &'a [(&'a [u8], &'a [u8])];
 
+/// Pre-unpacked entry passed into delta encoding without an ASCII round-trip.
+pub(crate) struct RawMember {
+    pub table: ContigTable,
+    pub names: Vec<Vec<u8>>,
+    pub codes: Vec<u8>,
+}
+
+/// Representative input: ASCII contigs, a pre-unpacked whole entry, or pre-unpacked slot codes.
+enum RepInput<'a> {
+    Ascii(EntryContigs<'a>),
+    Raw(&'a RawMember),
+    SlotCodes(&'a [u8]),
+}
+
 /// The members of a cluster after its representative, read when an encode needs them: a batch
 /// at a time while it maps them and once more for their literal spans, so it never holds the
 /// bases of all of them.
@@ -173,6 +189,18 @@ pub(crate) trait Members: Sync {
         index: usize,
         visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError>;
+    /// Optional fast path supplying pre-unpacked 0..=3 codes, contig table, and names.
+    fn with_codes<T>(
+        &self,
+        _index: usize,
+        _visit: impl FnOnce(&RawMember) -> Result<T, IndexError>,
+    ) -> Result<Option<T>, IndexError> {
+        Ok(None)
+    }
+    /// True when `with_member` yields 0..=3 base codes instead of ASCII bytes (for slot packs).
+    fn is_codes(&self) -> bool {
+        false
+    }
     /// Input contig index of each stored contig of the representative, when reordered.
     fn rep_order(&self) -> &[u32] {
         &[]
@@ -216,6 +244,35 @@ pub(crate) trait Slots: Sync {
         index: usize,
         visit: impl FnOnce(&[u8]) -> Result<T, IndexError>,
     ) -> Result<T, IndexError>;
+    /// True when `with_slot` supplies pre-unpacked 0..=3 base codes rather than ASCII bytes.
+    fn is_codes(&self) -> bool {
+        false
+    }
+}
+
+/// Slot slice whose sequences are already unpacked 0..=3 base codes.
+pub(crate) struct CodeSlots<'a>(pub &'a [&'a [u8]]);
+
+impl Slots for CodeSlots<'_> {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn bases(&self) -> u64 {
+        self.0.iter().map(|codes| codes.len() as u64).sum()
+    }
+
+    fn with_slot<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(&[u8]) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        visit(self.0[index])
+    }
+
+    fn is_codes(&self) -> bool {
+        true
+    }
 }
 
 impl Slots for [&[u8]] {
@@ -254,6 +311,10 @@ impl<S: Slots + ?Sized> Members for SlotMembers<'_, S> {
         visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         self.0.with_slot(index, |bases| visit(&[(&[][..], bases)]))
+    }
+
+    fn is_codes(&self) -> bool {
+        self.0.is_codes()
     }
 }
 
@@ -310,7 +371,37 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
-    encode(rep, members, seeder, options, Form::Contigs, None, 0, None)?.ok_or_else(layout_wrong)
+    encode(
+        RepInput::Ascii(rep),
+        members,
+        seeder,
+        options,
+        Form::Contigs,
+        None,
+        0,
+        None,
+    )?
+    .ok_or_else(layout_wrong)
+}
+
+/// Encodes a whole-entry cluster whose representative is already unpacked to 0..=3 base codes.
+pub(crate) fn encode_raw<M: Members + ?Sized>(
+    rep: &RawMember,
+    members: &M,
+    seeder: &Seeder,
+    options: &DeltaOptions,
+) -> Result<EncodedCluster, IndexError> {
+    encode(
+        RepInput::Raw(rep),
+        members,
+        seeder,
+        options,
+        Form::Contigs,
+        None,
+        0,
+        None,
+    )?
+    .ok_or_else(layout_wrong)
 }
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
@@ -352,8 +443,13 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
     max_bytes: Option<u64>,
 ) -> Result<Option<EncodedCluster>, IndexError> {
     let members = SlotMembers(slots);
+    let rep_in = if slots.is_codes() {
+        RepInput::SlotCodes(rep)
+    } else {
+        RepInput::Ascii(&[(&[][..], rep)])
+    };
     encode(
-        &[(&[][..], rep)],
+        rep_in,
         &members,
         seeder,
         options,
@@ -368,7 +464,7 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
 /// reference tiles each followed by its nonempty slices, then the literal tiles of each entry.
 #[allow(clippy::too_many_arguments)]
 fn encode<M: Members + ?Sized>(
-    rep: EntryContigs<'_>,
+    rep: RepInput<'_>,
     members: &M,
     seeder: &Seeder,
     options: &DeltaOptions,
@@ -378,9 +474,24 @@ fn encode<M: Members + ?Sized>(
     max_bytes: Option<u64>,
 ) -> Result<Option<EncodedCluster>, IndexError> {
     options.validate()?;
-    let (mut rep_shape, _) = form.describe(rep)?;
+    let cut = delta_cut(seeder, form);
+    let (mut rep_shape, mut reference) = match rep {
+        RepInput::Ascii(contigs) => {
+            let (shape, _) = form.describe(contigs)?;
+            let reference = Reference::new_with_cut(contigs, seeder, cut, options.repeat_rescue)?;
+            (shape, reference)
+        }
+        RepInput::Raw(raw) => {
+            let (meta, chunks) = pack_raw_meta(&raw.table, &raw.names)?;
+            let reference = Reference::from_raw(raw, seeder, cut, options.repeat_rescue)?;
+            (Shape::Contigs(meta, chunks), reference)
+        }
+        RepInput::SlotCodes(codes) => {
+            let reference = Reference::from_codes(codes, seeder, cut, options.repeat_rescue)?;
+            (Shape::Slot(codes.len() as u64), reference)
+        }
+    };
     rep_shape.set_order(members.rep_order());
-    let mut reference = Reference::new(rep, seeder, options.repeat_rescue)?;
     let rep_bases = reference.length();
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
@@ -393,32 +504,30 @@ fn encode<M: Members + ?Sized>(
         Form::Contigs => MIN_PIECE,
         Form::Slots => MIN_SLOT_PIECE,
     };
+    let raw_slots = members.is_codes();
     if form == Form::Slots && leader_count > 1 && count > 0 {
         // Multi-leader slot pack: seed all distinct router leaders into the reference in one
         // pass, orient once, then map all followers in one parallel pass; `prune_lone` drops
         // any uncopied leader stretches automatically.
         let leaders_after = (leader_count - 1).min(count);
+        let k = reference.k as usize;
         let prepared = (0..leaders_after)
             .into_par_iter()
-            .map_init(
-                || SeedScratch::new(seeder.scheme()),
-                |scratch, at| {
-                    members.with_member(at, |contigs| {
-                        let bases = contigs.first().map_or(&[][..], |&(_, b)| b);
-                        let codes: Vec<u8> =
-                            bases.iter().map(|&b| base_code(b).unwrap_or(0)).collect();
-                        let mut seeds = Vec::new();
-                        if bases.len() as u64 >= least {
-                            seeder.seeds_into(bases, scratch, |kmer| {
-                                if let Some(seed) = Seed::from_kmer(kmer) {
-                                    seeds.push(seed);
-                                }
-                            });
-                        }
-                        Ok((codes, seeds))
-                    })
-                },
-            )
+            .map(|at| {
+                members.with_member(at, |contigs| {
+                    let bases = contigs.first().map_or(&[][..], |&(_, b)| b);
+                    let codes = if raw_slots {
+                        bases.to_vec()
+                    } else {
+                        bytes_to_codes(bases)
+                    };
+                    let mut seeds = Vec::new();
+                    if bases.len() as u64 >= least {
+                        scan_delta_seeds(&codes, k, cut, &mut seeds);
+                    }
+                    Ok((codes, seeds))
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         for (at, (codes, seeds)) in prepared.into_iter().enumerate() {
             let member = at as u32 + 1;
@@ -449,29 +558,22 @@ fn encode<M: Members + ?Sized>(
         if leaders_after < count {
             let mapper = Mapper {
                 reference: &reference,
-                seeder,
                 tile,
                 min_piece,
             };
             let followers = (leaders_after..count)
                 .into_par_iter()
-                .map_init(
-                    || SeedScratch::new(seeder.scheme()),
-                    |scratch, at| {
-                        let member = at as u32 + 1;
-                        members.with_member(at, |contigs| {
-                            mapper.member(
-                                contigs,
-                                member,
-                                form,
-                                u64::MAX,
-                                true,
-                                stash_left,
-                                scratch,
-                            )
-                        })
-                    },
-                )
+                .map(|at| {
+                    let member = at as u32 + 1;
+                    members.with_member(at, |contigs| {
+                        if raw_slots {
+                            let codes = contigs.first().map_or(&[][..], |&(_, b)| b);
+                            mapper.slot_codes(codes, member, u64::MAX, true, stash_left)
+                        } else {
+                            mapper.member(contigs, member, form, u64::MAX, true, stash_left)
+                        }
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             drafts.extend(followers);
         }
@@ -481,30 +583,30 @@ fn encode<M: Members + ?Sized>(
             let end = (first + step).min(count);
             let mapper = Mapper {
                 reference: &reference,
-                seeder,
                 tile,
                 min_piece,
             };
             let mapped = (first..end)
                 .into_par_iter()
-                .map_init(
-                    || SeedScratch::new(seeder.scheme()),
-                    |scratch, at| {
-                        let member = at as u32 + 1;
-                        let allow_rescue = (member as usize) >= leader_count;
-                        members.with_member(at, |contigs| {
-                            mapper.member(
-                                contigs,
-                                member,
-                                form,
-                                least,
-                                allow_rescue,
-                                stash_left,
-                                scratch,
-                            )
-                        })
-                    },
-                )
+                .map(|at| {
+                    let member = at as u32 + 1;
+                    let allow_rescue = (member as usize) >= leader_count;
+                    if form == Form::Contigs
+                        && let Some(draft) = members.with_codes(at, |raw| {
+                            mapper.member_raw(raw, member, least, allow_rescue, stash_left)
+                        })?
+                    {
+                        return Ok(draft);
+                    }
+                    members.with_member(at, |contigs| {
+                        if raw_slots {
+                            let codes = contigs.first().map_or(&[][..], |&(_, b)| b);
+                            mapper.slot_codes(codes, member, least, allow_rescue, stash_left)
+                        } else {
+                            mapper.member(contigs, member, form, least, allow_rescue, stash_left)
+                        }
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut fresh = Reference::after(&reference);
             let mut fresh_dirty = false;
@@ -517,7 +619,6 @@ fn encode<M: Members + ?Sized>(
                     let allow_rescue = (draft.member as usize) >= leader_count;
                     if draft.add_novel(
                         &mut fresh,
-                        seeder,
                         tile,
                         (least, min_piece),
                         allow_rescue,
@@ -576,8 +677,20 @@ fn encode<M: Members + ?Sized>(
                 let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
                 stash_left.fetch_add(held, Ordering::Relaxed);
                 Ok(draft.take_stashed(tile))
+            } else if form == Form::Contigs
+                && let Some(res) =
+                    members.with_codes(at, |raw| Ok(draft.take_raw_codes(&raw.codes, tile)))?
+            {
+                Ok(res)
             } else {
-                members.with_member(at, |contigs| Ok(draft.take_codes(contigs, tile)))
+                members.with_member(at, |contigs| {
+                    if raw_slots {
+                        let codes = contigs.first().map_or(&[][..], |&(_, b)| b);
+                        Ok(draft.take_raw_codes(codes, tile))
+                    } else {
+                        Ok(draft.take_codes(contigs, tile))
+                    }
+                })
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -6488,16 +6601,22 @@ const SEED_REV_BIT: u32 = 1 << 31;
 const SEED_POS_MASK: u32 = !SEED_REV_BIT;
 
 impl Seed {
+    #[cfg(test)]
     #[inline]
     fn from_kmer(kmer: Kmer) -> Option<Self> {
-        let pos = u32::try_from(kmer.position).ok()?;
+        Self::from_parts(kmer.hash, kmer.position as usize, kmer.reverse)
+    }
+
+    #[inline]
+    fn from_parts(hash: u64, pos: usize, reverse: bool) -> Option<Self> {
+        let pos = u32::try_from(pos).ok()?;
         if pos & SEED_REV_BIT != 0 {
             return None;
         }
         Some(Self {
-            hash_lo: kmer.hash as u32,
-            hash_hi: (kmer.hash >> 32) as u32,
-            pos_rev: pos | if kmer.reverse { SEED_REV_BIT } else { 0 },
+            hash_lo: hash as u32,
+            hash_hi: (hash >> 32) as u32,
+            pos_rev: pos | if reverse { SEED_REV_BIT } else { 0 },
         })
     }
 
@@ -6587,7 +6706,6 @@ impl Draft {
     fn add_novel(
         &mut self,
         fresh: &mut Reference,
-        seeder: &Seeder,
         tile: u64,
         (least, min_piece): (u64, u64),
         allow_rescue: bool,
@@ -6600,7 +6718,6 @@ impl Draft {
             let (contig_start, contig_len) = (range.start, range.end - range.start);
             let mapper = Mapper {
                 reference: &*fresh,
-                seeder,
                 tile,
                 min_piece,
             };
@@ -6665,6 +6782,10 @@ impl Draft {
     /// Sets the tiles and literal spans of the member and returns its literal base codes and stats.
     fn take_codes(&mut self, contigs: EntryContigs<'_>, tile: u64) -> (Vec<u8>, MemberStats) {
         let codes = codes_of(contigs);
+        self.take_raw_codes(&codes, tile)
+    }
+
+    fn take_raw_codes(&mut self, codes: &[u8], tile: u64) -> (Vec<u8>, MemberStats) {
         let (mut stats, mut literal) = self.collect_meta(tile);
         for &(start, length) in &self.placement.literals {
             literal.extend_from_slice(&codes[start as usize..(start + length) as usize]);
@@ -8527,6 +8648,47 @@ fn describe_codes(
     }
 }
 
+/// Encodes `table` and `names` into cluster metadata without rescanning base bytes.
+fn pack_raw_meta(
+    table: &ContigTable,
+    names: &[Vec<u8>],
+) -> Result<(ContigMeta, Vec<Vec<u8>>), IndexError> {
+    let mut name_chunks = Vec::with_capacity(names.len().div_ceil(NAME_CHUNK));
+    let mut chunk_buf = Vec::new();
+    let mut in_chunk = 0usize;
+    for name in names {
+        if name.is_empty() || name.iter().any(u8::is_ascii_whitespace) {
+            return Err(IndexError::Input(format!(
+                "contig name {:?} is empty or holds white space",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        chunk_buf.extend_from_slice(name);
+        chunk_buf.push(b'\n');
+        in_chunk += 1;
+        if in_chunk == NAME_CHUNK {
+            let mut stored = Vec::new();
+            encode_block(&chunk_buf, &mut stored)?;
+            name_chunks.push(stored);
+            chunk_buf.clear();
+            in_chunk = 0;
+        }
+    }
+    if in_chunk > 0 {
+        let mut stored = Vec::new();
+        encode_block(&chunk_buf, &mut stored)?;
+        name_chunks.push(stored);
+    }
+    let mut encoded = Vec::new();
+    let runs_offset = table.encode(&mut encoded);
+    let meta = ContigMeta {
+        table: encoded,
+        runs_offset,
+        input_order: Vec::new(),
+    };
+    Ok((meta, name_chunks))
+}
+
 /// The stored contig table and chunked zstd names of one whole entry, built without 2-bit packing.
 fn pack_meta(
     contigs: EntryContigs<'_>,
@@ -8568,34 +8730,84 @@ fn pack_meta_codes(contigs: EntryContigs<'_>, keep_codes: bool) -> Result<Packed
             in_chunk = 0;
         }
         lengths.push(bases.len() as u64);
-        for &byte in bases {
-            match base_code(byte) {
-                Some(code) => {
-                    if keep_codes {
-                        codes.push(code);
+        if keep_codes {
+            let dst_start = codes.len();
+            codes.resize(dst_start + bases.len(), 0);
+            let dst = &mut codes[dst_start..];
+            let mut i = 0usize;
+            while i + 8 <= bases.len() {
+                let c0 = CODE_LUT[bases[i] as usize];
+                let c1 = CODE_LUT[bases[i + 1] as usize];
+                let c2 = CODE_LUT[bases[i + 2] as usize];
+                let c3 = CODE_LUT[bases[i + 3] as usize];
+                let c4 = CODE_LUT[bases[i + 4] as usize];
+                let c5 = CODE_LUT[bases[i + 5] as usize];
+                let c6 = CODE_LUT[bases[i + 6] as usize];
+                let c7 = CODE_LUT[bases[i + 7] as usize];
+                if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 4 {
+                    dst[i] = c0;
+                    dst[i + 1] = c1;
+                    dst[i + 2] = c2;
+                    dst[i + 3] = c3;
+                    dst[i + 4] = c4;
+                    dst[i + 5] = c5;
+                    dst[i + 6] = c6;
+                    dst[i + 7] = c7;
+                } else {
+                    for k in 0..8 {
+                        let byte = bases[i + k];
+                        let code = CODE_LUT[byte as usize];
+                        if code < 4 {
+                            dst[i + k] = code;
+                        } else {
+                            push_run(&mut runs, pos + k as u64, byte);
+                        }
                     }
                 }
-                None => {
-                    if keep_codes {
-                        codes.push(0);
-                    }
-                    let upper = byte.to_ascii_uppercase();
-                    if let Some(run) = runs.last_mut()
-                        && run.byte == upper
-                        && run.start + u64::from(run.length) == pos
-                        && run.length < u32::MAX
-                    {
-                        run.length += 1;
-                    } else {
-                        runs.push(Run {
-                            start: pos,
-                            length: 1,
-                            byte: upper,
-                        });
-                    }
-                }
+                i += 8;
+                pos += 8;
             }
-            pos += 1;
+            while i < bases.len() {
+                let byte = bases[i];
+                let code = CODE_LUT[byte as usize];
+                if code < 4 {
+                    dst[i] = code;
+                } else {
+                    push_run(&mut runs, pos, byte);
+                }
+                i += 1;
+                pos += 1;
+            }
+        } else {
+            let mut i = 0usize;
+            while i + 8 <= bases.len() {
+                let acc = CODE_LUT[bases[i] as usize]
+                    | CODE_LUT[bases[i + 1] as usize]
+                    | CODE_LUT[bases[i + 2] as usize]
+                    | CODE_LUT[bases[i + 3] as usize]
+                    | CODE_LUT[bases[i + 4] as usize]
+                    | CODE_LUT[bases[i + 5] as usize]
+                    | CODE_LUT[bases[i + 6] as usize]
+                    | CODE_LUT[bases[i + 7] as usize];
+                if acc >= 4 {
+                    for k in 0..8 {
+                        let byte = bases[i + k];
+                        if CODE_LUT[byte as usize] >= 4 {
+                            push_run(&mut runs, pos + k as u64, byte);
+                        }
+                    }
+                }
+                i += 8;
+                pos += 8;
+            }
+            while i < bases.len() {
+                let byte = bases[i];
+                if CODE_LUT[byte as usize] >= 4 {
+                    push_run(&mut runs, pos, byte);
+                }
+                i += 1;
+                pos += 1;
+            }
         }
     }
     if in_chunk > 0 {
@@ -8689,11 +8901,66 @@ fn unpack_bits(bytes: &[u8], bits: usize) -> Result<Box<[u64]>, IndexError> {
     Ok(words.into_boxed_slice())
 }
 
+/// Lookup table mapping ASCII DNA bases to 0..3 and any ambiguity byte to 4.
+const CODE_LUT: [u8; 256] = {
+    let mut table = [4u8; 256];
+    table[b'A' as usize] = 0;
+    table[b'a' as usize] = 0;
+    table[b'C' as usize] = 1;
+    table[b'c' as usize] = 1;
+    table[b'G' as usize] = 2;
+    table[b'g' as usize] = 2;
+    table[b'T' as usize] = 3;
+    table[b't' as usize] = 3;
+    table
+};
+
+#[inline]
+fn push_run(runs: &mut Vec<Run>, pos: u64, byte: u8) {
+    let upper = byte.to_ascii_uppercase();
+    if let Some(run) = runs.last_mut()
+        && run.byte == upper
+        && run.start + u64::from(run.length) == pos
+        && run.length < u32::MAX
+    {
+        run.length += 1;
+    } else {
+        runs.push(Run {
+            start: pos,
+            length: 1,
+            byte: upper,
+        });
+    }
+}
+
+fn fill_base_codes(bases: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(bases.len(), 0);
+    for (dst, &byte) in out.iter_mut().zip(bases) {
+        let code = CODE_LUT[byte as usize];
+        *dst = if code < 4 { code } else { 0 };
+    }
+}
+
+fn bytes_to_codes(bases: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    fill_base_codes(bases, &mut out);
+    out
+}
+
 /// Per-base codes (A for bytes other than A, C, G, T) of all contigs.
 fn codes_of(contigs: EntryContigs<'_>) -> Vec<u8> {
-    (contigs.iter())
-        .flat_map(|(_, bases)| bases.iter().map(|&byte| base_code(byte).unwrap_or(0)))
-        .collect()
+    let total: usize = contigs.iter().map(|(_, b)| b.len()).sum();
+    let mut out = vec![0u8; total];
+    let mut at = 0usize;
+    for &(_, bases) in contigs {
+        for &byte in bases {
+            let code = CODE_LUT[byte as usize];
+            out[at] = if code < 4 { code } else { 0 };
+            at += 1;
+        }
+    }
+    out
 }
 
 /// The first `bases` codes of packed bytes.
