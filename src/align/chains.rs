@@ -374,6 +374,18 @@ impl TileAnchors {
         Some(count)
     }
 
+    /// Strand-general packed empty-window proof delegating to `packed_empty_oriented`.
+    pub(crate) fn prove_packed(
+        table: &QueryTable,
+        low: Option<&QueryTable>,
+        bases: PackedBases<'_>,
+        reverse: bool,
+        dense_bytes: usize,
+        max_examined: u64,
+    ) -> Option<usize> {
+        packed_empty_oriented(table, low, bases, reverse, dense_bytes, max_examined)
+    }
+
     /// Approximate heap and inline bytes held by this tile anchor index.
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()

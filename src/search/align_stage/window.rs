@@ -5,8 +5,8 @@
 
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, Walk, ascii_empty, chains_with_anchors,
-    dense_walks, forward_extent, packed_empty,
+    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, TileAnchors, Walk, ascii_empty,
+    chains_with_anchors, dense_walks, forward_extent, packed_empty,
 };
 use crate::index::PackedSequence;
 use std::mem::size_of;
@@ -98,10 +98,10 @@ const PROBE: u32 = 16;
 const DECAY: u32 = 1_024;
 
 impl LendGate {
-    /// Whether to try the next lent window: within the warmup, while at least half of the tries
+    /// Whether to try the next lent window: within the warmup, while at least a quarter of tries
     /// held, else one in `PROBE`. A window not tried is read, so the gate never changes results.
     fn open(&mut self) -> bool {
-        if self.tries < WARMUP || 2 * self.proofs >= self.tries {
+        if self.tries < WARMUP || 4 * self.proofs >= self.tries {
             return true;
         }
         self.skipped = self.skipped.wrapping_add(1);
@@ -415,6 +415,25 @@ pub(super) fn empty_window(
     RoundWindow::Empty(range)
 }
 
+/// Oriented packed-base empty proof shared by clean-frame and lent-copy checks.
+fn prove_packed_view(
+    chunks: &[&[u8]],
+    first: usize,
+    len: usize,
+    reverse: bool,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+) -> Option<usize> {
+    let bases = PackedBases { chunks, first, len };
+    let low = query.low.as_ref();
+    let (dense, examined) = (config.max_dense_bytes, config.max_examined);
+    if reverse {
+        TileAnchors::prove_packed(&query.table, low, bases, true, dense, examined)
+    } else {
+        packed_empty(&query.table, low, bases, dense, examined)
+    }
+}
+
 /// The anchors of window `range` when its clean packed bases prove that it gives no chain and no
 /// dense walk; `None` when that is not proven. A damaged frame is an error, never a proof.
 fn proven_empty(
@@ -437,20 +456,17 @@ fn proven_empty(
     if copied && !gate.open() {
         return Ok(None);
     }
-    let prove = |chunks: &[&[u8]], first: usize, len: usize| {
-        let bases = PackedBases { chunks, first, len };
-        let low = query.low.as_ref();
-        let (dense, examined) = (config.max_dense_bytes, config.max_examined);
-        packed_empty(&query.table, low, bases, dense, examined)
+    let prove = |chunks: &[&[u8]], first: usize, len: usize, reverse: bool| {
+        prove_packed_view(chunks, first, len, reverse, query, config)
     };
     let (contig, range) = (contig as usize, range.clone());
     let proven = match copied {
         true => packed.visit_copied(contig, range, |v| {
-            prove(v.chunks, v.first_base_offset, v.len)
+            prove(v.chunks, v.first_base_offset, v.len, false)
         }),
         false => {
             (packed.visit_clean_packed(contig, range, |v| {
-                prove(v.chunks, v.first_base_offset, v.len)
+                prove(v.chunks, v.first_base_offset, v.len, false)
             }))?
         }
     };
