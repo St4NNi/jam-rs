@@ -6013,6 +6013,7 @@ struct Parsed {
     pieces: Vec<Piece>,
     steps: Vec<Step>,
     ends: Vec<u32>,
+    sums: Vec<(u64, u64)>,
     inserted: Vec<u8>,
 }
 
@@ -6154,7 +6155,10 @@ fn read_slice(
     let wrong = layout_wrong;
     let mut values = Values(bytes);
     let count = values.count()?;
-    let mut parsed = Parsed::default();
+    let mut parsed = Parsed {
+        sums: vec![(0, 0)],
+        ..Parsed::default()
+    };
     let mut last = Piece::default();
     for _ in 0..count {
         let member = add_zigzag(u64::from(last.member), values.long()?);
@@ -6198,24 +6202,46 @@ fn read_slice(
     }
 }
 
-/// Reads one script that `put_script` stored into the steps and inserted bytes of `parsed`.
+/// Reads one script that `put_script` stored into the steps and inserted bytes of `parsed`,
+/// recording its `(passed, made)` totals in the same pass.
 fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexError> {
     let count = values.count()?;
     parsed.steps.reserve(count);
     let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
+    let (mut passed, mut made) = (0u64, 0u64);
     for _ in 0..count {
         let head = values.long()?;
         if head & 1 == 0 {
-            Step::push_snp(&mut parsed.steps, short(head >> 1)?, 2)?;
+            let skip = short(head >> 1)?;
+            let step = u64::from(skip) + 1;
+            passed += step;
+            made += step;
+            Step::push_snp(&mut parsed.steps, skip, 2)?;
             continue;
         }
         let skip = short(head >> 3)?;
+        let skip_u64 = u64::from(skip);
         match head & 7 {
-            HEAD_TV1 => Step::push_snp(&mut parsed.steps, skip, 1)?,
-            HEAD_TV3 => Step::push_snp(&mut parsed.steps, skip, 3)?,
-            HEAD_DEL => Step::push_del(&mut parsed.steps, skip, values.short()?)?,
+            HEAD_TV1 => {
+                passed += skip_u64 + 1;
+                made += skip_u64 + 1;
+                Step::push_snp(&mut parsed.steps, skip, 1)?;
+            }
+            HEAD_TV3 => {
+                passed += skip_u64 + 1;
+                made += skip_u64 + 1;
+                Step::push_snp(&mut parsed.steps, skip, 3)?;
+            }
+            HEAD_DEL => {
+                let length = values.short()?;
+                passed += skip_u64 + u64::from(length);
+                made += skip_u64;
+                Step::push_del(&mut parsed.steps, skip, length)?;
+            }
             _ => {
                 let length = values.short()?;
+                passed += skip_u64;
+                made += skip_u64 + u64::from(length);
                 let at = short(parsed.inserted.len() as u64)?;
                 let packed = values.take((length as usize).div_ceil(4))?;
                 parsed.inserted.extend_from_slice(packed);
@@ -6224,6 +6250,7 @@ fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexE
         }
     }
     parsed.ends.push(short(parsed.steps.len() as u64)?);
+    parsed.sums.push((passed, made));
     Ok(())
 }
 
@@ -6321,9 +6348,8 @@ impl SliceIndex {
         };
         let slice = read_slice(&decode_block(stored, BLOCK_LIMIT)?, place)?;
         // Each script must rebuild the length of every piece that names it.
-        let sums = script_sums(&slice.steps, &slice.ends);
         let rebuilt = |piece: &Placed| {
-            let (passed, made) = sums[piece.script as usize];
+            let (passed, made) = slice.sums[piece.script as usize];
             let rep_length = u64::from(piece.rep_length);
             passed <= rep_length && made + rep_length - passed == u64::from(piece.length)
         };
@@ -6391,6 +6417,7 @@ fn script_steps<'a>(steps: &'a [Step], ends: &[u32], id: u32) -> &'a [Step] {
 /// What each script of a slice passes and makes, the exact copy (script 0) first: the oriented
 /// reference bases its edits pass, and the member bases they make. A script fits `rep_length`
 /// bases when it passes no more, and then makes `made + rep_length - passed` member bases.
+#[cfg(test)]
 fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
     let mut sums = Vec::with_capacity(ends.len() + 1);
     sums.push((0, 0));
