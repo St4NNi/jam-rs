@@ -33,17 +33,20 @@ pub(crate) use reuse::{ExactReuse, ReuseCounts};
 
 use super::{LocatedEntry, SearchControl, Stopped};
 use crate::align::{
-    AlignmentError, AlignmentWorkspace, Anchor, Budgeted, ChainAlignCache, Interval, JoinScratch,
+    AlignmentError, AlignmentWorkspace, Anchor, Budgeted, ChainAlignCache, DRIFT_MARGIN, Interval,
+    JoinScratch, forward_extent, split_by_drift,
 };
 use crate::decide::{DecideError, Decision, DecisionRule, Fragment};
 use crate::index::{ExactKey, IndexError, PackedSequence};
 use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
-use reuse::{Claim, ClaimKind, ContigInput, CopyInput, CopySpan, Reused, TileProbe};
+use reuse::{
+    ChainBand, Claim, ClaimKind, ContigInput, CopyInput, CopySpan, LiftMeta, Reused, TileProbe,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 use window::RoundWindow;
 
@@ -462,16 +465,18 @@ struct Prepared {
     work: AlignWork,
     reach: Option<Vec<Interval>>,
     bytes: usize,
+    lift: Option<LiftMeta>,
 }
 
 /// The reuse claim of one contig, with its preparation once it leads.
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
-/// How a contig enters reuse: fully proven empty, by bases, by reference copy with optional bases,
-/// or by copy key alone.
+/// How a contig enters reuse: fully proven empty, lifted from a shifted leader, by bases, by
+/// reference copy with optional bases, or by copy key alone.
 enum ContigKey {
     Empty(Vec<(Range<u64>, usize)>),
     EmptyOne(Range<u64>, usize),
+    Lifted(Arc<Reused>),
     Bases(ContigInput),
     Copy(CopyInput, Option<ContigInput>),
     Keyed(CopyInput),
@@ -604,6 +609,7 @@ impl EntryRequest<'_> {
             required,
             precomputed,
             cache,
+            reuse,
             &mut claims,
             parallel,
         );
@@ -787,12 +793,27 @@ impl EntryRequest<'_> {
                     {
                         claim.kind = ClaimKind::Own;
                     }
+                    let lift = if matches!(claim.kind, ClaimKind::Lead(_))
+                        && work.widenings == 0
+                        && windows.ranges.len() == 1
+                        && let [Some(copy_span)] = claim.copied.as_slice()
+                        && let Some([RoundWindow::Read(win)]) = round.prepared.as_deref()
+                    {
+                        self.lift_meta(windows.contig, *copy_span, win)
+                    } else {
+                        None
+                    };
                     if !keep {
                         round.prepared = None;
                     }
                     if matches!(claim.kind, ClaimKind::Lead(_)) {
                         let reach = reach.clone();
-                        held = Some(Prepared { work, reach, bytes });
+                        held = Some(Prepared {
+                            work,
+                            reach,
+                            bytes,
+                            lift,
+                        });
                     }
                     Ok((round, reach))
                 });
@@ -861,6 +882,7 @@ impl EntryRequest<'_> {
         required: Option<u64>,
         precomputed: Option<EntryAnchors<'_>>,
         cache: Option<&ChainAlignCache>,
+        reuse: Option<&ExactReuse>,
         claims: &mut [ContigClaim<'_>],
         parallel: bool,
     ) -> bool {
@@ -934,7 +956,62 @@ impl EntryRequest<'_> {
                         .iter()
                         .all(|f| f.alignment.contig_interval.start >= claim.base)
                 {
-                    let charges = list.iter().map(place::fragment_bytes).collect();
+                    let charges: Vec<usize> = list.iter().map(place::fragment_bytes).collect();
+                    if let (Some(reuse), Some(mut meta)) = (reuse, held.lift) {
+                        let copy = meta.copy;
+                        let qlen = self.query.length();
+                        let match_s = self.config.band.alignment.match_score;
+                        let mut exact_need = None;
+                        let mut valid = true;
+                        for f in list {
+                            let iv = f.alignment.contig_interval;
+                            let w_lo = iv.start - claim.base;
+                            let w_hi = iv.end - claim.base;
+                            if w_hi > copy.end - copy.start {
+                                valid = false;
+                                break;
+                            }
+                            let (r_lo, r_hi) = if copy.reverse {
+                                (copy.end - w_hi, copy.end - w_lo)
+                            } else {
+                                (copy.start + w_lo, copy.start + w_hi)
+                            };
+                            meta.occ.start = meta.occ.start.min(r_lo);
+                            meta.occ.end = meta.occ.end.max(r_hi);
+                            if meta.single_diag
+                                && list.len() == 1
+                                && f.alignment.query_interval.start == 0
+                                && f.alignment.query_interval.end == qlen
+                                && i64::from(f.alignment.score)
+                                    == i64::from(match_s).saturating_mul(qlen as i64)
+                            {
+                                exact_need = Some(r_lo..r_hi);
+                            }
+                        }
+                        if valid {
+                            if let Some(exact) = exact_need {
+                                meta.need = exact;
+                                meta.unclipped = true;
+                            } else if meta.unclipped {
+                                meta.need.start = meta.need.start.min(meta.occ.start);
+                                meta.need.end = meta.need.end.max(meta.occ.end);
+                            }
+                            if meta.unclipped {
+                                reuse.store_region(
+                                    meta,
+                                    list,
+                                    claim.base,
+                                    &charges,
+                                    held.work,
+                                    contig_work,
+                                    held.bytes,
+                                    bytes,
+                                    u64::from(self.config.anchors.a),
+                                    u64::from(self.config.anchors.stride),
+                                );
+                            }
+                        }
+                    }
                     lead.fill(Reused {
                         base: claim.base,
                         prepare_work: held.work,
@@ -1036,6 +1113,7 @@ impl EntryRequest<'_> {
                 None => Claim::own(),
                 Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
                 Some(ContigKey::EmptyOne(range, anchors)) => Claim::proven_one(range, anchors),
+                Some(ContigKey::Lifted(done)) => Claim::hit(done),
                 Some(ContigKey::Bases(input)) => reuse.claim(input),
                 Some(ContigKey::Copy(copy, input)) => {
                     reuse.claim_copy(copy, input, || self.contig_input(window))
@@ -1108,6 +1186,127 @@ impl EntryRequest<'_> {
             claims.push(claim);
         }
         Some(claims)
+    }
+
+    /// Captures reference-coordinate bounds and exact DP flank margins for a closed single-window
+    /// exact-copy leader so shifted copies can lift its fragments without re-aligning.
+    fn lift_meta(
+        &self,
+        contig: u32,
+        copy: CopySpan,
+        win: &window::PreparedWindow,
+    ) -> Option<LiftMeta> {
+        if window::proofs_disabled()
+            || self.query.table.circular()
+            || self.query.table.is_periodic()
+            || !win.walks.is_empty()
+            || !win.reverse.is_empty()
+            || win.chains.is_empty()
+        {
+            return None;
+        }
+        let wlen = win.bases.len() as u64;
+        if wlen != copy.end.checked_sub(copy.start)? {
+            return None;
+        }
+        let (width, _) = self.tile_range_of(contig as usize, copy, None)?;
+        let a = u64::from(self.config.anchors.a);
+        let qlen = self.query.length();
+        let to_ref = |w_lo: u64, w_hi: u64| -> Range<u64> {
+            if copy.reverse {
+                copy.end - w_hi..copy.end - w_lo
+            } else {
+                copy.start + w_lo..copy.start + w_hi
+            }
+        };
+        let (mut occ_lo, mut occ_hi) = (u64::MAX, 0u64);
+        let (mut need_lo, mut need_hi) = (u64::MAX, 0u64);
+        let mut unclipped = true;
+        let mut bands = Vec::with_capacity(win.chains.len());
+        let single_diag = win.chains.len() == 1 && {
+            let chain = &win.chains[0];
+            !chain.anchors.is_empty() && {
+                let d0 = i64::from(chain.anchors[0].contig) - i64::from(chain.anchors[0].query);
+                chain
+                    .anchors
+                    .iter()
+                    .all(|an| i64::from(an.contig) - i64::from(an.query) == d0)
+            }
+        };
+        for chain in &win.chains {
+            let (e_lo, e_hi) = forward_extent(chain, wlen, a);
+            let r = to_ref(e_lo, e_hi);
+            occ_lo = occ_lo.min(r.start);
+            occ_hi = occ_hi.max(r.end);
+            let (mut d_lo, mut d_hi) = (i64::MAX, i64::MIN);
+            for an in &chain.anchors {
+                let d = i64::from(an.contig) - i64::from(an.query);
+                d_lo = d_lo.min(d);
+                d_hi = d_hi.max(d);
+            }
+            if d_lo > d_hi {
+                (d_lo, d_hi) = (0, 0);
+            }
+            bands.push(ChainBand {
+                low: d_lo - contig::CHAIN_SLACK,
+                high: d_hi + contig::CHAIN_SLACK,
+                reverse: chain.strand.is_reverse(),
+            });
+            if unclipped {
+                let fewest = self.query.table.fewest_anchors();
+                for part in split_by_drift(chain, self.config.band.max_drift, fewest) {
+                    let first = part.anchors[0];
+                    let first_c = u64::from(first.contig);
+                    let last_c = u64::from(part.anchors[part.anchors.len() - 1].contig);
+                    let first_q = u64::from(first.query);
+                    let span = u64::from(*part.offsets.last().unwrap_or(&0)) + a;
+                    let (mut low, mut high) = (0i64, 0i64);
+                    for (an, &off) in part.anchors.iter().zip(&part.offsets) {
+                        let d = i64::from(an.contig) - first_c as i64 - i64::from(off);
+                        low = low.min(d);
+                        high = high.max(d);
+                    }
+                    let margin =
+                        low.unsigned_abs().max(high.unsigned_abs()) + u64::from(DRIFT_MARGIN);
+                    let left_pad = first_q + margin + 1;
+                    let right_pad = qlen.saturating_sub(first_q + span) + margin + 1;
+                    let Some(o_lo) = first_c.checked_sub(left_pad) else {
+                        unclipped = false;
+                        break;
+                    };
+                    let o_hi = last_c + a + right_pad;
+                    if o_hi > wlen {
+                        unclipped = false;
+                        break;
+                    }
+                    let (fw_lo, fw_hi) = if part.strand.is_reverse() {
+                        (wlen - o_hi, wlen - o_lo)
+                    } else {
+                        (o_lo, o_hi)
+                    };
+                    let nr = to_ref(fw_lo, fw_hi);
+                    need_lo = need_lo.min(nr.start);
+                    need_hi = need_hi.max(nr.end);
+                }
+            }
+        }
+        if occ_lo >= occ_hi {
+            return None;
+        }
+        let need = if unclipped && need_lo < need_hi {
+            need_lo..need_hi
+        } else {
+            occ_lo..occ_hi
+        };
+        Some(LiftMeta {
+            copy,
+            tile_width: width,
+            need,
+            occ: occ_lo..occ_hi,
+            bands,
+            unclipped,
+            single_diag,
+        })
     }
 
     /// Reference tile geometry `(tile_index, rel_range)` when `span` fits within one tile and
@@ -1463,11 +1662,37 @@ impl EntryRequest<'_> {
                 let at_start = base == 0;
                 let rel = 0..range.end - base;
                 let ends = range.end == length;
+                let known_exact =
+                    reuse.has_copy(at_start, std::slice::from_ref(&rel), &[ends], &key);
+                // Try reference-coordinate fragment lifting on shifted copies before falling back
+                // to empty proof scans or fresh alignment classes.
+                if !known_exact
+                    && reuse.has_regions()
+                    && let Some(span) = copy_span
+                    && let Some((width, _)) = self.tile_range_of(contig as usize, span, tile_width)
+                    && let Some(lifted) = reuse.lift_region(
+                        span,
+                        range,
+                        length,
+                        self.query,
+                        self.config,
+                        width,
+                        |t| self.packed.rep_tile_of(contig as usize, t),
+                    )
+                {
+                    return ContigPlan {
+                        key: Some(ContigKey::Lifted(lifted)),
+                        base,
+                        length: Some(length),
+                        proofs: Vec::new(),
+                        copied: vec![copy_span],
+                    };
+                }
                 // Check existing hit classes before touching hot-tile sketches or scanning Rep(t)
                 // so repeated hit windows never build TileAnchors or rescan their bases.
                 if cached == TileProbe::Missed
                     && let Some(span) = copy_span
-                    && !reuse.has_copy(at_start, std::slice::from_ref(&rel), &[ends], &key)
+                    && !known_exact
                     && let Some(anchors) =
                         self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
                 {

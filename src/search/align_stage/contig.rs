@@ -22,14 +22,14 @@ use std::ops::Range;
 
 /// Bases from a cut window edge within which a chain asks for a wider window: the chaining gap,
 /// the extension and one anchor.
-fn edge_reach(config: &AlignStageConfig) -> u64 {
+pub(super) fn edge_reach(config: &AlignStageConfig) -> u64 {
     u64::from(config.chains.max_gap) + u64::from(config.extension) + u64::from(config.anchors.a)
 }
 
 /// Diagonals beyond a chain's anchors that its alignments can reach: the widest band of a
 /// drifting chain reaches 64 past its anchors, a narrow one 128, and endpoint completion adds
 /// at most one anchor length.
-const CHAIN_SLACK: i64 = 192;
+pub(super) const CHAIN_SLACK: i64 = 192;
 
 /// Diagonals beyond a walk that its alignments can reach: a gapped box over walks within one
 /// band of diagonal (two bands of 1,088), and joins through pieces of at most 1,039 bases.

@@ -932,8 +932,8 @@ fn shifted_cluster_parity() {
             assert_eq!(with.1, without.1, "{label} t={threads} proofs on vs off");
             assert_eq!(with.0, without.0, "{label} t={threads} proofs sum");
             assert_eq!(confirmed(&with.1), entries.len(), "{label} t={threads}");
-            // Hot-tile `TileAnchors` activates after 3 cold misses per tile; once warm, shifted
-            // single-tile copies prove empty without classes (bystander 3 has a real poly-T walk).
+            // Hot-tile `TileAnchors` proves shifted empty windows; reference-coordinate lifting
+            // additionally reuses phase-matched shifted contig 0 hits beyond the 40 exact hits.
             let (max_leads, ratio) = if label == "low" { (160, 2) } else { (96, 3) };
             assert!(
                 with.2.leads <= max_leads && with.2.leads * ratio < without.2.leads,
@@ -941,14 +941,20 @@ fn shifted_cluster_parity() {
                 with.2,
                 without.2
             );
-            assert_eq!(
-                with.2.hits + with.2.busy,
-                40,
+            assert!(
+                with.2.hits + with.2.busy >= 40,
                 "{label} t={threads} {:?}",
                 with.2
             );
             if threads == 1 {
-                assert_eq!(with.2.hits, 40, "{label} {:?}", with.2);
+                assert!(with.2.hits >= 40, "{label} {:?}", with.2);
+                if label == "plain" {
+                    assert!(
+                        with.2.hits > 40,
+                        "expected reference-coordinate lifting on shifted contig 0: {:?}",
+                        with.2
+                    );
+                }
             } else {
                 assert!(with.2.hits >= 16, "{label} t={threads} {:?}", with.2);
             }
@@ -1280,4 +1286,90 @@ fn atb_oriented_benchmark() {
     let (def8_sum, def8_ev) = run_once(8, None);
     assert_eq!(def8_ev, plain8_ev, "t=8 events parity");
     assert_eq!(def8_sum, plain8_sum, "t=8 summary parity");
+}
+
+/// Exhaustive adversarial parity test for 4-phase reference-coordinate fragment lifting:
+/// shifted contig breaks across tile boundaries, clipped edges, near-edge anchors, reverse-strand
+/// unequal lengths, all 4 stride phases, low-complexity hits & diff traps, and exact vs SNP hits.
+#[test]
+fn lifting_adversarial_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x11f7_ad7e);
+    let exact_q = random_bases(&mut random, 1_400);
+    let low_q = [
+        exact_q[..600].to_vec(),
+        vec![b'A'; 48],
+        exact_q[648..].to_vec(),
+    ]
+    .concat();
+    let snp_q = diverged(&mut random, &exact_q, 0.992);
+    // 72 KiB ancestor spanning 3 x 32 KiB tiles: exact_q straddles the 32 KiB seam, with a stray
+    // query anchor at 8_300 and a 19-A low-complexity trap at 57_460 (<21-bp seed, >=15-bp low).
+    let mut ancestor = random_bases(&mut random, 72_000);
+    ancestor[8_300..8_320].copy_from_slice(&exact_q[100..120]);
+    ancestor[32_100..32_100 + exact_q.len()].copy_from_slice(&exact_q);
+    ancestor[57_460..57_479].fill(b'A');
+    let mut entries: Vec<Vec<Vec<u8>>> = Vec::new();
+    // Leader + 16 shifted members exercising all 4 stride phases, unequal right trims, reverse
+    // strand, clipped edges (M = 0 exact vs non-exact), near-edge anchors, and diff traps.
+    entries.push(vec![ancestor.clone()]);
+    for phase in 0..4usize {
+        for copy in 0..4usize {
+            let l_trim = 40 + copy * 64 + phase;
+            let r_trim = 20 + copy * 52 + ((phase * 3) % 17);
+            let mut slice = ancestor[l_trim..ancestor.len() - r_trim].to_vec();
+            if copy >= 2 {
+                slice = reverse_complement(&slice);
+            }
+            entries.push(vec![slice]);
+        }
+    }
+    // Clipped right at hit boundary (`M = 0` lifts for exact_q, must reject for snp_q).
+    entries.push(vec![ancestor[32_100..32_100 + exact_q.len()].to_vec()]);
+    entries.push(vec![reverse_complement(
+        &ancestor[32_100..32_100 + exact_q.len()],
+    )]);
+    // Diff-trap slices straddling 8_300 (anchor diff) and 57_400 (low-complexity diff).
+    entries.push(vec![ancestor[200..66_000].to_vec()]);
+    entries.push(vec![ancestor[204..66_100].to_vec()]);
+    entries.push(vec![reverse_complement(&ancestor[200..66_000])]);
+    entries.push(vec![reverse_complement(&ancestor[204..66_100])]);
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 2);
+    options.parameters.order = EntryOrder::Similarity;
+    options.parameters.bin_bits = 14;
+    let output = directory.path().join("lift.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    assert!(!shard.manifest().clusters.is_empty());
+    for (label, query) in [("exact", &exact_q), ("snp", &snp_q), ("low", &low_q)] {
+        for flank in [8_192u64, 4_096] {
+            for threads in [1, 4] {
+                let cfg = SearchConfig {
+                    last_stage: SearchStage::Align,
+                    flank,
+                    ..search_config(threads)
+                };
+                let (with, without) = super::window::with_and_without(|| {
+                    let def = Searcher::new(&shard).unwrap();
+                    let (sum, ev) = search_with(&def, query, false, &cfg, false);
+                    (without_times(sum), ev, def.reuse_counts())
+                });
+                let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+                let (sum_off, ev_off) = search_with(&plain, query, false, &cfg, false);
+                assert_eq!(with.1, ev_off, "{label} f={flank} t={threads} vs off");
+                assert_eq!(with.0, without_times(sum_off), "{label} f={flank} sum");
+                assert_eq!(with.1, without.1, "{label} f={flank} t={threads} proofs");
+                assert_eq!(with.0, without.0, "{label} f={flank} t={threads} psum");
+                assert_eq!(confirmed(&with.1), entries.len(), "{label} f={flank}");
+                if threads == 1 && flank == 8_192 {
+                    assert!(
+                        with.2.hits >= 6,
+                        "expected reference-coordinate lifting hits for {label}: {:?}",
+                        with.2
+                    );
+                }
+            }
+        }
+    }
 }
