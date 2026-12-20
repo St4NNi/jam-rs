@@ -107,6 +107,18 @@ impl ReadAt for SliceSource {
             .inner
             .prefers_batched_reads(self.range.start + offset, length)
     }
+
+    fn is_memory_backed(&self) -> bool {
+        self.inner.is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        let fits = usize::try_from(length)
+            .is_ok_and(|bytes| checked_end(offset, bytes, self.size()).is_ok());
+        fits && self
+            .inner
+            .memory_backed_at(self.range.start + offset, length)
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +150,9 @@ mod tests {
 
         let mapped = super::super::MappedFile::read_from(&data).unwrap();
         let mapped_slice = SliceSource::new(Arc::new(mapped), 4_096..6_000).unwrap();
+        assert!(mapped_slice.is_memory_backed());
+        assert!(mapped_slice.memory_backed_at(100, 50));
+        assert!(!mapped_slice.memory_backed_at(1_900, 10));
         let mut lent = Vec::new();
         assert!(mapped_slice.with_mapped(100, 50, &mut |bytes| lent = bytes.to_vec()));
         assert_eq!(lent, data[4_196..4_246]);

@@ -127,6 +127,10 @@ impl ReadAt for MappedFile {
         slice_at(self.bytes(), offset, length).map(visit).is_some()
     }
 
+    fn is_memory_backed(&self) -> bool {
+        true
+    }
+
     /// Asks the kernel for the pages of a mapped file. Bytes already in RAM (anonymous memory or
     /// tmpfs) skip the hint, which saves a system call per read.
     fn will_need(&self, offset: u64, length: u64) {
@@ -181,8 +185,10 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let mapped = MappedFile::open(&path, false).unwrap();
         assert_eq!(mapped.bytes(), data);
+        assert!(mapped.is_memory_backed());
         let copied = MappedFile::read_from(&data).unwrap();
         assert_eq!(copied.bytes(), data);
         assert!(copied.in_ram);
+        assert!(copied.is_memory_backed());
     }
 }

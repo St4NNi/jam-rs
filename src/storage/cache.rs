@@ -739,6 +739,14 @@ impl ReadAt for CachedSource {
         self.inner.read_cost()
     }
 
+    fn is_memory_backed(&self) -> bool {
+        self.inner.is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        self.inner.memory_backed_at(offset, length)
+    }
+
     fn will_need(&self, offset: u64, length: u64) {
         let all = offset..offset.saturating_add(length);
         self.will_need_kept(offset, length, std::slice::from_ref(&all));

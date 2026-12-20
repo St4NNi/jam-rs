@@ -121,6 +121,16 @@ pub trait ReadAt: Send + Sync {
     fn prefers_batched_reads(&self, _offset: u64, _length: u64) -> bool {
         false
     }
+
+    /// Whether this source resides in RAM so zero-copy `with_mapped` incurs no disk page faults.
+    fn is_memory_backed(&self) -> bool {
+        false
+    }
+
+    /// Whether `offset..offset + length` resides in RAM, including RAM-pinned sub-ranges.
+    fn memory_backed_at(&self, _offset: u64, _length: u64) -> bool {
+        self.is_memory_backed()
+    }
 }
 
 /// What one read of a source costs beyond its bytes. Two ranges are read as one when the bytes
@@ -217,6 +227,14 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
     fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
         (**self).prefers_batched_reads(offset, length)
     }
+
+    fn is_memory_backed(&self) -> bool {
+        (**self).is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        (**self).memory_backed_at(offset, length)
+    }
 }
 
 impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
@@ -273,6 +291,14 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
     fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
         (**self).prefers_batched_reads(offset, length)
     }
+
+    fn is_memory_backed(&self) -> bool {
+        (**self).is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        (**self).memory_backed_at(offset, length)
+    }
 }
 
 impl ReadAt for Vec<u8> {
@@ -289,6 +315,10 @@ impl ReadAt for Vec<u8> {
             return false;
         };
         visit(slice);
+        true
+    }
+
+    fn is_memory_backed(&self) -> bool {
         true
     }
 }
@@ -696,6 +726,9 @@ mod tests {
         assert_eq!(ab, bb);
         assert!(!boxed.prefers_batched_reads(0, 10));
         assert!(!arc.prefers_batched_reads(0, 10));
+        assert!(boxed.is_memory_backed());
+        assert!(arc.is_memory_backed());
+        assert!(arc.memory_backed_at(0, 10));
         let mut mapped = Vec::new();
         assert!(arc.with_mapped(10, 5, &mut |bytes| mapped = bytes.to_vec()));
         assert_eq!(mapped, [10, 11, 12, 13, 14]);

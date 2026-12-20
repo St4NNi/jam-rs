@@ -287,22 +287,25 @@ pub struct LocalFile {
     on_ceph: bool,
     /// Whether the file lies on tmpfs, where its bytes already reside in RAM.
     on_tmpfs: bool,
-    /// CLI search on CephFS: advice reaches the kernel and range lists read directly.
+    /// CLI search on CephFS: advice reaches the kernel and multi-range reads run via `CephPool`.
     direct: bool,
     /// Lazy persistent whole-file read-only mapping for `with_mapped`.
     map: OnceLock<Option<memmap2::Mmap>>,
-    warm_map: OnceLock<Option<memmap2::Mmap>>,
 }
 
 /// The `f_type` of CephFS in `statfs`.
 #[cfg(target_os = "linux")]
 const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
 
-/// Whether a Linux `statfs::f_type` value names tmpfs.
+/// The `f_type` of ramfs in `statfs` (`linux/magic.h`).
+#[cfg(target_os = "linux")]
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// Whether a Linux `statfs::f_type` value names an in-RAM filesystem (tmpfs or ramfs).
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn is_tmpfs_magic(f_type: i64) -> bool {
-    f_type == libc::TMPFS_MAGIC as i64
+    f_type == libc::TMPFS_MAGIC as i64 || f_type == RAMFS_MAGIC
 }
 
 /// The Linux filesystem magic of an open file descriptor, if `fstatfs` succeeds.
@@ -361,7 +364,6 @@ impl LocalFile {
             on_tmpfs,
             direct: false,
             map: OnceLock::new(),
-            warm_map: OnceLock::new(),
         })
     }
 
@@ -609,9 +611,6 @@ impl ReadAt for LocalFile {
                 self.read_exact_at(*offset, buffer)
             };
         }
-        if self.direct {
-            return self.read_ranges_fallback(ranges);
-        }
         if self.on_ceph {
             if let Some(pool) = CephPool::shared() {
                 let file = self.file.clone();
@@ -672,21 +671,14 @@ impl ReadAt for LocalFile {
     }
 
     fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-        if !self.on_ceph {
-            return self.with_mapped(offset, length, visit);
-        }
-        let map = self.warm_map.get_or_init(|| {
-            if self.size == 0 || self.size > warm_map_cap() {
-                return None;
-            }
-            // SAFETY: the same immutable file contract as for the local mapping applies.
-            unsafe { memmap2::Mmap::map(&*self.file) }.ok()
-        });
-        let Some(bytes) = map.as_ref().and_then(|map| slice_at(map, offset, length)) else {
+        if !self.on_tmpfs {
             return false;
-        };
-        visit(bytes);
-        true
+        }
+        self.with_mapped(offset, length, visit)
+    }
+
+    fn is_memory_backed(&self) -> bool {
+        self.on_tmpfs
     }
 
     fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
@@ -713,7 +705,8 @@ struct CephPool(mpsc::SyncSender<ReadJob>);
 impl CephPool {
     fn shared() -> Option<&'static Self> {
         static POOL: OnceLock<Option<CephPool>> = OnceLock::new();
-        POOL.get_or_init(|| Self::start(32).ok()).as_ref()
+        // Bound concurrent CephFS preads to 16 to hide OSD latency without client contention.
+        POOL.get_or_init(|| Self::start(16).ok()).as_ref()
     }
 
     fn start(workers: usize) -> io::Result<Self> {
@@ -840,12 +833,21 @@ mod tests {
         assert!(!file.with_mapped(9_701, 300, &mut |_| {}));
         // A temporary directory is not on CephFS.
         assert_eq!(file.read_cost(), ReadCost::Local);
-        let mut network = file;
+        assert_eq!(file.is_memory_backed(), file.is_tmpfs());
+        let mut disk = file;
+        disk.on_tmpfs = false;
+        assert!(!disk.is_memory_backed());
+        assert!(!disk.with_warm_mapped(9700, 300, &mut |_| panic!()));
+        let mut ram = LocalFile::open(&path).unwrap();
+        ram.on_tmpfs = true;
+        assert!(ram.is_memory_backed());
+        assert!(ram.with_warm_mapped(9700, 300, &mut |bytes| assert_eq!(bytes, &data[9700..])));
+        let mut network = disk;
         network.on_ceph = true;
         network.on_tmpfs = false;
+        assert!(!network.is_memory_backed());
         assert!(!network.with_mapped(0, 300, &mut |_| panic!()));
-        assert!(network.with_warm_mapped(9700, 300, &mut |bytes| assert_eq!(bytes, &data[9700..])));
-        assert!(!network.with_warm_mapped(9701, 300, &mut |_| panic!()));
+        assert!(!network.with_warm_mapped(9700, 300, &mut |_| panic!()));
         #[cfg(target_os = "linux")]
         assert!(network.prefers_batched_reads(0, 300));
         assert!(LocalFile::open(directory.path().join("missing")).is_err());
@@ -883,8 +885,8 @@ mod tests {
         assert!(uring_disabled() || THREAD_RING.with_borrow(Option::is_some));
     }
 
-    /// Search opts in only on CephFS, where range lists read directly and advice reaches the
-    /// kernel.
+    /// Search opts in only on CephFS, where advice reaches the kernel and multi-range reads run
+    /// concurrently via `CephPool` without mapping or `io_uring`.
     #[test]
     fn ceph_search_direct() {
         let directory = tempfile::tempdir().unwrap();
@@ -898,10 +900,17 @@ mod tests {
         assert!(!file.kernel_advice());
         let file = file.for_search();
         assert!(file.kernel_advice());
+        assert!(!file.is_memory_backed());
+        assert!(!file.with_mapped(0, 6, &mut |_| panic!()));
+        assert!(!file.with_warm_mapped(0, 6, &mut |_| panic!()));
+        #[cfg(target_os = "linux")]
+        THREAD_RING.take();
         let (mut first, mut last) = ([0; 2], [0; 2]);
         file.read_ranges_at(&mut [(4, &mut last), (0, &mut first)])
             .unwrap();
         assert_eq!((&first, &last), (b"ab", b"ef"));
+        #[cfg(target_os = "linux")]
+        assert!(THREAD_RING.with_borrow(Option::is_none));
         file.will_need(0, 6);
         file.will_need(4, 8);
         let mut bytes = [0; 6];
@@ -965,6 +974,7 @@ mod tests {
             #[allow(clippy::unnecessary_cast)]
             let tmpfs_magic = libc::TMPFS_MAGIC as i64;
             assert!(is_tmpfs_magic(tmpfs_magic));
+            assert!(is_tmpfs_magic(RAMFS_MAGIC));
             assert!(!is_tmpfs_magic(CEPH_SUPER_MAGIC));
             assert!(!is_tmpfs_magic(0));
             if let Ok(shm) = File::open("/dev/shm")

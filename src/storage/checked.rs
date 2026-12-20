@@ -143,4 +143,12 @@ impl ReadAt for Checked {
         }
         self.inner.prefers_batched_reads(offset, length)
     }
+
+    fn is_memory_backed(&self) -> bool {
+        self.inner.is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        self.inner.memory_backed_at(offset, length)
+    }
 }

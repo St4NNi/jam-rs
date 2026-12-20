@@ -190,6 +190,28 @@ impl ReadAt for PinnedSource {
         }
         false
     }
+
+    fn is_memory_backed(&self) -> bool {
+        if self.range.start == 0 && self.range.end >= self.rest.size() {
+            self.pinned.is_memory_backed()
+        } else {
+            self.rest.is_memory_backed()
+        }
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if self.range.start <= offset && end <= self.range.end {
+            self.pinned
+                .memory_backed_at(offset - self.range.start, length)
+        } else if end <= self.range.start || offset >= self.range.end {
+            self.rest.memory_backed_at(offset, length)
+        } else {
+            self.pinned.is_memory_backed() && self.rest.is_memory_backed()
+        }
+    }
 }
 
 /// A source whose pages of `page` bytes at `starts` come from a local copy that holds them one
@@ -388,6 +410,28 @@ impl ReadAt for PinnedPages {
             self.rest.prefers_batched_reads(offset, length)
         }
     }
+
+    fn is_memory_backed(&self) -> bool {
+        self.rest.is_memory_backed()
+    }
+
+    fn memory_backed_at(&self, offset: u64, length: u64) -> bool {
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.rest.size())
+        else {
+            return false;
+        };
+        let (stop, place) = self.piece(offset, end);
+        if stop == end {
+            match place {
+                Some(place) => self.pinned.memory_backed_at(place, length),
+                None => self.rest.memory_backed_at(offset, length),
+            }
+        } else {
+            self.pinned.is_memory_backed() && self.rest.is_memory_backed()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +472,16 @@ mod tests {
         assert_eq!(mixed.read_cost_at(3000, 4000), ReadCost::Local);
         assert_eq!(mixed.read_cost_at(2999, 2), ReadCost::Request);
         assert_eq!(mixed.read_cost_at(7000, 1), ReadCost::Request);
+        assert!(!mixed.is_memory_backed());
+        assert!(mixed.memory_backed_at(3000, 4000));
+        assert!(!mixed.memory_backed_at(2999, 2));
+        assert!(!mixed.memory_backed_at(7000, 1));
+        let whole_pin = PinnedSource::new(
+            Arc::new(data.clone()),
+            0..data.len() as u64,
+            Arc::new(Unmapped(rest.clone())),
+        );
+        assert!(whole_pin.is_memory_backed());
         assert!(mixed.with_warm_mapped(3010, 10, &mut |b| assert_eq!(b, &data[3010..3020])));
         let unmapped = PinnedSource::new(
             Arc::new(Unmapped(data[3_000..7_000].to_vec())),
