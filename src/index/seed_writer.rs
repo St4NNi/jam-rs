@@ -1597,6 +1597,10 @@ mod tests {
             visit(bytes);
             true
         }
+
+        fn is_memory_backed(&self) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -1915,11 +1919,12 @@ mod tests {
         assert_eq!(shared.page_crc_checks(), 0);
     }
 
-    /// Simulates a non-tmpfs block device (e.g. OpenStack Cinder PVC) supporting both batched
-    /// `read_ranges_at` (cold multi-span I/O) and persistent `with_mapped` (warm page-cache I/O).
+    /// Simulates a block device (`memory_backed = false`) or RAM-mapped source
+    /// (`memory_backed = true`) supporting batched `read_ranges_at` and `with_mapped`.
     struct BatchedMapped {
         bytes: Vec<u8>,
         cost: ReadCost,
+        memory_backed: bool,
         hints: std::sync::Mutex<Vec<(u64, u64)>>,
         batched_calls: std::sync::atomic::AtomicU64,
         batched_ranges: std::sync::atomic::AtomicU64,
@@ -1931,6 +1936,7 @@ mod tests {
             Self {
                 bytes,
                 cost: ReadCost::Local,
+                memory_backed: false,
                 hints: Default::default(),
                 batched_calls: Default::default(),
                 batched_ranges: Default::default(),
@@ -1985,9 +1991,14 @@ mod tests {
         }
 
         fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
-            offset
-                .checked_add(length)
-                .is_some_and(|end| end <= self.size())
+            !self.memory_backed
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= self.size())
+        }
+
+        fn is_memory_backed(&self) -> bool {
+            self.memory_backed
         }
     }
 
@@ -2029,42 +2040,52 @@ mod tests {
         assert!(source.batched_ranges.load(Ordering::Relaxed) >= 2);
         assert!(file.page_crc_checks() > 0);
 
-        // 2. Repeat read of the exact same verified sparse keys is warm -> zero `read_ranges_at`,
-        // zero CRC re-hashing, served via persistent `with_mapped`.
+        // 2. Repeat read of the exact same verified sparse keys on disk is warm -> zero CRC
+        // re-hashing and zero disk `with_mapped` PTE pinning (served via `read_ranges_at`).
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert!(source.hints.lock().unwrap().is_empty());
-        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
-        assert!(!source.mapped.lock().unwrap().is_empty());
+        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(source.mapped.lock().unwrap().is_empty());
         assert_eq!(file.page_crc_checks(), 0);
 
         // 3. Mixed batch over ALL keys (already-verified sparse pages + unverified remaining
-        // pages) uses `read_ranges_at` for cold spans and `with_mapped` for warm spans, preserving
-        // exact output order.
-        source.reset_counts();
-        file.reset_page_crc_checks();
-        assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        // The overflow buckets straddle their pages into one cold span, which is hinted.
-        let overflow = file.section_range(1);
-        let hints = source.hints.lock().unwrap().clone();
-        assert!(
-            hints.iter().all(|&(at, _)| overflow.contains(&at)),
-            "{hints:?}"
-        );
-        assert!(!source.mapped.lock().unwrap().is_empty());
-        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
-        assert!(file.page_crc_checks() > 0);
-
-        // 4. Subsequent full read is 100% warm via `with_mapped` with zero CRC checks.
+        // pages) uses `read_ranges_at` with zero disk `with_mapped` calls, preserving order.
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
         assert!(source.hints.lock().unwrap().is_empty());
-        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
+        assert!(source.mapped.lock().unwrap().is_empty());
+        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(file.page_crc_checks() > 0);
+
+        // 4. Subsequent full read on disk has zero CRC checks and zero disk `with_mapped`.
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        assert_eq!(file.find_seeds(&keys).unwrap(), expected);
+        assert!(source.hints.lock().unwrap().is_empty());
+        assert!(source.mapped.lock().unwrap().is_empty());
         assert_eq!(file.page_crc_checks(), 0);
 
-        // 5. Locator buckets follow the exact same cold-batched -> warm-mapped transition.
+        // 4b. Memory-backed source (`is_memory_backed = true`) serves zero-copy via `with_mapped`.
+        let ram_source = Arc::new(BatchedMapped {
+            memory_backed: true,
+            ..BatchedMapped::new(bytes.clone())
+        });
+        let ram_file = SeedFile::open(ram_source.clone()).unwrap();
+        ram_source.reset_counts();
+        assert_eq!(ram_file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
+        assert_eq!(ram_source.batched_calls.load(Ordering::Relaxed), 0);
+        assert!(!ram_source.mapped.lock().unwrap().is_empty());
+        ram_source.reset_counts();
+        ram_file.reset_page_crc_checks();
+        assert_eq!(ram_file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
+        assert_eq!(ram_source.batched_calls.load(Ordering::Relaxed), 0);
+        assert!(!ram_source.mapped.lock().unwrap().is_empty());
+        assert_eq!(ram_file.page_crc_checks(), 0);
+
+        // 5. Locator buckets follow the same zero-mmap cold/warm path on disk.
         let mut main_buckets: Vec<u32> = expected
             .iter()
             .flatten()
@@ -2090,6 +2111,7 @@ mod tests {
         .unwrap();
         assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(source.mapped.lock().unwrap().is_empty());
         assert!(file.page_crc_checks() > 0);
 
         source.reset_counts();
@@ -2103,7 +2125,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(locs_warm, locs_cold);
-        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
+        assert!(source.mapped.lock().unwrap().is_empty());
         assert_eq!(file.page_crc_checks(), 0);
 
         let network = Arc::new(BatchedMapped {

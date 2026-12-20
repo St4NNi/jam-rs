@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 /// The seed key of the key `raw` within the overflow tier when `overflow`, else the main tier.
 #[inline]
@@ -104,15 +104,6 @@ const IO_BATCH_GROUPS: usize = 64;
 /// Maximum scratch buffer bytes read per `read_ranges_at` batch before processing and reusing the
 /// buffer (always allowing at least one group).
 const IO_BATCH_BYTES: usize = 16 << 20;
-/// The largest gap that CLI search reads and hints of a main sketch on CephFS span. Its 4 KiB
-/// pages leave gaps that the network gap of 64 KiB does not bridge.
-const SKETCH_GAP: u64 = 256 << 10;
-/// The largest gap that CLI search reads of other seed sections on CephFS span.
-const SECTION_GAP: u64 = 128 << 10;
-/// The largest gap that CLI search hints of locators on CephFS span, 192 KiB from start to start.
-const LOCATOR_GAP: u64 = 176 << 10;
-/// The largest gap that CLI search hints of overflow sketches and colors on CephFS span.
-const COLOR_GAP: u64 = 188 << 10;
 /// The most bytes of one read-ahead hint.
 const AHEAD_PIECE: u64 = 4 << 20;
 /// The most file offsets that cold main sketch reads hint ahead on CephFS.
@@ -136,11 +127,10 @@ const CACHED_BLOCKS: usize = 16;
 const POSTING_WINDOW: u64 = 16 << 20;
 #[cfg(test)]
 const POSTING_WINDOW: u64 = 40 << 10;
-/// The most bytes of decoded posting blocks that the seeds files without a limit of their own
-/// keep together: an eighth of the free RAM up to this. Stage 2 reads postings in hash order,
-/// so a block must stay to be read again.
-pub(crate) const POSTING_LIMIT: u64 = 512 << 20;
+/// The most bytes of decoded posting blocks kept together by default (bounded LRU cache).
+pub(crate) const POSTING_LIMIT: u64 = 64 << 20;
 static SHARED_ROOM: OnceLock<Arc<PostingRoom>> = OnceLock::new();
+static POSTING_FILES: AtomicU64 = AtomicU64::new(1);
 
 fn shared_room() -> Arc<PostingRoom> {
     let room = SHARED_ROOM.get_or_init(|| {
@@ -151,24 +141,134 @@ fn shared_room() -> Arc<PostingRoom> {
     Arc::clone(room)
 }
 
-/// Bytes of decoded posting blocks that the seeds files sharing it keep, and past which a block
-/// decodes for each read.
+#[derive(Debug)]
+struct CachedPosting {
+    block: Arc<SetBlock>,
+    weight: usize,
+    file_held: Arc<AtomicU64>,
+}
+
+impl Drop for CachedPosting {
+    fn drop(&mut self) {
+        self.file_held
+            .fetch_sub(self.weight as u64, Ordering::Relaxed);
+    }
+}
+
+struct PostingStore {
+    cache: foyer::Cache<(u64, usize), CachedPosting>,
+    limit: usize,
+    shard_cap: usize,
+}
+
+impl std::fmt::Debug for PostingStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PostingStore")
+            .field("limit", &self.limit)
+            .field("usage", &self.cache.usage())
+            .finish()
+    }
+}
+
+impl PostingStore {
+    fn new(limit: usize) -> Self {
+        let shards = (limit / (8 << 20)).clamp(1, 8);
+        let shard_cap = limit / shards;
+        let cache = foyer::CacheBuilder::new(limit.max(1))
+            .with_shards(shards)
+            .with_weighter(|_: &(u64, usize), item: &CachedPosting| item.weight.max(1))
+            .build();
+        Self {
+            cache,
+            limit,
+            shard_cap,
+        }
+    }
+}
+
+/// Bounded LRU store of decoded posting blocks shared across the seeds files that use it.
 #[derive(Debug)]
 pub(crate) struct PostingRoom {
     limit: AtomicU64,
-    held: AtomicU64,
+    store: RwLock<Option<PostingStore>>,
 }
 
 impl PostingRoom {
     pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit: AtomicU64::new(limit),
-            held: AtomicU64::new(0),
+            store: RwLock::new(None),
         }
     }
 
     pub(crate) fn set_limit(&self, limit: u64) {
         self.limit.store(limit, Ordering::Relaxed);
+        self.clear();
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut store = self.store.write().unwrap_or_else(PoisonError::into_inner);
+        *store = None;
+    }
+
+    fn get(&self, file: u64, block: usize) -> Option<Arc<SetBlock>> {
+        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()?
+            .cache
+            .get(&(file, block))
+            .map(|entry| Arc::clone(&entry.value().block))
+    }
+
+    fn put(&self, file: u64, block: usize, decoded: Arc<SetBlock>, file_held: &Arc<AtomicU64>) {
+        let limit = usize::try_from(self.limit.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        if limit == 0 {
+            return;
+        }
+        let weight = decoded.heap_bytes().max(1);
+        if weight > limit {
+            return;
+        }
+        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = guard.as_ref().filter(|store| store.limit == limit) {
+            if weight <= store.shard_cap {
+                file_held.fetch_add(weight as u64, Ordering::Relaxed);
+                store.cache.insert(
+                    (file, block),
+                    CachedPosting {
+                        block: decoded,
+                        weight,
+                        file_held: Arc::clone(file_held),
+                    },
+                );
+            }
+            return;
+        }
+        drop(guard);
+        let mut guard = self.store.write().unwrap_or_else(PoisonError::into_inner);
+        let store = match guard.as_mut() {
+            Some(store) if store.limit == limit => store,
+            _ => guard.insert(PostingStore::new(limit)),
+        };
+        if weight <= store.shard_cap {
+            file_held.fetch_add(weight as u64, Ordering::Relaxed);
+            store.cache.insert(
+                (file, block),
+                CachedPosting {
+                    block: decoded,
+                    weight,
+                    file_held: Arc::clone(file_held),
+                },
+            );
+        }
+    }
+
+    fn remove(&self, file: u64, block: usize) {
+        let guard = self.store.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = guard.as_ref() {
+            store.cache.remove(&(file, block));
+        }
     }
 
     #[cfg(test)]
@@ -182,71 +282,50 @@ pub(super) type PostingSlot = Arc<RwLock<Arc<PostingCache>>>;
 /// Weak handle and block count for a shard's posting cache slot.
 pub(super) type WeakPostingSlot = (Weak<RwLock<Arc<PostingCache>>>, usize);
 
-/// The decoded posting blocks of one seeds file, by block, and their bytes in its room.
+/// Handle for one seeds file into a shared bounded LRU [`PostingRoom`].
 #[derive(Debug)]
 pub(super) struct PostingCache {
-    blocks: Box<[OnceLock<SetBlock>]>,
-    held: AtomicU64,
+    file: u64,
+    held: Arc<AtomicU64>,
     room: Arc<PostingRoom>,
     pause: Option<Arc<AtomicUsize>>,
 }
 
 impl PostingCache {
-    fn new(blocks: usize, room: Arc<PostingRoom>, pause: Option<Arc<AtomicUsize>>) -> Self {
+    fn new(room: Arc<PostingRoom>, pause: Option<Arc<AtomicUsize>>) -> Self {
         Self {
-            blocks: (0..blocks).map(|_| OnceLock::new()).collect(),
-            held: AtomicU64::new(0),
+            file: POSTING_FILES.fetch_add(1, Ordering::Relaxed),
+            held: Arc::new(AtomicU64::new(0)),
             room,
             pause,
         }
     }
 
-    /// Takes `bytes` of the room for kept postings, unless paused or full.
-    fn reserve(&self, bytes: usize) -> bool {
-        if self
-            .pause
+    fn is_paused(&self) -> bool {
+        self.pause
             .as_ref()
-            .is_some_and(|p| p.load(Ordering::Relaxed) > 0)
-        {
-            return false;
-        }
-        let limit = self.room.limit.load(Ordering::Relaxed);
-        if limit == 0 {
-            return false;
-        }
-        let (size, room) = (bytes as u64, &self.room);
-        if room.held.fetch_add(size, Ordering::Relaxed) + size > limit {
-            room.held.fetch_sub(size, Ordering::Relaxed);
-            return false;
-        }
-        self.held.fetch_add(size, Ordering::Relaxed);
-        true
+            .is_some_and(|p| p.load(Ordering::SeqCst) > 0)
     }
 
-    /// Gives back `bytes` that `reserve` took.
-    fn release(&self, bytes: usize) {
-        self.room.held.fetch_sub(bytes as u64, Ordering::Relaxed);
-        self.held.fetch_sub(bytes as u64, Ordering::Relaxed);
+    fn get(&self, block: usize) -> Option<Arc<SetBlock>> {
+        if self.is_paused() {
+            return None;
+        }
+        self.room.get(self.file, block)
     }
 
-    /// Keeps the decoded posting block `block` for later reads while the room allows, else
-    /// gives it back.
-    fn keep(&self, block: usize, decoded: SetBlock) -> Option<SetBlock> {
-        let size = decoded.heap_bytes();
-        if !self.reserve(size) {
-            return Some(decoded);
-        }
-        if self.blocks[block].set(decoded).is_err() {
-            self.release(size);
-        }
-        None
+    fn contains(&self, block: usize) -> bool {
+        self.get(block).is_some()
     }
-}
 
-impl Drop for PostingCache {
-    fn drop(&mut self) {
-        let held = *self.held.get_mut();
-        self.room.held.fetch_sub(held, Ordering::Relaxed);
+    fn keep(&self, block: usize, decoded: Arc<SetBlock>) {
+        if self.is_paused() {
+            return;
+        }
+        self.room.put(self.file, block, decoded, &self.held);
+        if self.is_paused() {
+            self.room.remove(self.file, block);
+        }
     }
 }
 /// Gives each open seeds file its own key in the color block caches.
@@ -1196,7 +1275,7 @@ impl SeedFile {
                 (None, None, Vec::new(), Vec::new())
             };
         let posting_blocks = SetBlocks::new(posting_rows, postings, length(POSTINGS))?;
-        let posting_cache = PostingCache::new(posting_blocks.len(), shared_room(), None);
+        let posting_cache = PostingCache::new(shared_room(), None);
         let multi_color_sets = field(MULTI_SETS_AT);
         if (multi_color_sets == 0) != (color_bytes == 0)
             || color_bytes < multi_color_sets
@@ -1369,8 +1448,7 @@ impl SeedFile {
         ];
         let optional = tables.into_iter().flatten().map(PartTable::resident_bytes);
         let colors = self.color_blocks.resident_bytes();
-        let cache = size_of::<OnceLock<SetBlock>>() * self.posting_blocks.len();
-        let postings = self.posting_blocks.resident_bytes() + cache as u64;
+        let postings = self.posting_blocks.resident_bytes();
         self.sketch.resident_bytes() + optional.sum::<u64>() + colors + postings
     }
 
@@ -1717,8 +1795,8 @@ impl SeedFile {
             .page_bits
             .max(self.locator_pages.page_bits);
         if bytes >= 16 * ((1 << bits) + 128)
-            && self.source.read_cost() != ReadCost::Request
-            && !self.source.with_mapped(0, 1, &mut |_| {})
+            && self.source.read_cost() == ReadCost::Network
+            && !self.source.is_memory_backed()
         {
             self.pages = Some(Arc::new(std::sync::Mutex::new(page_cache(bytes))));
         }
@@ -1762,7 +1840,10 @@ impl SeedFile {
                 // Buckets that straddle pages share their boundary page with the next bucket.
                 covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
                 end = end.max(slot.pages.end);
-                if (covered >> self.locator_pages.page_bits) * 5 >= table.page_count() as u64 {
+                // Stream whole locator tiers on CephFS only when a batch hits >= 75% of pages.
+                if (covered >> self.locator_pages.page_bits).saturating_mul(4)
+                    >= (table.page_count() as u64).saturating_mul(3)
+                {
                     self.warm_locator(MAIN_LOCATORS);
                     break;
                 }
@@ -1819,8 +1900,11 @@ impl SeedFile {
         if self.locators.is_none() || !self.can_warm(MAIN_LOCATORS) {
             return;
         }
-        if self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 4
-            && self.cold_locators.load(Ordering::Relaxed) >= 2048
+        let pages = self.locator_pages.crcs.len() as u64;
+        if pages > 0
+            && self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 4
+            && self.cold_locators.load(Ordering::Relaxed).saturating_mul(4)
+                >= pages.saturating_mul(3)
         {
             self.warm_locator(MAIN_LOCATORS);
         }
@@ -1906,16 +1990,8 @@ impl SeedFile {
     }
 
     /// The gap that the advice of CLI search on CephFS spans in the section of `check`.
-    fn advice_gap(&self, check: &VerifiedSection) -> u64 {
-        if std::ptr::eq(check, &self.sketch_pages) {
-            SKETCH_GAP
-        } else if std::ptr::eq(check, &self.locator_pages)
-            || std::ptr::eq(check, &self.overflow_locator_pages)
-        {
-            LOCATOR_GAP
-        } else {
-            COLOR_GAP
-        }
+    fn advice_gap(&self, _check: &VerifiedSection) -> u64 {
+        ReadCost::Network.join_gap()
     }
 
     fn hint_cold(
@@ -1939,7 +2015,7 @@ impl SeedFile {
         });
         let cost = (self.source).read_cost_at(section.start, section.end - section.start);
         if cost == ReadCost::Network {
-            self.advise(cold_pages, LOCATOR_GAP);
+            self.advise(cold_pages, ReadCost::Network.join_gap());
         } else {
             hint_sorted(self.source.as_ref(), cold_pages);
         }
@@ -2029,13 +2105,20 @@ impl SeedFile {
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
         let view = Some(BucketView::new(table, &slots));
         let postings = &self.sections[POSTINGS];
-        let cost = (self.source).read_cost_at(postings.start, postings.end - postings.start);
+        let posting_len = postings.end - postings.start;
+        let cost = self.source.read_cost_at(postings.start, posting_len);
         let cache = self.postings();
-        if self.posting_blocks.len() == 0 || cost == ReadCost::Local {
+        let batch_postings = self.posting_blocks.len() > 0
+            && (cost != ReadCost::Local
+                || self
+                    .source
+                    .prefers_batched_reads(postings.start, posting_len));
+        if !batch_postings {
             let postings = FilePostings {
                 file: self,
                 cache,
                 held: Vec::new(),
+                last: Mutex::new(None),
             };
             let source = self.posting_source(&postings);
             return self.read_checked_ranges(
@@ -2076,9 +2159,7 @@ impl SeedFile {
                     let fresh: u64 = copy
                         .2
                         .iter()
-                        .filter(|&&block| {
-                            !window.contains(&block) && cache.blocks[block].get().is_none()
-                        })
+                        .filter(|&&block| !window.contains(&block) && !cache.contains(block))
                         .map(|&block| blocks.logical(block))
                         .sum();
                     pending + fresh > POSTING_WINDOW
@@ -2092,6 +2173,7 @@ impl SeedFile {
                     file: self,
                     held: self.fetch_postings(&cache, &wanted)?,
                     cache: Arc::clone(&cache),
+                    last: Mutex::new(None),
                 };
                 for (at, prepared, _) in &mut copies[first..next] {
                     let source = Some(&postings as &dyn PostingSource);
@@ -2102,7 +2184,7 @@ impl SeedFile {
             }
             if let Some((_, _, named)) = copies.get(next) {
                 for &block in named {
-                    if window.contains(&block) || cache.blocks[block].get().is_some() {
+                    if window.contains(&block) || cache.contains(block) {
                         continue;
                     }
                     let size = blocks.logical(block);
@@ -2174,16 +2256,19 @@ impl SeedFile {
     }
 
     /// Reads the posting blocks `wanted` (ascending) that `cache` lacks, in one batch, and
-    /// returns those that its room cannot keep, by block.
+    /// retains them in `held` for the active window so concurrent evictions never re-read them.
     fn fetch_postings(
         &self,
         cache: &PostingCache,
         wanted: &[usize],
-    ) -> Result<Vec<(usize, SetBlock)>, IndexError> {
+    ) -> Result<Vec<(usize, Arc<SetBlock>)>, IndexError> {
         let blocks = &self.posting_blocks;
         let wanted: Vec<usize> = (wanted.iter().copied())
-            .filter(|&block| cache.blocks[block].get().is_none())
+            .filter(|&block| !cache.contains(block))
             .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
         let section = &self.sections[POSTINGS];
         let ranges: Vec<Range<u64>> = (wanted.iter())
             .map(|&block| {
@@ -2194,14 +2279,14 @@ impl SeedFile {
         #[cfg(test)]
         self.posting_reads
             .fetch_add(wanted.len() as u64, Ordering::Relaxed);
-        let mut held = Vec::new();
+        let mut held = Vec::with_capacity(wanted.len());
         let what = "locator posting";
         let check = &self.posting_pages;
         self.read_checked_ranges(section, check, &ranges, None, what, true, |at, bytes| {
             let block = wanted[at];
-            if let Some(decoded) = cache.keep(block, blocks.decode(block, bytes)?) {
-                held.push((block, decoded));
-            }
+            let decoded = Arc::new(blocks.decode(block, bytes)?);
+            cache.keep(block, Arc::clone(&decoded));
+            held.push((block, decoded));
             Ok(())
         })?;
         Ok(held)
@@ -2244,7 +2329,7 @@ impl SeedFile {
         pause: Arc<AtomicUsize>,
     ) -> WeakPostingSlot {
         let blocks = self.posting_blocks.len();
-        let fresh = Arc::new(PostingCache::new(blocks, room, Some(pause)));
+        let fresh = Arc::new(PostingCache::new(room, Some(pause)));
         let mut slot = self
             .posting_cache
             .write()
@@ -2255,11 +2340,11 @@ impl SeedFile {
         (Arc::downgrade(&self.posting_cache), blocks)
     }
 
-    /// Drops the kept posting blocks in `slot`, preserving its room and pause counter.
-    pub(super) fn clear_posting_slot(slot: &RwLock<Arc<PostingCache>>, blocks: usize) {
+    /// Drops the kept posting blocks in `slot`, clearing its shared room while preserving pause.
+    pub(super) fn clear_posting_slot(slot: &RwLock<Arc<PostingCache>>, _blocks: usize) {
         let current = Arc::clone(&slot.read().unwrap_or_else(PoisonError::into_inner));
+        current.room.clear();
         let fresh = Arc::new(PostingCache::new(
-            blocks,
             Arc::clone(&current.room),
             current.pause.clone(),
         ));
@@ -2279,7 +2364,7 @@ impl SeedFile {
     #[cfg(test)]
     pub(crate) fn set_posting_limit(&mut self, bytes: u64) {
         let room = Arc::new(PostingRoom::new(bytes));
-        let cache = PostingCache::new(self.posting_blocks.len(), room, None);
+        let cache = PostingCache::new(room, None);
         let mut slot = self
             .posting_cache
             .write()
@@ -2289,14 +2374,32 @@ impl SeedFile {
         drop(old);
     }
 
-    /// Drops the kept posting blocks, whose RAM is free once the reads that lend from them end;
-    /// later reads keep blocks again.
+    /// Drops the kept posting blocks for this file without disturbing other files sharing a room.
     #[cfg(test)]
     pub(crate) fn clear_postings(&self) {
-        Self::clear_posting_slot(&self.posting_cache, self.posting_blocks.len());
+        let current = Arc::clone(
+            &self
+                .posting_cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if Arc::strong_count(&current.room) == 1 {
+            current.room.clear();
+        }
+        let fresh = Arc::new(PostingCache::new(
+            Arc::clone(&current.room),
+            current.pause.clone(),
+        ));
+        let mut guard = self
+            .posting_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *guard, fresh);
+        drop(guard);
+        drop(old);
     }
 
-    /// Bytes of the posting blocks and decoded postings that this file keeps now.
+    /// Bytes of the posting blocks that this file keeps now.
     #[cfg(test)]
     pub(crate) fn posting_bytes(&self) -> u64 {
         self.postings().held.load(Ordering::Relaxed)
@@ -2394,6 +2497,9 @@ impl SeedFile {
         if self.multi_color_sets == 0
             || length > u64::from(u32::MAX)
             || self.multi_color_sets.saturating_add(1).saturating_mul(4) > room
+            || !self
+                .source
+                .memory_backed_at(offsets.start, data.end - offsets.start)
         {
             return;
         }
@@ -2486,21 +2592,32 @@ impl SeedFile {
             return None;
         }
         let count = count as u64;
-        let previous = self.color_reads.fetch_add(count, Ordering::Relaxed);
-        if count < 16 && previous.saturating_add(count) < 64 {
+        let blocks = self.color_blocks.bytes().div_ceil(COLOR_BLOCK);
+        // Require >= 25% of Section 4 color blocks (min 64) so sparse CephFS queries stay lazy.
+        let threshold = (blocks / 4).max(64);
+        let seen = self
+            .color_reads
+            .fetch_add(count, Ordering::Relaxed)
+            .saturating_add(count);
+        if seen < threshold {
             return None;
         }
         self.pinned_colors
             .get_or_init(|| {
                 let room = crate::cli::memory::free_room()? / 16;
-                // Pinning holds the stored and the decoded sets at once.
+                // Pinning holds the stored and the decoded sets at once; cap CLI search at 16 MiB.
+                let cap = if self.hint_ahead.is_some() {
+                    16 << 20
+                } else {
+                    128 << 20
+                };
                 let stored = self.sections[3..5]
                     .iter()
                     .map(|s| s.end - s.start)
                     .sum::<u64>();
                 let bytes = stored + self.color_blocks.bytes();
                 let offsets = self.multi_color_sets.saturating_add(1).saturating_mul(4);
-                if bytes > 128 << 20 || bytes.saturating_add(offsets) > room {
+                if bytes > cap || bytes.saturating_add(offsets) > room {
                     return None;
                 }
                 // An optional whole-section read can fail outside the requested sets.
@@ -2902,24 +3019,25 @@ impl SeedFile {
             return Ok(());
         }
 
-        // CLI search on CephFS advises its reads and joins them across section-sized gaps.
+        let section_len = section.end - section.start;
+        let memory_backed = self.source.memory_backed_at(section.start, section_len);
+        let prefers_batched = self
+            .source
+            .prefers_batched_reads(section.start, section_len);
         let advised = self.hint_ahead.filter(|_| cost == ReadCost::Network);
-        let join_gap = match advised {
-            Some(_) if std::ptr::eq(check, &self.sketch_pages) => SKETCH_GAP,
-            Some(_) => SECTION_GAP,
-            None => cost.join_gap(),
-        };
+        let join_gap = cost.join_gap();
         let running =
             || (self.page_pause.as_ref()).is_none_or(|pause| pause.load(Ordering::SeqCst) == 0);
         let mut scratch = ReadScratch(READ_BUFFER.take());
         let buffer = &mut scratch.0;
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
-        let min_cold = if cost == ReadCost::Network { 1 } else { 2 };
-        let use_batched_cold = cost != ReadCost::Request
-            && cold_spans >= min_cold
-            && self
-                .source
-                .prefers_batched_reads(section.start, section.end - section.start);
+        let min_cold = if cost == ReadCost::Network || prefers_batched {
+            1
+        } else {
+            2
+        };
+        let use_batched_cold =
+            cost != ReadCost::Request && cold_spans >= min_cold && prefers_batched;
 
         let pages = self
             .pages
@@ -3030,45 +3148,20 @@ impl SeedFile {
             hint_sorted(self.source.as_ref(), cold);
         }
         if use_batched_cold {
-            let mut cold = spans.iter().filter(|span| span.has_unverified);
-            // Only mappable files read whole blocks, and only when 3/4 of a block is wanted.
-            let dense = if cost == ReadCost::Network
-                && cold_spans > 1
-                && self.source.size() <= *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
-            {
-                let first = cold.next().unwrap();
-                let mut bytes = first.range.end - first.range.start;
-                let mut end = first.range.end;
-                for span in cold {
-                    bytes += span.range.end - span.range.start;
-                    end = span.range.end;
-                }
-                bytes.saturating_mul(4) >= (end - first.range.start).saturating_mul(3)
-            } else {
-                false
-            };
-            let gap = if dense { 1 << 20 } else { join_gap };
+            let gap = join_gap;
             let limit = cost.join_limit();
-            // The outside groups stop at this partition's pages, so adjacent sketch
-            // workers never fetch each other's boundary pages.
-            let boundary = |start: u64| {
-                if dense {
-                    (start / limit * limit).saturating_add(limit)
-                } else {
-                    start.saturating_add(limit)
-                }
-            };
             let mut warm_buf = Vec::new();
-            let warm_mapped = spans
-                .iter()
-                .find(|span| !span.has_unverified)
-                .is_some_and(|span| {
-                    self.source.with_warm_mapped(
-                        span.range.start,
-                        span.range.end - span.range.start,
-                        &mut |_| {},
-                    )
-                });
+            let warm_mapped = memory_backed
+                && spans
+                    .iter()
+                    .find(|span| !span.has_unverified)
+                    .is_some_and(|span| {
+                        self.source.with_warm_mapped(
+                            span.range.start,
+                            span.range.end - span.range.start,
+                            &mut |_| {},
+                        )
+                    });
             // The kernel reads the next spans while this window waits on its reads: cold spans
             // when asked, verified spans that no mapping lends, only pages the cache misses.
             let wanted = |span: &CheckedSpan| {
@@ -3107,20 +3200,12 @@ impl SeedFile {
                         continue;
                     }
                     let span_len = (span.range.end - span.range.start) as usize;
-                    let mut group = span.range.clone();
-                    if dense {
-                        let floor = group.start / limit * limit;
-                        let ceiling = boundary(group.end - 1);
-                        group.start = floor.max(section.start).max(spans[0].range.start);
-                        group.end = ceiling
-                            .min(section.end)
-                            .min(spans.last().unwrap().range.end);
-                    }
+                    let group = span.range.clone();
                     let merged = if let Some(last) = cold_groups.last_mut() {
                         let new_end = last.end.max(group.end);
                         let delta = (new_end - last.end) as usize;
                         if span.range.start <= last.end.saturating_add(gap)
-                            && (new_end <= boundary(last.start) || dense && group.start < last.end)
+                            && new_end <= last.start.saturating_add(limit)
                             && total_cold_bytes.saturating_add(delta) <= IO_BATCH_BYTES
                         {
                             last.end = new_end;
@@ -3139,10 +3224,6 @@ impl SeedFile {
                     if merged {
                         window_end += 1;
                         continue;
-                    }
-                    if dense && window_end > 0 {
-                        let previous = spans[window_end - 1].range.end;
-                        group.start = group.start.max(previous.min(span.range.start));
                     }
                     let group_len = (group.end - group.start) as usize;
                     if !cold_groups.is_empty()
@@ -3183,18 +3264,9 @@ impl SeedFile {
                     let mut io_ranges: Vec<(u64, &mut [u8])> =
                         Vec::with_capacity(cold_groups.len());
                     for group in &cold_groups {
-                        let mut at = group.start;
-                        while at < group.end {
-                            let end = if dense {
-                                group.end.min(boundary(at))
-                            } else {
-                                group.end
-                            };
-                            let (head, tail) = rem.split_at_mut((end - at) as usize);
-                            rem = tail;
-                            io_ranges.push((at, head));
-                            at = end;
-                        }
+                        let (head, tail) = rem.split_at_mut((group.end - group.start) as usize);
+                        rem = tail;
+                        io_ranges.push((group.start, head));
                     }
                     read_batch(&mut io_ranges)?;
                 }
@@ -3273,7 +3345,7 @@ impl SeedFile {
 
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
-        while let Some(first_span) = spans.get(span_idx) {
+        while memory_backed && let Some(first_span) = spans.get(span_idx) {
             if first_span.range.end - first_span.range.start > self.map_bytes {
                 let members = first_span.members.clone();
                 let first_r = &ranges[non_empty[members.start]];
@@ -3425,28 +3497,40 @@ impl SeedFile {
             span_idx = next_span;
         }
         if span_idx < spans.len() {
-            let mut full_spans: Vec<(Range<u64>, Range<usize>)> = Vec::new();
-            let start_item = spans[span_idx].members.start;
-            for item in start_item..non_empty.len() {
-                let range = &ranges[non_empty[item]];
-                let first_page = (range.start - section.start) >> page_bits;
-                let last_page = (range.end - 1 - section.start) >> page_bits;
-                let full_start = section.start + (first_page << page_bits);
-                let full_end = (section.start + ((last_page + 1) << page_bits)).min(section.end);
-                match full_spans.last_mut() {
-                    Some((prev, members))
-                        if full_start < prev.end
-                            && full_end.max(prev.end) - prev.start <= span_limit =>
-                    {
-                        prev.end = prev.end.max(full_end);
-                        members.end = item + 1;
+            let align_pages = cost == ReadCost::Request || pages.is_some();
+            let mut full_spans: Vec<(Range<u64>, Range<usize>, bool)> = Vec::new();
+            if align_pages {
+                let start_item = spans[span_idx].members.start;
+                for item in start_item..non_empty.len() {
+                    let range = &ranges[non_empty[item]];
+                    let first_page = (range.start - section.start) >> page_bits;
+                    let last_page = (range.end - 1 - section.start) >> page_bits;
+                    let full_start = section.start + (first_page << page_bits);
+                    let full_end =
+                        (section.start + ((last_page + 1) << page_bits)).min(section.end);
+                    match full_spans.last_mut() {
+                        Some((prev, members, _))
+                            if full_start < prev.end
+                                && full_end.max(prev.end) - prev.start <= span_limit =>
+                        {
+                            prev.end = prev.end.max(full_end);
+                            members.end = item + 1;
+                        }
+                        _ => full_spans.push((full_start..full_end, item..item + 1, true)),
                     }
-                    _ => full_spans.push((full_start..full_end, item..item + 1)),
                 }
+            } else {
+                full_spans.extend(spans[span_idx..].iter().map(|span| {
+                    (
+                        span.range.clone(),
+                        span.members.clone(),
+                        span.has_unverified,
+                    )
+                }));
             }
             let (gap, limit) = (join_gap, cost.join_limit());
             let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
-            for (index, (span, _)) in full_spans.iter().enumerate() {
+            for (index, (span, _, _)) in full_spans.iter().enumerate() {
                 match groups.last_mut() {
                     Some((joined, members))
                         if span.start <= joined.end.saturating_add(gap)
@@ -3518,15 +3602,40 @@ impl SeedFile {
                     let read = &buffer[offset_in_buf..offset_in_buf + length];
                     offset_in_buf += length;
                     for fs_idx in members.clone() {
-                        let (full_span, items) = &full_spans[fs_idx];
+                        let (full_span, items, has_unverified) = &full_spans[fs_idx];
                         let fs_at = (full_span.start - joined.start) as usize;
                         let fs_len = (full_span.end - full_span.start) as usize;
                         let span_bytes = &read[fs_at..fs_at + fs_len];
-                        let first_page = ((full_span.start - section.start) >> page_bits) as usize;
-                        for (offset, page_slice) in
-                            span_bytes.chunks(page_bytes as usize).enumerate()
-                        {
-                            verify_copy(first_page + offset, page_slice)?;
+                        if *has_unverified {
+                            if align_pages {
+                                let first_page =
+                                    ((full_span.start - section.start) >> page_bits) as usize;
+                                for (offset, page_slice) in
+                                    span_bytes.chunks(page_bytes as usize).enumerate()
+                                {
+                                    verify_copy(first_page + offset, page_slice)?;
+                                }
+                            } else {
+                                for &range_index in &non_empty[items.clone()] {
+                                    let range = &ranges[range_index];
+                                    let first_page =
+                                        ((range.start - section.start) >> page_bits) as usize;
+                                    let last_page =
+                                        ((range.end - 1 - section.start) >> page_bits) as usize;
+                                    for page in first_page..=last_page {
+                                        if !check.verified.is_verified(page) {
+                                            let p_start =
+                                                section.start + ((page as u64) << page_bits);
+                                            let p_end = (p_start + page_bytes).min(section.end);
+                                            let at = (p_start - full_span.start) as usize;
+                                            let len = (p_end - p_start) as usize;
+                                            let page_slice = &span_bytes[at..at + len];
+                                            verify(page, page_slice)?;
+                                            mark(page, page_slice);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         for &range_index in &non_empty[items.clone()] {
                             while next_index < range_index {
@@ -3786,11 +3895,12 @@ impl ReadAt for Metadata {
 }
 
 /// The posting table of a seeds file, read through the page checks of its section and kept
-/// decoded by block in `cache` while its room allows; `held` has blocks of one read beyond it.
+/// decoded by block in `cache` while its room allows; `held` pins blocks of one read window.
 struct FilePostings<'a> {
     file: &'a SeedFile,
     cache: Arc<PostingCache>,
-    held: Vec<(usize, SetBlock)>,
+    held: Vec<(usize, Arc<SetBlock>)>,
+    last: Mutex<Option<(usize, Arc<SetBlock>)>>,
 }
 
 impl std::fmt::Debug for FilePostings<'_> {
@@ -3808,21 +3918,34 @@ impl PostingSource for FilePostings<'_> {
         let (file, cache) = (self.file, &*self.cache);
         let damaged = || IndexError::format("seeds locator posting");
         let block = file.posting_blocks.block_of(id).ok_or_else(damaged)?;
-        let (keep, release) = (|bytes| cache.reserve(bytes), |bytes| cache.release(bytes));
-        if let Some(cached) = cache.blocks[block].get() {
-            return cached.decode(id, keep, release, visit);
-        }
-        let held =
-            (self.held.binary_search_by_key(&block, |(at, _)| *at).ok()).map(|at| &self.held[at].1);
-        if let Some(held) = held {
-            return held.decode(id, |_| false, |_| {}, visit);
-        }
-        if let Some(decoded) = cache.keep(block, file.read_postings(block)?) {
-            decoded.decode(id, |_| false, |_| {}, visit)?;
-            return Ok(None);
-        }
-        let kept = cache.blocks[block].get().ok_or_else(damaged)?;
-        kept.decode(id, keep, release, visit)
+        let cached = {
+            let last = crate::storage::lock(&self.last);
+            last.as_ref()
+                .filter(|(at, _)| *at == block)
+                .map(|(_, kept)| Arc::clone(kept))
+        };
+        let decoded = if let Some(hit) = cached {
+            hit
+        } else {
+            let found = cache.get(block).or_else(|| {
+                self.held
+                    .binary_search_by_key(&block, |(at, _)| *at)
+                    .ok()
+                    .map(|at| Arc::clone(&self.held[at].1))
+            });
+            let resolved = match found {
+                Some(hit) => hit,
+                None => {
+                    let fresh = Arc::new(file.read_postings(block)?);
+                    cache.keep(block, Arc::clone(&fresh));
+                    fresh
+                }
+            };
+            *crate::storage::lock(&self.last) = Some((block, Arc::clone(&resolved)));
+            resolved
+        };
+        decoded.decode(id, visit)?;
+        Ok(None)
     }
 }
 
@@ -5130,11 +5253,11 @@ mod tests {
         let pieces = [0..4 << 20, 4 << 20..8 << 20, 8 << 20..10 << 20];
         let long = std::slice::from_ref(&long);
         assert_eq!(run(long, ahead, false, true)[0].0, pieces);
-        // Spans 128 KiB apart join across the section gaps, for reads and advice alike.
+        // Spans 64 KiB apart join across the network gap; 128 KiB gaps stay separate.
         let close: Vec<_> = (0..16u64)
-            .map(|i| i * 3 * page..(i * 3 + 1) * page)
+            .map(|i| i * 2 * page..(i * 2 + 1) * page)
             .collect();
-        let joined = 0..46 * page;
+        let joined = 0..31 * page;
         let plain = run(&close, None, false, true);
         for main in [true, false] {
             let (hints, _, (batches, seen)) = &run(&close, ahead, false, main)[0];
@@ -5142,8 +5265,16 @@ mod tests {
                 (hints, batches),
                 (&vec![joined.clone()], &vec![joined.clone()])
             );
-            assert_eq!((&plain[0].2.0, seen), (&close, &plain[0].2.1));
+            assert_eq!(
+                (&plain[0].2.0, seen),
+                (&vec![joined.clone()], &plain[0].2.1)
+            );
         }
+        let wide: Vec<_> = (0..16u64)
+            .map(|i| i * 3 * page..(i * 3 + 1) * page)
+            .collect();
+        let (hints, _, (batches, _)) = &run(&wide, ahead, false, true)[0];
+        assert_eq!((hints, batches), (&wide, &wide));
     }
 
     #[test]
@@ -5164,10 +5295,11 @@ mod tests {
                 Ok(())
             })
         };
+        // CephFS joins across the 64 KiB network gap without bridging the 1.56 MiB hole.
         run(&check, &ranges).unwrap();
         assert_eq!(
             *reads.batches.lock().unwrap(),
-            [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
+            [part.start..64 << 16, 89 << 16..part.end]
         );
         assert!(reads.hints.lock().unwrap().is_empty());
         file.reset_page_crc_checks();
@@ -5187,7 +5319,6 @@ mod tests {
         check.crcs[1] ^= 1;
         run(&check, cold).unwrap();
         assert!(check.verified.is_verified(1));
-        // Sparse spans and files over the map cap keep the plain join gap.
         let (file, reads) = network_reads();
         let sparse: Vec<_> = ranges
             .iter()
@@ -5267,8 +5398,8 @@ mod tests {
             .iter()
             .position(|(_, seed)| {
                 table.locate(seed.bucket as usize).is_some_and(|slot| {
-                    (slot.pages.end >> file.locator_pages.page_bits) * 5
-                        >= table.page_count() as u64
+                    (slot.pages.end >> file.locator_pages.page_bits) * 4
+                        >= table.page_count() as u64 * 3
                 })
             })
             .unwrap();
@@ -5284,7 +5415,7 @@ mod tests {
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
         assert_eq!(file.page_crc_checks(), pages as u64);
         let file = open(bytes);
-        let threshold = 2048;
+        let threshold = (pages as u64 * 3).div_ceil(4);
         file.cold_locators.store(threshold, Ordering::Relaxed);
         for overflow in [false, true, false, true] {
             file.finish_locators(overflow);
@@ -5294,7 +5425,8 @@ mod tests {
         assert!(file.warmed[0].get().is_some());
         let file = open(bytes);
         file.locator_calls.store(4, Ordering::Relaxed);
-        file.cold_locators.store(threshold - 1, Ordering::Relaxed);
+        file.cold_locators
+            .store(threshold.saturating_sub(1), Ordering::Relaxed);
         file.finish_locators(false);
         assert!(file.warmed[0].get().is_none());
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
@@ -5327,7 +5459,8 @@ mod tests {
             .map(ColorSetId)
             .chain([ColorSetId(0), ColorSetId(18)]);
         let expected = local.read_color_sets(ids.clone()).unwrap();
-        let mut mapped = SeedFile::open(local.source.clone()).unwrap();
+        let ram = Arc::new(crate::storage::MappedFile::read_from(local.source.as_ref()).unwrap());
+        let mut mapped = SeedFile::open(ram).unwrap();
         mapped.index_colors(0);
         assert!(mapped.mapped_offsets.is_none());
         mapped.index_colors(u64::MAX);
@@ -5355,7 +5488,9 @@ mod tests {
         )))
         .unwrap();
         let cold = open();
-        assert!(cold.hot_colors(16).is_some());
+        // A sparse 16-set batch must not pin the whole section; 64 reads meets the minimum floor.
+        assert!(cold.hot_colors(16).is_none());
+        assert!(cold.hot_colors(48).is_some());
         assert!(remote.hot_colors(2048).is_none());
         for source in [&file, &cold, &remote] {
             let read = source.read_color_sets(ids.clone()).unwrap();

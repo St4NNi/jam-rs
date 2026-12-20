@@ -10,7 +10,6 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::ops::Range;
-use std::sync::OnceLock;
 
 /// Logical bytes of a block of postings; a longer posting fills a block of its own.
 pub(crate) const SET_BLOCK: usize = 16 << 10;
@@ -36,6 +35,7 @@ thread_local! {
     static INFLATER: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
         RefCell::new(None)
     };
+    static POSTING_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -548,11 +548,10 @@ impl SetBlocks {
     pub(crate) fn decode(&self, block: usize, stored: &[u8]) -> Result<SetBlock, IndexError> {
         let damaged = || IndexError::format(format!("seeds locator posting block {block}"));
         let logical = self.rows[block].logical as usize;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(logical);
         if stored.len() == logical {
             bytes.extend_from_slice(stored);
         } else {
-            bytes.reserve_exact(logical);
             let size = INFLATER.with_borrow_mut(|slot| {
                 let inflater = match slot {
                     Some(inflater) => inflater,
@@ -567,7 +566,7 @@ impl SetBlocks {
         let ids = self.ids(block);
         let mut starts = Vec::with_capacity(ids.len() + 1);
         let mut at = 0usize;
-        for _ in ids.clone() {
+        for _ in ids {
             starts.push(at as u32);
             at = posting_end(&bytes, at).ok_or_else(damaged)?;
         }
@@ -579,19 +578,16 @@ impl SetBlocks {
             first: self.rows[block].first,
             bytes,
             starts,
-            decoded: ids.map(|_| OnceLock::new()).collect(),
         })
     }
 }
 
-/// The postings of one block: their bytes, where each starts, then the end, and each posting
-/// once decoded: its list count `n`, the `n + 1` bounds of its lists from 0, then its values.
+/// The postings of one block: their encoded bytes and where each starts, then the end.
 #[derive(Debug)]
 pub(crate) struct SetBlock {
     first: u32,
     bytes: Vec<u8>,
     starts: Vec<u32>,
-    decoded: Box<[OnceLock<Box<[u32]>>]>,
 }
 
 impl SetBlock {
@@ -603,56 +599,35 @@ impl SetBlock {
         self.bytes.get(start..end)
     }
 
-    /// Posting `id` as decoded before, when this block holds it.
-    #[inline]
-    pub(crate) fn decoded(&self, id: u32) -> Option<Posting<'_>> {
-        let index = id.checked_sub(self.first)? as usize;
-        let joined = self.decoded.get(index)?.get()?;
-        let lists = joined[0] as usize;
-        Some(Posting {
-            bounds: &joined[1..lists + 2],
-            values: &joined[lists + 2..],
-        })
-    }
-
-    /// Lends posting `id` decoded, once decoded before or kept now that `keep` grants its bytes;
-    /// else hands `visit` a copy and gives `None`. A thread that loses the race to keep it gives
-    /// its bytes back to `release`. Fails when this block lacks the posting or it is damaged.
+    /// Decodes posting `id` into a thread-local scratch buffer and hands it to `visit`.
     pub(crate) fn decode(
         &self,
         id: u32,
-        keep: impl FnOnce(usize) -> bool,
-        release: impl FnOnce(usize),
         visit: &mut dyn FnMut(Posting<'_>),
-    ) -> Result<Option<Posting<'_>>, IndexError> {
-        if let Some(posting) = self.decoded(id) {
-            return Ok(Some(posting));
-        }
+    ) -> Result<(), IndexError> {
         let damaged = || IndexError::format(format!("seeds locator posting {id}"));
+        let raw = self.bytes(id).ok_or_else(damaged)?;
         #[cfg(test)]
         DECODES.with(|decodes| decodes.set(decodes.get() + 1));
-        let mut joined = Vec::new();
-        decode_joined(self.bytes(id).ok_or_else(damaged)?, &mut joined).ok_or_else(damaged)?;
-        let bytes = 4 * joined.len();
-        if keep(bytes) {
-            let index = (id - self.first) as usize;
-            if self.decoded[index].set(joined.into_boxed_slice()).is_err() {
-                release(bytes);
+        POSTING_SCRATCH.with_borrow_mut(|joined| {
+            joined.clear();
+            decode_joined(raw, joined).ok_or_else(damaged)?;
+            let lists = joined[0] as usize;
+            visit(Posting {
+                bounds: &joined[1..lists + 2],
+                values: &joined[lists + 2..],
+            });
+            if joined.capacity() > 16 << 10 {
+                joined.clear();
+                joined.shrink_to(16 << 10);
             }
-            return Ok(self.decoded(id));
-        }
-        let lists = joined[0] as usize;
-        visit(Posting {
-            bounds: &joined[1..lists + 2],
-            values: &joined[lists + 2..],
-        });
-        Ok(None)
+            Ok(())
+        })
     }
 
-    /// Bytes this block holds in RAM besides its decoded postings.
+    /// Bytes this block holds in RAM.
     pub(crate) fn heap_bytes(&self) -> usize {
-        let slots = self.decoded.len() * size_of::<OnceLock<Box<[u32]>>>();
-        self.bytes.capacity() + 4 * self.starts.capacity() + slots
+        self.bytes.capacity() + 4 * self.starts.capacity()
     }
 }
 
@@ -818,7 +793,7 @@ mod tests {
             raw += usize::from(bytes.len() == row.logical as usize);
             let decoded = blocks.decode(block, bytes).unwrap();
             let (mut bounds, mut values) = (Vec::new(), Vec::new());
-            for (id, keep) in blocks.ids(block).zip([true, false].into_iter().cycle()) {
+            for id in blocks.ids(block) {
                 assert_eq!(blocks.block_of(id), Some(block));
                 decode_posting(&items[id as usize], &mut bounds, &mut values).unwrap();
                 for _ in 0..2 {
@@ -826,16 +801,12 @@ mod tests {
                     let mut visit = |posting: Posting<'_>| {
                         read = Some((posting.bounds.to_vec(), posting.values.to_vec()));
                     };
-                    let lent = decoded.decode(id, |_| keep, |_| {}, &mut visit).unwrap();
-                    let lent =
-                        lent.map(|posting| (posting.bounds.to_vec(), posting.values.to_vec()));
-                    assert_eq!(lent.is_some(), keep);
-                    assert_eq!(lent.or(read), Some((bounds.clone(), values.clone())));
+                    decoded.decode(id, &mut visit).unwrap();
+                    assert_eq!(read, Some((bounds.clone(), values.clone())));
                 }
-                assert_eq!(decoded.decoded(id).is_some(), keep);
             }
             let past = blocks.ids(block).end;
-            assert!(decoded.decode(past, |_| true, |_| {}, &mut |_| {}).is_err());
+            assert!(decoded.decode(past, &mut |_| {}).is_err());
             let mut cut = bytes.to_vec();
             cut.pop();
             assert!(blocks.decode(block, &cut).is_err());
@@ -858,12 +829,11 @@ mod tests {
         assert!(SetBlocks::new(Vec::new(), 1, 0).is_err());
     }
 
-    /// Threads that decode the postings of one block at once keep each once and give back the
-    /// bytes of the copies that lost.
+    /// Concurrent on-demand decodes from one compact `SetBlock` match reference decodes without
+    /// growing `heap_bytes`.
     #[test]
-    fn racing_keeps_release() {
+    fn concurrent_decodes_match() {
         use std::sync::Barrier;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut draws = rng(0x5e77);
         let items = postings(&mut draws, 60, 20);
         let mut stored = Vec::new();
@@ -879,24 +849,32 @@ mod tests {
         let blocks = SetBlocks::new(rows, items.len() as u64, stored.len() as u64).unwrap();
         let range = blocks.stored(0);
         let block = (blocks.decode(0, &stored[range.start as usize..range.end as usize])).unwrap();
-        let (held, barrier) = (AtomicUsize::new(0), Barrier::new(8));
+        let before = block.heap_bytes();
+        let expected: Vec<(Vec<u32>, Vec<u32>)> = blocks
+            .ids(0)
+            .map(|id| {
+                let (mut bounds, mut values) = (Vec::new(), Vec::new());
+                decode_posting(&items[id as usize], &mut bounds, &mut values).unwrap();
+                (bounds, values)
+            })
+            .collect();
+        let barrier = Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
                     barrier.wait();
-                    for id in blocks.ids(0) {
-                        let keep = |bytes| held.fetch_add(bytes, Ordering::Relaxed) < usize::MAX;
-                        let release = |bytes| _ = held.fetch_sub(bytes, Ordering::Relaxed);
-                        let lent = block.decode(id, keep, release, &mut |_| {}).unwrap();
-                        assert!(lent.is_some());
+                    for (idx, id) in blocks.ids(0).enumerate() {
+                        let mut got = None;
+                        block
+                            .decode(id, &mut |posting| {
+                                got = Some((posting.bounds.to_vec(), posting.values.to_vec()));
+                            })
+                            .unwrap();
+                        assert_eq!(got.as_ref(), Some(&expected[idx]));
                     }
                 });
             }
         });
-        let kept: usize = (blocks.ids(0))
-            .map(|id| block.decoded(id).unwrap())
-            .map(|posting| 4 * (1 + posting.bounds.len() + posting.values.len()))
-            .sum();
-        assert_eq!(held.into_inner(), kept);
+        assert_eq!(block.heap_bytes(), before);
     }
 }
