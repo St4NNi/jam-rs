@@ -1956,6 +1956,7 @@ impl Anatomy {
                 self.placements += size(&(
                     &directory.row_counts,
                     &directory.tile_steps,
+                    &directory.row_certs,
                     &directory.lit_counts,
                     &directory.lit_lens,
                     &directory.lit_pos,
@@ -3300,4 +3301,271 @@ fn slot_pages_boundary_and_damage() {
     damaged[meta + 1] ^= 0xff;
     let bad = ClusterSequence::open(Arc::new(damaged)).unwrap();
     assert!(bad.read_slot(1, 0..10, &mut out).is_err());
+}
+
+/// Direct piece-level tests verifying `member_tiles` sets and clears `CERT_EXACT` and `CERT_CONT`
+/// accurately for forward/reverse tile seams, contig boundaries, edits, literals, jumps, flips,
+/// and deletion junctions inside rows and at `4096*k` row boundaries.
+#[test]
+fn cert_bits_adversarial() {
+    let mk = |contig: u32,
+              offset: u64,
+              length: u32,
+              rep_start: u32,
+              rep_length: u32,
+              reverse: bool,
+              script: Vec<Edit>| Drafted {
+        record: Piece {
+            member: 1,
+            contig,
+            offset,
+            length,
+            rep_start,
+            rep_length,
+            flags: if reverse { REVERSE } else { 0 },
+            script: 0,
+        },
+        script,
+        literal: false,
+        novel_owner: false,
+    };
+    let table_12k = ContigTable::new([12_288], Vec::new());
+    let table_split = ContigTable::new([4_096, 4_096], Vec::new());
+    // Single exact forward piece across 3 rows: row 0 has CERT_CONT=0, rows 1..2 have both bits.
+    let (_, _, certs) = member_tiles(
+        &[mk(0, 0, 12_288, 0, 12_288, false, Vec::new())],
+        &table_12k,
+        16_384,
+    );
+    assert_eq!(
+        certs,
+        [CERT_EXACT, CERT_EXACT | CERT_CONT, CERT_EXACT | CERT_CONT]
+    );
+    // Seamless forward tile seam at row boundary 4096 (tile 0 -> tile 1).
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, false, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        4_096,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT | CERT_CONT]);
+    // Seamless reverse tile seam at row boundary 4096 (tile 1 -> tile 0).
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 4_096, 4_096, true, Vec::new()),
+            mk(0, 4_096, 4_096, 0, 4_096, true, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        4_096,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT | CERT_CONT]);
+    // 1-bp deletion junction at row boundary 4096 clears CERT_CONT on row 1.
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
+            mk(0, 4_096, 4_096, 4_097, 4_096, false, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        16_384,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT]);
+    // 1-bp deletion junction inside row 0 clears CERT_EXACT on row 0.
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 2_000, 0, 2_000, false, Vec::new()),
+            mk(0, 2_000, 2_096, 2_001, 2_096, false, Vec::new()),
+        ],
+        &ContigTable::new([4_096], Vec::new()),
+        16_384,
+    );
+    assert_eq!(certs, [0]);
+    // Reverse strand flip at row boundary 4096 clears CERT_CONT; flip inside row clears CERT_EXACT.
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, true, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        4_096,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT]);
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 2_000, 0, 2_000, false, Vec::new()),
+            mk(0, 2_000, 2_096, 2_000, 2_096, true, Vec::new()),
+        ],
+        &ContigTable::new([4_096], Vec::new()),
+        16_384,
+    );
+    assert_eq!(certs, [0]);
+    // Non-adjacent reference jump across tiles at boundary clears CERT_CONT.
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
+            mk(0, 4_096, 4_096, 8_192, 4_096, false, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        4_096,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT]);
+    // 1 SNP in piece straddling rows 0..2 clears CERT_EXACT on all rows and CERT_CONT on 1..2.
+    let (_, _, certs) = member_tiles(
+        &[mk(
+            0,
+            0,
+            12_288,
+            0,
+            12_288,
+            false,
+            vec![Edit::Snp {
+                skip: 5_000,
+                xor: 2,
+            }],
+        )],
+        &table_12k,
+        16_384,
+    );
+    assert_eq!(certs, [0, 0, 0]);
+    // 1-bp literal gap right before boundary 4096 clears row 0 CERT_EXACT and row 1 CERT_CONT.
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_095, 0, 4_095, false, Vec::new()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, false, Vec::new()),
+        ],
+        &ContigTable::new([8_192], Vec::new()),
+        16_384,
+    );
+    assert_eq!(certs, [0, CERT_EXACT]);
+    // Contig boundary landing exactly at 4096 sets CERT_CONT=1 on row 1 (no straddling contig).
+    let (_, _, certs) = member_tiles(
+        &[
+            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
+            mk(1, 0, 4_096, 8_192, 4_096, false, Vec::new()),
+        ],
+        &table_split,
+        4_096,
+    );
+    assert_eq!(certs, [CERT_EXACT, CERT_EXACT | CERT_CONT]);
+}
+
+/// End-to-end tests of `ClusterSequence::certified_tiles` across whole-entry clusters and slot
+/// packs: verifies exact forward/reverse/multi-tile certification with zero `SliceIndex` decodes,
+/// rejection of SNPs, indels, literals, ambiguity runs, >4-tile spans, and corrupt cert padding.
+#[test]
+fn certified_tiles_sound() {
+    let mut random = rng(0xce47_0001);
+    let rep_bases = random_bases(&mut random, 30_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let exact_fwd = one_contig("fwd", rep_bases.clone());
+    let exact_rev = one_contig("rev", reverse_complement(&rep_bases));
+    let mut with_snp = rep_bases.clone();
+    with_snp[6_000] = if with_snp[6_000] == b'A' { b'C' } else { b'A' };
+    let mut with_del = rep_bases.clone();
+    with_del.remove(6_000);
+    let mut with_ins = rep_bases.clone();
+    with_ins.insert(6_000, b'G');
+    let mut with_n = rep_bases.clone();
+    with_n[6_000..6_010].fill(b'N');
+    let mut with_lit = rep_bases.clone();
+    let cargo = random_bases(&mut random, 1_500);
+    with_lit[5_000..6_500].copy_from_slice(&cargo);
+    let members = vec![
+        exact_fwd,
+        exact_rev,
+        one_contig("snp", with_snp),
+        one_contig("del", with_del),
+        one_contig("ins", with_ins),
+        one_contig("amb", with_n),
+        one_contig("lit", with_lit),
+    ];
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_entries(&rep, &members, &options);
+    let cache = DecodedCache::new(CACHE_BYTES);
+    let cluster = ClusterSequence::open_in(
+        Arc::new(encoded.bytes.clone()),
+        encoded.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        cache.clone(),
+    )
+    .unwrap();
+    // Entry 0 certifies <= 4 tiles and refuses > 4 tiles.
+    let (id, tiles, count) = cluster.certified_tiles(0, 100..12_000).unwrap();
+    assert_eq!(id, cluster.id());
+    assert_eq!(&tiles[..count], &[0, 1, 2]);
+    assert!(cluster.certified_tiles(0, 0..20_000).is_none());
+    // Member 1 (exact fwd) and Member 2 (exact rev) certify <= 4 tiles with ZERO slice decodes!
+    let (id1, t1, c1) = cluster.certified_tiles(1, 100..12_000).unwrap();
+    assert_eq!(id1, cluster.id());
+    assert_eq!(&t1[..c1], &[0, 1, 2]);
+    assert!(cluster.certified_tiles(1, 0..20_000).is_none());
+    let (id2, t2, c2) = cluster.certified_tiles(2, 100..12_000).unwrap();
+    assert_eq!(id2, cluster.id());
+    assert!((1..=4).contains(&c2) && t2[c2 - 1] - t2[0] + 1 == c2);
+    // SNP (3), deletion (4), insertion (5), ambiguity run (6), and literal (7) around offset 6000
+    // MUST return None for any window touching row 1 (4096..8192).
+    for m in 3..=7 {
+        assert!(
+            cluster.certified_tiles(m, 5_500..6_500).is_none(),
+            "member {m} must not certify edited/literal/ambiguous row"
+        );
+        assert!(
+            cluster.certified_tiles(m, 1_000..10_000).is_none(),
+            "member {m} spanning edited/literal/ambiguous row must fail"
+        );
+    }
+    // Ambiguous member (6) still certifies clean row 0 (0..4096).
+    assert!(cluster.certified_tiles(6, 100..3_000).is_some());
+    // ZERO SliceIndex blocks were decoded during any certified_tiles call!
+    assert_eq!(cache.usage(), 0);
+    // Corrupt trailing non-zero padding bits in row_certs are refused on open.
+    let bad_pad = rewrite(
+        &encoded.bytes,
+        |d| {
+            let total_rows = d.row_counts.len();
+            if total_rows & 3 != 0 {
+                let last = d.row_certs.last_mut().unwrap();
+                *last |= 0x80;
+            } else {
+                d.row_certs.push(0);
+            }
+        },
+        0..0,
+    );
+    assert!(ClusterSequence::open(Arc::new(bad_pad)).is_err());
+    // Slot packs certify exact forward/reverse slots and reject edited slots without SliceIndex.
+    let mut edited_slot = rep_bases[..10_000].to_vec();
+    edited_slot[5_000] = if edited_slot[5_000] == b'A' {
+        b'T'
+    } else {
+        b'A'
+    };
+    let rev_slot = reverse_complement(&rep_bases[..10_000]);
+    let slots = [
+        &rep_bases[..10_000],
+        rev_slot.as_slice(),
+        edited_slot.as_slice(),
+    ];
+    let slot_enc = encode_slots(&rep_bases, &slots[..], &dense_seeder(), &options).unwrap();
+    let slot_cache = DecodedCache::new(CACHE_BYTES);
+    let pack = ClusterSequence::open_in(
+        Arc::new(slot_enc.bytes),
+        slot_enc.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        slot_cache,
+    )
+    .unwrap();
+    assert!(pack.certified_tiles(0, 0..8_000).is_some());
+    assert!(pack.certified_tiles(1, 0..8_000).is_some());
+    assert!(pack.certified_tiles(2, 0..8_000).is_some());
+    assert!(pack.certified_tiles(3, 4_500..5_500).is_none());
+    // No Block::Slice was decoded for slot pack certification.
+    for t in 0..pack.rep_at.len() {
+        assert!(pack.cached_slice(Block::Slice(t, 0)).is_none());
+    }
 }

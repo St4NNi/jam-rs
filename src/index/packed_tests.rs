@@ -1693,3 +1693,81 @@ fn no_mmap_transport() {
     assert!(packed_c.with_packed(0, 100..500, |_, _| ()).is_some());
     assert!(cluster.cached_whole(0).is_none());
 }
+
+/// `PackedSequence::certified_tiles` certifies clean exact stretches in both whole-entry clusters
+/// and mixed slot-pack samples, while returning `None` on ambiguity runs, edits, or plain frames.
+#[test]
+fn packed_certified_tiles() {
+    use crate::index::contig_table::Run;
+    use crate::index::delta::{
+        ClusterSequence, DecodedCache, DeltaOptions, encode_cluster, encode_slots,
+    };
+    use crate::index::placement::Slot;
+
+    let rep = random_bases(&mut rng(0xce47_9901), 16_000);
+    let exact = rep.clone();
+    let mut edited = rep.clone();
+    edited[5_000] = if edited[5_000] == b'A' { b'C' } else { b'A' };
+    let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let opts = DeltaOptions {
+        tile_bases: 4_096,
+        ..DeltaOptions::default()
+    };
+    // Plain own-frame PackedSequence returns None.
+    let plain = PackedSequence::open(Arc::new(Vec::new()), ContigTable::new([16_000], Vec::new()));
+    assert!(plain.certified_tiles(0, &(0..1_000)).is_none());
+    // Whole-entry cluster member: exact certifies with zero slice decode; edited fails on row 1.
+    let rep_c = [(&b"r"[..], &rep[..])];
+    let exact_c = [(&b"e"[..], &exact[..])];
+    let edit_c = [(&b"d"[..], &edited[..])];
+    let members = [&exact_c[..], &edit_c[..]];
+    let enc = encode_cluster(&rep_c, &members[..], &seeder, &opts).unwrap();
+    let cache = DecodedCache::new(4 << 20);
+    let cluster = Arc::new(
+        ClusterSequence::open_in(
+            Arc::new(enc.bytes),
+            enc.stats.directory_bytes,
+            ClusterSequence::next_id(),
+            cache.clone(),
+        )
+        .unwrap(),
+    );
+    let p_exact = PackedSequence::from_cluster(cluster.clone(), 1).unwrap();
+    let (cid, tiles, count) = p_exact.certified_tiles(0, &(500..9_000)).unwrap();
+    assert_eq!(cid, cluster.id());
+    assert_eq!(&tiles[..count], &[0, 1, 2]);
+    assert!(p_exact.certified_tiles(0, &(0..0)).is_none());
+    assert!(p_exact.certified_tiles(0, &(0..16_001)).is_none());
+    let p_edit = PackedSequence::from_cluster(cluster.clone(), 2).unwrap();
+    assert!(p_edit.certified_tiles(0, &(4_500..5_500)).is_none());
+    assert_eq!(cache.usage(), 0);
+    // Mixed slot-pack sample: sample-owned N run at 5_000..5_005 rejects overlapping query,
+    // while clean prefix 100..3_000 certifies without decoding any SliceIndex.
+    let slots = [&exact[..]];
+    let slot_enc = encode_slots(&rep, &slots[..], &seeder, &opts).unwrap();
+    let pack = Arc::new(ClusterSequence::open(Arc::new(slot_enc.bytes)).unwrap());
+    let table = ContigTable::new(
+        [16_000],
+        vec![Run {
+            start: 5_000,
+            length: 5,
+            byte: b'N',
+        }],
+    );
+    let placed = [Some(Slot { pack: 0, slot: 1 })];
+    let map = Placement::encode(&[16_000], &placed).unwrap();
+    let opener = Arc::new(CountedPacks(vec![pack.clone()], Default::default()));
+    let mixed = MixedSample {
+        local_bases: 0,
+        placement: Arc::new(Placement::decode(map, &table, 0, 1).unwrap()),
+        packs: vec![0],
+        opener,
+        held: Default::default(),
+    };
+    let mut seq = PackedSequence::open(Arc::new(Vec::new()), table);
+    seq.mixed = Some(Arc::new(mixed));
+    let (pid, ptiles, pcnt) = seq.certified_tiles(0, &(100..3_000)).unwrap();
+    assert_eq!(pid, pack.id());
+    assert_eq!(&ptiles[..pcnt], &[0]);
+    assert!(seq.certified_tiles(0, &(4_500..5_500)).is_none());
+}
