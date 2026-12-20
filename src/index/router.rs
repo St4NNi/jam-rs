@@ -11,7 +11,7 @@ use crate::seeds::base_code;
 use crate::storage::lock;
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
 use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -482,7 +482,7 @@ fn sketch_samples(
             let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
             let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
             let mut keys = Vec::new();
-            let mut deque = VecDeque::with_capacity(DRY_WINDOW + 1);
+            let mut scratch = KeyScratch::new();
             samples.with_contigs(sample, &mut |contig, sequence| {
                 lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
                 let length = sequence.len() as u64;
@@ -493,7 +493,7 @@ fn sketch_samples(
                     } else {
                         LONG_FLOOR
                     };
-                    fill_keys(sequence, k, floor, &mut keys, &mut deque);
+                    fill_keys(sequence, k, floor, &mut keys, &mut scratch);
                     let ordinal = start + contig as u64;
                     for &key in &keys {
                         let b = (key as usize) & (BUCKETS - 1);
@@ -534,72 +534,136 @@ fn sketch_samples(
     Ok((postings, lengths))
 }
 
+/// Ring capacity for dry-window minimizers; power of two strictly above `DRY_WINDOW`.
+const RING_CAP: usize = 256;
+const RING_MASK: usize = RING_CAP - 1;
+
+/// Fixed-size stack scratch for `fill_keys` dry-window minimizers, avoiding `VecDeque` work.
+struct KeyScratch {
+    dry: [u64; DRY_WINDOW],
+    ring_pos: [usize; RING_CAP],
+    ring_key: [u64; RING_CAP],
+}
+
+impl KeyScratch {
+    fn new() -> Self {
+        Self {
+            dry: [0; DRY_WINDOW],
+            ring_pos: [0; RING_CAP],
+            ring_key: [0; RING_CAP],
+        }
+    }
+
+    /// Initializes the monotonic ring from the first `DRY_WINDOW` consecutive dry keys.
+    #[cold]
+    fn seed_ring(&mut self, key: u64, head: &mut usize, tail: &mut usize) -> u64 {
+        let (h, mut t) = (0usize, 0usize);
+        for pos in 0..DRY_WINDOW - 1 {
+            let val = self.dry[pos];
+            while t != h && self.ring_key[(t - 1) & RING_MASK] >= val {
+                t -= 1;
+            }
+            self.ring_pos[t & RING_MASK] = pos;
+            self.ring_key[t & RING_MASK] = val;
+            t += 1;
+        }
+        while t != h && self.ring_key[(t - 1) & RING_MASK] >= key {
+            t -= 1;
+        }
+        self.ring_pos[t & RING_MASK] = DRY_WINDOW - 1;
+        self.ring_key[t & RING_MASK] = key;
+        t += 1;
+        (*head, *tail) = (h, t);
+        self.ring_key[h & RING_MASK]
+    }
+
+    /// Advances the monotonic ring by one dry k-mer at `pos >= DRY_WINDOW` and returns its min.
+    #[inline]
+    fn step_ring(&mut self, pos: usize, key: u64, head: &mut usize, tail: &mut usize) -> u64 {
+        let (mut h, mut t) = (*head, *tail);
+        while t != h && self.ring_key[(t - 1) & RING_MASK] >= key {
+            t -= 1;
+        }
+        self.ring_pos[t & RING_MASK] = pos;
+        self.ring_key[t & RING_MASK] = key;
+        t += 1;
+        if self.ring_pos[h & RING_MASK] + DRY_WINDOW <= pos {
+            h += 1;
+        }
+        (*head, *tail) = (h, t);
+        self.ring_key[h & RING_MASK]
+    }
+}
+
+/// Inserts `key` into the sorted smallest-`floor` fallback buffer and returns the new threshold.
+#[cold]
+fn insert_spare(spare: &mut [u64; LONG_FLOOR], floor: usize, key: u64) -> u64 {
+    if !spare[..floor].contains(&key) {
+        let at = spare[..floor].partition_point(|&k| k < key);
+        spare.copy_within(at..floor - 1, at + 1);
+        spare[at] = key;
+    }
+    spare[floor - 1]
+}
+
 /// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT` plus dry
 /// `DRY_WINDOW`-minimizers, sorted, topping up to `floor` only for shorter N-fragmented contigs.
 #[cfg(test)]
 fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
-    let mut deque = VecDeque::with_capacity(DRY_WINDOW + 1);
-    fill_keys(bases, k, floor, keys, &mut deque);
+    let mut scratch = KeyScratch::new();
+    fill_keys(bases, k, floor, keys, &mut scratch);
 }
 
-fn fill_keys(
-    bases: &[u8],
-    k: u32,
-    floor: usize,
-    keys: &mut Vec<u64>,
-    deque: &mut VecDeque<(usize, u64)>,
-) {
+fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>, scratch: &mut KeyScratch) {
     keys.clear();
-    deque.clear();
     let mask = (1u64 << (2 * k)) - 1;
+    let rev_shift = 2 * (k - 1);
     let mut spare = [u64::MAX; LONG_FLOOR];
     let floor = floor.clamp(1, LONG_FLOOR);
+    let mut spare_max = u64::MAX;
     let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
-    let (mut run_pos, mut last_dry) = (0usize, u64::MAX);
+    let (mut dry_len, mut last_dry) = (0usize, u64::MAX);
+    let (mut head, mut tail) = (0usize, 0usize);
     for &byte in bases {
         let Some(code) = base_code(byte) else {
             valid = 0;
-            run_pos = 0;
+            dry_len = 0;
             last_dry = u64::MAX;
-            deque.clear();
             continue;
         };
         let code = u64::from(code);
         forward = ((forward << 2) | code) & mask;
-        reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
-        valid = valid.saturating_add(1);
+        reverse = (reverse >> 2) | ((3 - code) << rev_shift);
         if valid < k {
-            continue;
+            valid += 1;
+            if valid < k {
+                continue;
+            }
         }
         let key = mix(forward.min(reverse));
-        while deque.back().is_some_and(|&(_, h)| h >= key) {
-            deque.pop_back();
-        }
-        deque.push_back((run_pos, key));
-        while deque
-            .front()
-            .is_some_and(|&(p, _)| p + DRY_WINDOW <= run_pos)
-        {
-            deque.pop_front();
-        }
         if key < KEY_LIMIT {
             keys.push(key);
+            dry_len = 0;
+            continue;
+        }
+        if key < spare_max {
+            spare_max = insert_spare(&mut spare, floor, key);
+        }
+        if dry_len < DRY_WINDOW - 1 {
+            scratch.dry[dry_len] = key;
+            dry_len += 1;
         } else {
-            if key < spare[floor - 1] && !spare[..floor].contains(&key) {
-                let at = spare[..floor].partition_point(|&k| k < key);
-                spare.copy_within(at..floor - 1, at + 1);
-                spare[at] = key;
-            }
-            if run_pos + 1 >= DRY_WINDOW
-                && let Some(&(_, min_h)) = deque.front()
-                && min_h >= KEY_LIMIT
-                && min_h != last_dry
-            {
+            let min_h = if dry_len == DRY_WINDOW - 1 {
+                scratch.seed_ring(key, &mut head, &mut tail)
+            } else {
+                scratch.step_ring(dry_len, key, &mut head, &mut tail)
+            };
+            dry_len += 1;
+            if min_h != last_dry {
                 keys.push(min_h);
                 last_dry = min_h;
             }
         }
-        run_pos += 1;
     }
     keys.sort_unstable();
     keys.dedup();
@@ -1286,5 +1350,159 @@ mod merge_tests {
             });
         assert_eq!(left.count(), 150usize.div_ceil(MERGE_RUNS));
         assert_eq!(merged.map(Result::unwrap).collect::<Vec<_>>(), expected);
+    }
+
+    /// Reference `VecDeque` implementation of `fill_keys` to verify bit-identical key extraction.
+    fn ref_fill_keys(
+        bases: &[u8],
+        k: u32,
+        floor: usize,
+        keys: &mut Vec<u64>,
+        deque: &mut std::collections::VecDeque<(usize, u64)>,
+    ) {
+        keys.clear();
+        deque.clear();
+        let mask = (1u64 << (2 * k)) - 1;
+        let mut spare = [u64::MAX; LONG_FLOOR];
+        let floor = floor.clamp(1, LONG_FLOOR);
+        let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
+        let (mut run_pos, mut last_dry) = (0usize, u64::MAX);
+        for &byte in bases {
+            let Some(code) = base_code(byte) else {
+                valid = 0;
+                run_pos = 0;
+                last_dry = u64::MAX;
+                deque.clear();
+                continue;
+            };
+            let code = u64::from(code);
+            forward = ((forward << 2) | code) & mask;
+            reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
+            valid = valid.saturating_add(1);
+            if valid < k {
+                continue;
+            }
+            let key = mix(forward.min(reverse));
+            while deque.back().is_some_and(|&(_, h)| h >= key) {
+                deque.pop_back();
+            }
+            deque.push_back((run_pos, key));
+            while deque
+                .front()
+                .is_some_and(|&(p, _)| p + DRY_WINDOW <= run_pos)
+            {
+                deque.pop_front();
+            }
+            if key < KEY_LIMIT {
+                keys.push(key);
+            } else {
+                if key < spare[floor - 1] && !spare[..floor].contains(&key) {
+                    let at = spare[..floor].partition_point(|&k| k < key);
+                    spare.copy_within(at..floor - 1, at + 1);
+                    spare[at] = key;
+                }
+                if run_pos + 1 >= DRY_WINDOW
+                    && let Some(&(_, min_h)) = deque.front()
+                    && min_h >= KEY_LIMIT
+                    && min_h != last_dry
+                {
+                    keys.push(min_h);
+                    last_dry = min_h;
+                }
+            }
+            run_pos += 1;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let existing = keys.len();
+        for key in spare.into_iter().filter(|&key| key != u64::MAX) {
+            if keys.len() >= floor {
+                break;
+            }
+            if keys[..existing].binary_search(&key).is_err() {
+                keys.push(key);
+            }
+        }
+        keys.sort_unstable();
+    }
+
+    /// Lazy dry-stretch ring buffer produces bit-identical keys to the `VecDeque` reference on
+    /// random, N-gapped, homopolymer, tandem-repeat, and exact dry-boundary contigs.
+    #[test]
+    fn stack_matches_deque() {
+        let mut random = crate::test_support::rng(0x57ac_d270);
+        let mut scratch = KeyScratch::new();
+        let mut deque = std::collections::VecDeque::with_capacity(DRY_WINDOW + 1);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        let mut check = |seq: &[u8], floor: usize| {
+            fill_keys(seq, KEY_BASES, floor, &mut got, &mut scratch);
+            ref_fill_keys(seq, KEY_BASES, floor, &mut want, &mut deque);
+            assert_eq!(got, want, "len={} floor={floor}", seq.len());
+        };
+        for len in [
+            0, 1, 20, 21, 22, 223, 224, 225, 243, 244, 245, 512, 1_024, 8_192,
+        ] {
+            let seq = crate::test_support::random_bases(&mut random, len);
+            check(&seq, SHORT_FLOOR);
+            check(&seq, LONG_FLOOR);
+        }
+        for _ in 0..200 {
+            let len = random.random_range(240..4_000);
+            let mut seq = crate::test_support::random_bases(&mut random, len);
+            if random.random_range(0..3) == 0 {
+                for _ in 0..random.random_range(1..6) {
+                    let pos = random.random_range(0..seq.len());
+                    seq[pos] = b'N';
+                }
+            }
+            check(&seq, LONG_FLOOR);
+        }
+        check(&vec![b'A'; 2_000], LONG_FLOOR);
+        check(&b"ACGTACGT".repeat(400), LONG_FLOOR);
+        let mut repeat = crate::test_support::random_bases(&mut random, 300).repeat(8);
+        repeat[600] = b'N';
+        check(&repeat, LONG_FLOOR);
+    }
+
+    /// Micro-benchmark comparing stack dry-stretch `fill_keys` against the `VecDeque` reference.
+    #[test]
+    fn fill_keys_bench() {
+        let mut random = crate::test_support::rng(0x7e57_f111);
+        let contigs: Vec<Vec<u8>> = (0..64)
+            .map(|_| crate::test_support::random_bases(&mut random, 16_384))
+            .collect();
+        let total_bases: usize = contigs.iter().map(Vec::len).sum();
+        let mut scratch = KeyScratch::new();
+        let mut deque = std::collections::VecDeque::with_capacity(DRY_WINDOW + 1);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        let rounds = 4;
+        let t0 = std::time::Instant::now();
+        let mut ref_sum = 0usize;
+        for _ in 0..rounds {
+            for seq in &contigs {
+                ref_fill_keys(seq, KEY_BASES, LONG_FLOOR, &mut want, &mut deque);
+                ref_sum += want.len();
+            }
+        }
+        let ref_sec = t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
+        let mut fast_sum = 0usize;
+        for _ in 0..rounds {
+            for seq in &contigs {
+                fill_keys(seq, KEY_BASES, LONG_FLOOR, &mut got, &mut scratch);
+                fast_sum += got.len();
+            }
+        }
+        let fast_sec = t1.elapsed().as_secs_f64();
+        assert_eq!(fast_sum, ref_sum);
+        let mbp = (total_bases * rounds) as f64 / 1e6;
+        eprintln!(
+            "router fill_keys: ref {:.1} Mbp/s ({:.2} ms) -> fast {:.1} Mbp/s ({:.2} ms), {:.2}x",
+            mbp / ref_sec,
+            ref_sec * 1e3,
+            mbp / fast_sec,
+            fast_sec * 1e3,
+            ref_sec / fast_sec,
+        );
     }
 }
