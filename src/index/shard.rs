@@ -5,7 +5,7 @@
 
 use super::IndexError;
 use super::contig_table::ContigTable;
-use super::delta::{ClusterSequence, DecodedCache};
+use super::delta::{ClusterSequence, DecodedCache, LitTiles};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, Manifest, MixedRecord, SequenceRecord, sha256_hex,
 };
@@ -657,45 +657,210 @@ impl SlotPacks {
                 });
                 continue;
             }
-            let mut at = 0usize;
-            while at < jobs.len() {
-                let start = at;
-                let mut wave_bytes = 0usize;
-                while at < jobs.len() {
-                    let len = jobs[at].1;
-                    if at > start
-                        && (at - start >= OPEN_BATCH || wave_bytes.saturating_add(len) > 4 << 20)
-                    {
-                        break;
-                    }
-                    wave_bytes += len;
-                    at += 1;
+            let cost = source.read_cost();
+            let items: Vec<(u64, usize, (Arc<ClusterSequence>, usize))> = jobs
+                .into_iter()
+                .map(|(off, len, pack, page)| (off, len, (pack, page)))
+                .collect();
+            read_coalesced(
+                source.as_ref(),
+                &items,
+                cost.join_gap(),
+                cost.join_limit(),
+                8 << 20,
+                |(pack, page), bytes| pack.install_page(*page, bytes),
+            );
+        }
+    }
+
+    /// Coalesced 3-wave CephFS prefetch of missing pages, slices, and exact referenced `Rep`/
+    /// `Literal` tiles across `slots`, returning temporary decoded `Literal` tiles up to `lit_cap`.
+    fn warm_pack_blocks(
+        &self,
+        slots: &BTreeMap<u32, Vec<(usize, Range<u64>)>>,
+        lit_cap: usize,
+    ) -> LitTiles {
+        if self.pool.is_paused() || slots.is_empty() {
+            return LitTiles::default();
+        }
+        let budget = self.decoded.limit_bytes();
+        if budget == 0 {
+            return LitTiles::default();
+        }
+        let to_open: Vec<u32> = slots
+            .keys()
+            .copied()
+            .filter(|&c| self.open_already(c).is_none())
+            .collect();
+        if !to_open.is_empty() {
+            self.open_batch(&to_open);
+        }
+        self.warm_pages(slots);
+        type SliceJob = (u64, usize, (Arc<ClusterSequence>, usize, usize, Option<usize>));
+        let mut by_file = BTreeMap::<usize, Vec<SliceJob>>::new();
+        let mut slice_est = 0usize;
+        let slice_cap = budget / 4;
+        for (&cluster, requests) in slots {
+            let Ok(slot) = self.slot(cluster) else {
+                continue;
+            };
+            let Some(pack) = self.open_already(cluster) else {
+                continue;
+            };
+            let base = slot.record.offset;
+            for (tile, group, page_idx, range) in pack.missing_slices(requests) {
+                let len = (range.end - range.start) as usize;
+                let est = len.saturating_mul(2).max(2 << 10);
+                if slice_est.saturating_add(est) > slice_cap {
+                    break;
                 }
-                let wave = &jobs[start..at];
-                let mut raw = vec![0u8; wave_bytes];
-                let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(wave.len());
-                let mut rest = raw.as_mut_slice();
-                for &(off, len, _, _) in wave {
-                    let (part, tail) = rest.split_at_mut(len);
-                    rest = tail;
-                    reads.push((off, part));
-                }
-                if source.read_ranges_at(&mut reads).is_err() {
-                    continue;
-                }
-                let mut offsets = Vec::with_capacity(wave.len());
-                let mut cursor = 0usize;
-                for &(_, len, _, _) in wave {
-                    offsets.push(cursor..cursor + len);
-                    cursor += len;
-                }
-                wave.par_iter()
-                    .zip(offsets)
-                    .for_each(|((_, _, pack, page), span)| {
-                        pack.install_page(*page, &raw[span]);
-                    });
+                slice_est += est;
+                by_file.entry(slot.record.file).or_default().push((
+                    base + range.start,
+                    len,
+                    (Arc::clone(&pack), tile, group, page_idx),
+                ));
             }
         }
+        for (file, mut jobs) in by_file {
+            let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
+                continue;
+            };
+            jobs.sort_unstable_by_key(|&(off, _, _)| off);
+            let cost = source.read_cost();
+            read_coalesced(
+                source.as_ref(),
+                &jobs,
+                cost.join_gap(),
+                cost.join_limit(),
+                8 << 20,
+                |(pack, tile, group, page_idx), bytes| {
+                    pack.install_slice(*tile, *group, *page_idx, bytes);
+                },
+            );
+        }
+        type TileJob = (u64, usize, (Arc<ClusterSequence>, bool, usize));
+        let mut tile_files = BTreeMap::<usize, Vec<TileJob>>::new();
+        let mut lit_est = 0usize;
+        for (&cluster, requests) in slots {
+            let Ok(slot) = self.slot(cluster) else {
+                continue;
+            };
+            let Some(pack) = self.open_already(cluster) else {
+                continue;
+            };
+            let base = slot.record.offset;
+            for (is_lit, tile, range) in pack.needed_tiles(requests) {
+                let len = (range.end - range.start) as usize;
+                if is_lit {
+                    let est = len.max(8 << 10);
+                    if lit_est.saturating_add(est) > lit_cap {
+                        continue;
+                    }
+                    lit_est += est;
+                }
+                tile_files.entry(slot.record.file).or_default().push((
+                    base + range.start,
+                    len,
+                    (Arc::clone(&pack), is_lit, tile),
+                ));
+            }
+        }
+        let lits = Mutex::new(LitTiles::default());
+        for (file, mut jobs) in tile_files {
+            let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
+                continue;
+            };
+            jobs.sort_unstable_by_key(|&(off, _, _)| off);
+            let cost = source.read_cost();
+            read_coalesced(
+                source.as_ref(),
+                &jobs,
+                cost.join_gap(),
+                cost.join_limit(),
+                16 << 20,
+                |(pack, is_lit, tile), bytes| {
+                    if let Some(decoded) = pack.decode_tile_block(*is_lit, *tile, bytes) {
+                        lock(&lits).insert((pack.id(), *tile), decoded);
+                    }
+                },
+            );
+        }
+        lits.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Reads offset-sorted `items` in coalesced `read_ranges_at` waves (merging spans within `gap`
+/// up to `join_limit` per read and `wave_limit` bytes per wave), decoding each item in parallel.
+fn read_coalesced<T: Sync>(
+    source: &dyn ReadAt,
+    items: &[(u64, usize, T)],
+    gap: u64,
+    join_limit: u64,
+    wave_limit: usize,
+    visit: impl Fn(&T, &[u8]) + Sync,
+) {
+    let mut at = 0usize;
+    while at < items.len() {
+        let start = at;
+        let mut joined: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let mut wave_bytes = 0usize;
+        while at < items.len() {
+            let (off, len, _) = &items[at];
+            let end = off.saturating_add(*len as u64);
+            let extended = if let Some(last) = joined.last() {
+                let next_end = last.1.max(end);
+                *off <= last.1.saturating_add(gap) && next_end.saturating_sub(last.0) <= join_limit
+            } else {
+                false
+            };
+            let add_bytes = if extended {
+                let last = joined.last().unwrap();
+                last.1.max(end).saturating_sub(last.1) as usize
+            } else {
+                *len
+            };
+            if at > start
+                && ((!extended && joined.len() >= OPEN_BATCH)
+                    || wave_bytes.saturating_add(add_bytes) > wave_limit)
+            {
+                break;
+            }
+            if extended {
+                let last = joined.last_mut().unwrap();
+                last.1 = last.1.max(end);
+                last.3 = at + 1;
+            } else {
+                joined.push((*off, end, at, at + 1));
+            }
+            wave_bytes += add_bytes;
+            at += 1;
+        }
+        let mut raw = vec![0u8; wave_bytes];
+        let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(joined.len());
+        let mut span_starts = Vec::with_capacity(joined.len());
+        let mut rest = raw.as_mut_slice();
+        let mut cursor = 0usize;
+        for &(j_start, j_end, _, _) in &joined {
+            let j_len = (j_end - j_start) as usize;
+            let (part, tail) = rest.split_at_mut(j_len);
+            rest = tail;
+            reads.push((j_start, part));
+            span_starts.push(cursor);
+            cursor += j_len;
+        }
+        if source.read_ranges_at(&mut reads).is_err() {
+            continue;
+        }
+        joined
+            .par_iter()
+            .zip(span_starts.par_iter())
+            .for_each(|(&(j_start, _, lo, hi), &buf_at)| {
+                for (off, len, item) in &items[lo..hi] {
+                    let rel = (*off - j_start) as usize;
+                    visit(item, &raw[buf_at + rel..buf_at + rel + *len]);
+                }
+            });
     }
 }
 
@@ -1177,6 +1342,111 @@ impl Shard {
     /// Whether entry `entry` stores part of its contigs in shared slot packs.
     pub(crate) fn is_mixed(&self, entry: u32) -> bool {
         (self.manifest().entries.get(entry as usize)).is_some_and(|record| record.mixed.is_some())
+    }
+
+    /// Batch-fetches missing CephFS blocks for `windows` of `packed` (slot packs, whole-entry
+    /// clusters, and own frames) in coalesced parallel waves before alignment starts.
+    pub(crate) fn warm_network_entry(
+        &self,
+        packed: &PackedSequence,
+        windows: &[(u32, &[Range<u64>])],
+    ) {
+        if !self.is_network() || windows.is_empty() || self.decoded.limit_bytes() == 0 {
+            return;
+        }
+        const ENTRY_LIT_CAP: usize = 16 << 20;
+        const ENTRY_OWN_CAP: u64 = 8 << 20;
+        if let Some((cluster, local)) = packed.cluster_member() {
+            let mut reqs = Vec::new();
+            for &(contig, ranges) in windows {
+                let Ok(bounds) = packed.contig_range(contig as usize) else {
+                    continue;
+                };
+                for r in ranges {
+                    let end = r.end.min(bounds.end - bounds.start);
+                    if r.start < end {
+                        reqs.push((local, bounds.start + r.start..bounds.start + end));
+                    }
+                }
+            }
+            if reqs.is_empty() {
+                return;
+            }
+            let source = cluster.source();
+            let cost = source.read_cost();
+            type SliceItem = (u64, usize, (usize, usize, Option<usize>));
+            let mut slice_jobs: Vec<SliceItem> = cluster
+                .missing_slices(&reqs)
+                .into_iter()
+                .map(|(t, g, p, r)| (r.start, (r.end - r.start) as usize, (t, g, p)))
+                .collect();
+            slice_jobs.sort_unstable_by_key(|&(off, _, _)| off);
+            read_coalesced(
+                source.as_ref(),
+                &slice_jobs,
+                cost.join_gap(),
+                cost.join_limit(),
+                8 << 20,
+                |&(t, g, p), bytes| cluster.install_slice(t, g, p, bytes),
+            );
+            let mut lit_est = 0usize;
+            let mut tile_jobs: Vec<(u64, usize, (bool, usize))> = Vec::new();
+            for (is_lit, tile, r) in cluster.needed_tiles(&reqs) {
+                let len = (r.end - r.start) as usize;
+                if is_lit {
+                    let est = len.max(8 << 10);
+                    if lit_est.saturating_add(est) > ENTRY_LIT_CAP {
+                        continue;
+                    }
+                    lit_est += est;
+                }
+                tile_jobs.push((r.start, len, (is_lit, tile)));
+            }
+            tile_jobs.sort_unstable_by_key(|&(off, _, _)| off);
+            let lits = Mutex::new(LitTiles::default());
+            read_coalesced(
+                source.as_ref(),
+                &tile_jobs,
+                cost.join_gap(),
+                cost.join_limit(),
+                16 << 20,
+                |&(is_lit, tile), bytes| {
+                    if let Some(decoded) = cluster.decode_tile_block(is_lit, tile, bytes) {
+                        lock(&lits).insert((cluster.id(), tile), decoded);
+                    }
+                },
+            );
+            packed.set_lits(lits.into_inner().unwrap_or_else(|e| e.into_inner()));
+            return;
+        }
+        packed.warm_own_network(windows, ENTRY_OWN_CAP);
+        let (Some(mixed), Some(packs)) = (packed.mixed.as_ref(), self.packs.as_ref()) else {
+            return;
+        };
+        let mut slots = BTreeMap::<u32, Vec<(usize, Range<u64>)>>::new();
+        for &(contig, ranges) in windows {
+            let Some(slot) = mixed.placement.slot(contig as usize) else {
+                continue;
+            };
+            let Some(&cluster) = mixed.packs.get(slot.pack as usize) else {
+                continue;
+            };
+            let Ok(bounds) = packed.contig_range(contig as usize) else {
+                continue;
+            };
+            let len = bounds.end - bounds.start;
+            let entry_slots = slots.entry(cluster).or_default();
+            for r in ranges {
+                let end = r.end.min(len);
+                if r.start < end {
+                    entry_slots.push((slot.slot as usize, r.start..end));
+                }
+            }
+        }
+        if !slots.is_empty() {
+            let lits = packs.warm_pack_blocks(&slots, ENTRY_LIT_CAP);
+            packed.set_lits(lits);
+        }
     }
 
     pub(crate) fn hint_entries<I: IntoIterator<Item = Range<u64>>>(

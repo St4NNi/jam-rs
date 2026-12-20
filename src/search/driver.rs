@@ -1950,6 +1950,14 @@ impl<'a> Searcher<'a> {
             error: error.into(),
         })?;
         let started = Instant::now();
+        if self.shard.is_network() && !located.alignment_windows.is_empty() {
+            let spans: Vec<(u32, &[std::ops::Range<u64>])> = located
+                .alignment_windows
+                .iter()
+                .map(|w| (w.contig, w.ranges.as_slice()))
+                .collect();
+            self.shard.warm_network_entry(&packed, &spans);
+        }
         let last = match request.reuse {
             Some(reuse) if !self.shard.is_mixed(located.entry) => {
                 // Short queries align a busy contig outright instead of deferring whole entries.
