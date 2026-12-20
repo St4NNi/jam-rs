@@ -3,7 +3,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
+use super::buckets::{
+    NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
+};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::locator_sets::{SetCounter, SetTable, count_budget};
@@ -25,8 +27,10 @@ use super::{AtPath, IndexError};
 use crate::FastMap;
 use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, ReadAt, ReadCost, S3Config, checked_end, lock};
+use integer_encoding::VarInt;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -42,6 +46,19 @@ const LOCAL_SLICE_WINDOW: usize = 16;
 const SLICE_MEMORY_CAP: usize = 128 << 20;
 /// Maximum merged seeds in a tier to record 2-bit origin masks (~64 MiB cap).
 const MASK_MAX_SEEDS: u64 = 256 << 20;
+/// Maximum RAM kept by one compact locator replay store before spilling excess slices to disk.
+const REPLAY_RAM_CAP: usize = 128 << 20;
+/// Fast zstd level for temporary locator replay chunks.
+const REPLAY_ZSTD_LEVEL: i32 = -1;
+
+thread_local! {
+    static REPLAY_COMP: RefCell<Option<zstd::bulk::Compressor<'static>>> = const {
+        RefCell::new(None)
+    };
+    static REPLAY_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
+        RefCell::new(None)
+    };
+}
 /// Maximum concurrent slice workers for S3 inputs (balances 24-core scaling with slice RAM).
 const S3_MAX_WORKERS: usize = 24;
 /// Maximum sliding-window depth for S3 inputs (`workers + 4` hides straggler bubbles).
@@ -949,6 +966,147 @@ impl TwoWayPlan {
     }
 }
 
+enum ReplayChunk {
+    Empty,
+    Ram {
+        bytes: Vec<u8>,
+        raw_len: usize,
+    },
+    Spill {
+        offset: u64,
+        len: usize,
+        raw_len: usize,
+    },
+    Stream,
+}
+
+/// Stores compact zstd-compressed locator replay chunks per slice (in RAM up to `ram_cap`,
+/// spilling overflow to an unlinked temp file on local reshards) so locators decode once.
+struct ReplayStore {
+    chunks: Vec<Mutex<ReplayChunk>>,
+    ram_used: usize,
+    ram_cap: usize,
+    spill_file: Option<std::fs::File>,
+    spill_end: u64,
+    spill_dir: Option<PathBuf>,
+}
+
+impl ReplayStore {
+    fn new(slices: usize, ram_cap: usize, spill_dir: Option<PathBuf>) -> Self {
+        Self {
+            chunks: (0..slices)
+                .map(|_| Mutex::new(ReplayChunk::Empty))
+                .collect(),
+            ram_used: 0,
+            ram_cap,
+            spill_file: None,
+            spill_end: 0,
+            spill_dir,
+        }
+    }
+
+    fn store(&mut self, slice: usize, bytes: Vec<u8>, raw_len: usize) -> Result<(), IndexError> {
+        if raw_len == 0 {
+            *lock(&self.chunks[slice]) = ReplayChunk::Empty;
+            return Ok(());
+        }
+        if self.ram_used.saturating_add(bytes.len()) <= self.ram_cap {
+            self.ram_used += bytes.len();
+            *lock(&self.chunks[slice]) = ReplayChunk::Ram { bytes, raw_len };
+            return Ok(());
+        }
+        if let Some(dir) = &self.spill_dir {
+            let file = match &mut self.spill_file {
+                Some(file) => file,
+                None => {
+                    let _ = std::fs::create_dir_all(dir);
+                    let created = tempfile::tempfile_in(dir).at(dir)?;
+                    self.spill_file.insert(created)
+                }
+            };
+            let offset = self.spill_end;
+            file.write_all(&bytes).map_err(IndexError::Io)?;
+            self.spill_end += bytes.len() as u64;
+            *lock(&self.chunks[slice]) = ReplayChunk::Spill {
+                offset,
+                len: bytes.len(),
+                raw_len,
+            };
+            return Ok(());
+        }
+        *lock(&self.chunks[slice]) = ReplayChunk::Stream;
+        Ok(())
+    }
+
+    /// Loads and removes slice `slice`'s replay bytes; `Ok(None)` means fall back to streaming.
+    fn take_raw(&self, slice: usize) -> Result<Option<Vec<u8>>, IndexError> {
+        let chunk = std::mem::replace(&mut *lock(&self.chunks[slice]), ReplayChunk::Empty);
+        match chunk {
+            ReplayChunk::Empty => Ok(Some(Vec::new())),
+            ReplayChunk::Stream => Ok(None),
+            ReplayChunk::Ram { bytes, raw_len } => Ok(Some(decompress_replay(&bytes, raw_len)?)),
+            ReplayChunk::Spill {
+                offset,
+                len,
+                raw_len,
+            } => {
+                let file = self
+                    .spill_file
+                    .as_ref()
+                    .ok_or_else(|| IndexError::format("missing locator replay spill file"))?;
+                let mut stored = vec![0u8; len];
+                std::os::unix::fs::FileExt::read_exact_at(file, &mut stored, offset)
+                    .map_err(IndexError::Io)?;
+                Ok(Some(decompress_replay(&stored, raw_len)?))
+            }
+        }
+    }
+}
+
+fn compress_replay(raw: &[u8]) -> Result<Vec<u8>, IndexError> {
+    if raw.len() < 1024 {
+        return Ok(raw.to_vec());
+    }
+    let bound = zstd::zstd_safe::compress_bound(raw.len());
+    let mut out = Vec::with_capacity(bound);
+    let compressed = REPLAY_COMP.with_borrow_mut(|slot| -> Result<Option<usize>, IndexError> {
+        let comp = match slot {
+            Some(comp) => comp,
+            None => slot.insert(zstd::bulk::Compressor::new(REPLAY_ZSTD_LEVEL)?),
+        };
+        Ok(comp
+            .compress_to_buffer(raw, &mut out)
+            .ok()
+            .filter(|&n| n < raw.len()))
+    })?;
+    match compressed {
+        Some(len) => {
+            out.truncate(len);
+            out.shrink_to_fit();
+            Ok(out)
+        }
+        None => Ok(raw.to_vec()),
+    }
+}
+
+fn decompress_replay(stored: &[u8], raw_len: usize) -> Result<Vec<u8>, IndexError> {
+    if stored.len() == raw_len {
+        return Ok(stored.to_vec());
+    }
+    let mut out = Vec::with_capacity(raw_len);
+    let size = REPLAY_DECOMP.with_borrow_mut(|slot| {
+        let decomp = match slot {
+            Some(decomp) => decomp,
+            None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+        };
+        decomp.decompress_to_buffer(stored, &mut out).ok()
+    });
+    if size != Some(raw_len) || out.len() != raw_len {
+        return Err(IndexError::format("corrupt locator replay chunk"));
+    }
+    Ok(out)
+}
+
 /// Surviving seeds and locations of one active input shard within a key-range slice for Pass 2B
 /// (locators-only).
 #[derive(Default)]
@@ -1615,34 +1773,69 @@ fn write_shard(
     // Pass 2B looks up no color sets of an input that keeps all its entries, which no other
     // output shard reads, so its pinned sets go before the postings are counted.
     release_pins(shards, &mut active, |input| input.keep_all);
-    // Pass 2B: count the postings of the merged seeds, write Section 9 (the posting table),
-    // then stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
+    // Pass 2B: single-pass locator decode builds both the posting counter and compact replay
+    // chunks, writes Section 9, then encodes Sections 6..8 from replay without re-decoding inputs.
     if locators {
-        let tiers = std::iter::once((main, main_plan.as_ref()))
-            .chain((overflow_bucket_bits > 0).then_some((overflow, ov_plan.as_ref())));
-        // Half the budget for the table, half for the slices that wait to merge.
+        let local_spill = matches!(dest, ShardDestination::Local { .. })
+            && !active.iter().any(|input| input.is_s3);
+        let spill_dir = local_spill.then(|| options.temporary_directory.clone());
         let budget = count_budget() / 2;
         let mut counter = SetCounter::with_seen(budget);
         let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
-        for (tier, plan) in tiers.clone() {
-            for input in &active {
-                input.set_prefetch_chunks(loc_chunks);
-            }
-            count_postings_with(&active, tier, (&mut counter, budget), plan, false, pool)?;
-            for input in &active {
-                input.clear_prefetch();
-            }
-        }
-        let postings = counter.finish();
-        writer.write_postings(&postings)?;
+        let mut main_replay = ReplayStore::new(
+            1usize << main.slice_bits,
+            if overflow_bucket_bits > 0 {
+                REPLAY_RAM_CAP * 3 / 4
+            } else {
+                REPLAY_RAM_CAP
+            },
+            spill_dir.clone(),
+        );
         for input in &active {
             input.set_prefetch_chunks(loc_chunks);
         }
-        for (tier, plan) in tiers {
-            stream_locators(&active, tier, &postings, plan, &mut writer, pool)?;
-        }
+        count_and_replay(
+            &active,
+            main,
+            (&mut counter, budget),
+            main_plan.as_ref(),
+            Some(&mut main_replay),
+            pool,
+        )?;
         drop(main_plan);
-        drop(ov_plan);
+        for input in &active {
+            input.clear_prefetch();
+        }
+        let mut ov_replay = if overflow_bucket_bits > 0 {
+            let mut replay =
+                ReplayStore::new(1usize << overflow.slice_bits, REPLAY_RAM_CAP / 4, spill_dir);
+            for input in &active {
+                input.set_prefetch_chunks(loc_chunks);
+            }
+            count_and_replay(
+                &active,
+                overflow,
+                (&mut counter, budget),
+                ov_plan.as_ref(),
+                Some(&mut replay),
+                pool,
+            )?;
+            drop(ov_plan);
+            for input in &active {
+                input.clear_prefetch();
+            }
+            Some(replay)
+        } else {
+            drop(ov_plan);
+            None
+        };
+        let postings = counter.finish();
+        writer.write_postings(&postings)?;
+        stream_replay(&active, main, &postings, &main_replay, &mut writer, pool)?;
+        drop(main_replay);
+        if let Some(replay) = ov_replay.take() {
+            stream_replay(&active, overflow, &postings, &replay, &mut writer, pool)?;
+        }
         for input in &active {
             input.clear_prefetch();
         }
@@ -2154,6 +2347,8 @@ fn stream_sketch(
     Ok(total_seeds)
 }
 
+/// Counts the postings of the merged seeds of a tier into `counter`, slice by slice in key
+/// order, so that its budget keeps the same postings for every thread count.
 #[cfg(test)]
 fn count_postings(
     active: &[ActiveInput<'_>],
@@ -2161,20 +2356,23 @@ fn count_postings(
     (counter, budget): (&mut SetCounter, usize),
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
-    count_postings_with(active, tier, (counter, budget), None, false, pool)
+    count_and_replay(active, tier, (counter, budget), None, None, pool)
 }
 
-fn count_postings_with(
+/// Single-pass locator decode: counts postings into `counter` and optionally stores compact
+/// zstd-compressed replay chunks so Pass 2B-2 skips input reads and `encode_posting`.
+fn count_and_replay(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     (counter, budget): (&mut SetCounter, usize),
     plan: Option<&TwoWayPlan>,
-    consume_plan: bool,
+    mut replay: Option<&mut ReplayStore>,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << tier.slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
+    let keep_replay = replay.is_some();
     run_sliding_slices(
         slices,
         workers,
@@ -2182,30 +2380,71 @@ fn count_postings_with(
         |slice| {
             let mut counted = SetCounter::new(budget / LOCAL_SLICE_WINDOW);
             let mut scratch = (Vec::new(), Vec::new());
-            let on_bucket = |_: usize, lists: (&[u32], &[u32], &[u32])| {
-                each_posting(lists, &mut scratch, |_, posting| counted.add(posting, 1));
+            let mut raw = Vec::new();
+            let on_bucket = |bucket: usize, lists: (&[u32], &[u32], &[u32])| {
+                if keep_replay {
+                    append_replay(bucket, lists, &mut scratch, &mut raw, |posting| {
+                        counted.add(posting, 1);
+                    });
+                } else {
+                    each_posting(lists, &mut scratch, |_, posting| counted.add(posting, 1));
+                }
             };
             if let Some(plan) = plan {
-                merge_two_way(
-                    active,
-                    tier.overflow,
-                    plan,
-                    slice,
-                    consume_plan,
-                    single_pool,
-                    on_bucket,
-                )?;
+                merge_two_way(active, tier.overflow, plan, slice, single_pool, on_bucket)?;
             } else {
                 merge_locator_slice(active, tier, slice, single_pool, on_bucket)?;
             }
-            Ok(counted)
+            let (compressed, raw_len) = if keep_replay && !raw.is_empty() {
+                (compress_replay(&raw)?, raw.len())
+            } else {
+                (Vec::new(), 0)
+            };
+            Ok((counted, compressed, raw_len))
         },
-        SetCounter::held_bytes,
-        |_, counted| {
+        |(counted, compressed, _)| counted.held_bytes() + compressed.capacity(),
+        |slice, (counted, compressed, raw_len)| {
             counter.merge(&counted);
+            if let Some(store) = replay.as_mut() {
+                store.store(slice, compressed, raw_len)?;
+            }
             Ok(())
         },
     )
+}
+
+/// Appends one merged locator bucket to `out`, encoding each complex posting once and calling
+/// `on_posting` with its bytes.
+fn append_replay(
+    bucket: usize,
+    (seed_pairs, pair_locations, values): (&[u32], &[u32], &[u32]),
+    (deltas, bytes): &mut (Vec<u32>, Vec<u8>),
+    out: &mut Vec<u8>,
+    mut on_posting: impl FnMut(&[u8]),
+) {
+    let mut var = [0u8; 5];
+    let push_u32 = |out: &mut Vec<u8>, value: u32, var: &mut [u8; 5]| {
+        let used = value.encode_var(var);
+        out.extend_from_slice(&var[..used]);
+    };
+    push_u32(out, bucket as u32, &mut var);
+    push_u32(out, seed_pairs.len() as u32, &mut var);
+    let (mut pair, mut at) = (0usize, 0usize);
+    for &count in seed_pairs {
+        let lengths = &pair_locations[pair..pair + count as usize];
+        let length = lengths.iter().sum::<u32>() as usize;
+        if count == 1 && length == 1 {
+            out.push(0);
+            push_u32(out, values[at], &mut var);
+        } else {
+            bytes.clear();
+            encode_posting(lengths, &values[at..at + length], deltas, bytes);
+            on_posting(bytes);
+            push_u32(out, bytes.len() as u32, &mut var);
+            out.extend_from_slice(bytes);
+        }
+        (pair, at) = (pair + count as usize, at + length);
+    }
 }
 
 /// Calls `visit(seed, posting)` for each seed of a bucket's lists that is not simple: of more
@@ -2228,12 +2467,13 @@ fn each_posting(
     }
 }
 
-/// Stream locators in the same slices as their sketch buckets.
-fn stream_locators(
+/// Streams encoded locator buckets from `replay` (falling back to live merge only on overflowed
+/// S3 slices past `REPLAY_RAM_CAP`).
+fn stream_replay(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     postings: &SetTable,
-    plan: Option<&TwoWayPlan>,
+    replay: &ReplayStore,
     writer: &mut StreamingSeedWriter,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
@@ -2244,7 +2484,10 @@ fn stream_locators(
         slices,
         workers,
         window,
-        |slice| encode_locator_slice(active, tier, slice, postings, plan, single_pool),
+        |slice| match replay.take_raw(slice)? {
+            Some(raw) => encode_replay_slice(&raw, postings),
+            None => encode_locator_slice(active, tier, slice, postings, single_pool),
+        },
         |buckets| buckets.iter().map(|b| b.locators.capacity()).sum(),
         |_, buckets| {
             for bucket in buckets {
@@ -2258,6 +2501,78 @@ fn stream_locators(
             Ok(())
         },
     )
+}
+
+fn encode_replay_slice(
+    raw: &[u8],
+    postings: &SetTable,
+) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let corrupt = || IndexError::format("corrupt locator replay stream");
+    let mut encoded = Vec::new();
+    let (mut widths, mut ids) = (Vec::new(), Vec::new());
+    let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    let mut joined = Vec::new();
+    let has_postings = !postings.is_empty();
+    let mut at = 0usize;
+    while at < raw.len() {
+        let (bucket, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
+        at += used;
+        let (num_seeds, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
+        at += used;
+        seed_pairs.clear();
+        pair_locations.clear();
+        values.clear();
+        ids.clear();
+        for _ in 0..num_seeds {
+            let (tag, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
+            at += used;
+            if tag == 0 {
+                let (bin, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
+                at += used;
+                seed_pairs.push(1);
+                pair_locations.push(1);
+                values.push(bin);
+                if has_postings {
+                    ids.push(NO_POSTING);
+                }
+            } else {
+                let len = tag as usize;
+                let end = at.checked_add(len).ok_or_else(corrupt)?;
+                let posting = raw.get(at..end).ok_or_else(corrupt)?;
+                at = end;
+                if has_postings {
+                    ids.push(postings.id_of(posting));
+                }
+                joined.clear();
+                decode_joined(posting, &mut joined).ok_or_else(corrupt)?;
+                let lists = joined[0] as usize;
+                let bounds = &joined[1..lists + 2];
+                seed_pairs.push(lists as u32);
+                for pair in bounds.windows(2) {
+                    pair_locations.push(pair[1] - pair[0]);
+                }
+                values.extend_from_slice(&joined[lists + 2..]);
+            }
+        }
+        let mut locators = Vec::new();
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &values,
+            &ids,
+            &mut locators,
+            &mut widths,
+        );
+        encoded.push(EncodedLocatorBucket {
+            bucket: bucket as usize,
+            locators,
+            locations: values.len() as u64,
+        });
+    }
+    Ok(encoded)
 }
 
 fn encode_sketch_slice(
@@ -2392,13 +2707,12 @@ fn encode_locator_slice(
     tier: MergeTier,
     slice: usize,
     postings: &SetTable,
-    plan: Option<&TwoWayPlan>,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
     let mut encoded = Vec::new();
     let (mut widths, mut ids) = (Vec::new(), Vec::new());
     let mut scratch = (Vec::new(), Vec::new());
-    let on_bucket = |bucket: usize, lists: (&[u32], &[u32], &[u32])| {
+    merge_locator_slice(active, tier, slice, single_pool, |bucket, lists| {
         ids.clear();
         if !postings.is_empty() {
             ids.resize(lists.0.len(), NO_POSTING);
@@ -2421,20 +2735,7 @@ fn encode_locator_slice(
             locators,
             locations: values.len() as u64,
         });
-    };
-    if let Some(plan) = plan {
-        merge_two_way(
-            active,
-            tier.overflow,
-            plan,
-            slice,
-            true,
-            single_pool,
-            on_bucket,
-        )?;
-    } else {
-        merge_locator_slice(active, tier, slice, single_pool, on_bucket)?;
-    }
+    })?;
     Ok(encoded)
 }
 
@@ -2518,21 +2819,13 @@ fn merge_two_way(
     overflow: bool,
     plan: &TwoWayPlan,
     slice: usize,
-    consume: bool,
     single_pool: Option<&rayon::ThreadPool>,
     mut visit: impl FnMut(usize, (&[u32], &[u32], &[u32])),
 ) -> Result<(), IndexError> {
-    let (guard, owned);
-    let slice_plan = if consume {
-        owned = lock(&plan.slices[slice]).take();
-        owned.as_ref()
-    } else {
-        guard = lock(&plan.slices[slice]);
-        guard.as_ref()
-    };
-    let Some(slice_plan) = slice_plan.filter(|p| !p.buckets.is_empty()) else {
+    let slice_plan = lock(&plan.slices[slice]).take().unwrap_or_default();
+    if slice_plan.buckets.is_empty() {
         return Ok(());
-    };
+    }
     let inputs = if let Some(pool) = single_pool
         && pool.current_num_threads() > 1
     {
@@ -4331,6 +4624,32 @@ mod tests {
             );
         }));
         assert!(panicked.is_err());
+    }
+
+    #[test]
+    fn replay_spills_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ReplayStore::new(4, 16, Some(dir.path().to_path_buf()));
+        let payloads: Vec<Vec<u8>> = (0..4)
+            .map(|i| vec![(i * 37 + 11) as u8; i * 1_500])
+            .collect();
+        for (slice, raw) in payloads.iter().enumerate() {
+            let comp = compress_replay(raw).unwrap();
+            store.store(slice, comp, raw.len()).unwrap();
+        }
+        assert!(store.spill_file.is_some());
+        for (slice, expected) in payloads.iter().enumerate() {
+            assert_eq!(
+                store.take_raw(slice).unwrap().as_deref(),
+                Some(&expected[..])
+            );
+        }
+        // Without a spill directory, excess slices degrade cleanly to streaming (`None`).
+        let mut s3_store = ReplayStore::new(2, 16, None);
+        let big = vec![7u8; 4_096];
+        let comp = compress_replay(&big).unwrap();
+        s3_store.store(0, comp, big.len()).unwrap();
+        assert_eq!(s3_store.take_raw(0).unwrap(), None);
     }
 
     #[test]
