@@ -530,15 +530,15 @@ pub(crate) fn zstd_decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Ind
 }
 
 /// Tag of a stored block that holds its bytes as they are.
-const BLOCK_RAW: u8 = 0;
+pub(crate) const BLOCK_RAW: u8 = 0;
 /// Tag of a stored block that holds its bytes compressed with zstd.
 const BLOCK_ZSTD: u8 = 1;
 /// The zstd level of stored blocks, as for name blocks.
 const BLOCK_LEVEL: i32 = 3;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
-/// Delta tiles decode as one 32 KiB unit, so saving 1/32 (3.1%) beats raw 2-bit storage.
-pub(crate) const DELTA_SAVING: usize = 32;
+/// Delta tiles must save at least 1/20 (5.0%) so balanced-GC tiles stay zero-decode raw 2-bit.
+pub(crate) const DELTA_SAVING: usize = 20;
 /// Maximum bases scanned when training a Markov model; longer inputs sample 8 KiB windows.
 const TRAIN_SAMPLE: usize = 1 << 20;
 const TRAIN_WINDOW: usize = 8_192;
@@ -565,6 +565,66 @@ const RANS_RECIP: [u64; 256] = {
         d += 1;
     }
     table
+};
+
+/// `pshufb` masks placing incoming `u16` renorm words into the low halves of lanes set in `m`.
+#[cfg(target_arch = "x86_64")]
+const W_SHUF: [[u8; 16]; 16] = {
+    let mut tbl = [[0x80u8; 16]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut src = 0u8;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (m & (1 << lane)) != 0 {
+                tbl[m][lane * 4] = src;
+                tbl[m][lane * 4 + 1] = src + 1;
+                src += 2;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    tbl
+};
+
+/// `pshufb` masks shifting `s[lane]` left by 16 bits for lanes set in `m` and keeping others.
+#[cfg(target_arch = "x86_64")]
+const S_SHUF: [[u8; 16]; 16] = {
+    let mut tbl = [[0u8; 16]; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut lane = 0usize;
+        while lane < 4 {
+            let b = (lane * 4) as u8;
+            if (m & (1 << lane)) != 0 {
+                tbl[m][lane * 4] = 0x80;
+                tbl[m][lane * 4 + 1] = 0x80;
+                tbl[m][lane * 4 + 2] = b;
+                tbl[m][lane * 4 + 3] = b + 1;
+            } else {
+                tbl[m][lane * 4] = b;
+                tbl[m][lane * 4 + 1] = b + 1;
+                tbl[m][lane * 4 + 2] = b + 2;
+                tbl[m][lane * 4 + 3] = b + 3;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    tbl
+};
+
+/// Byte advance into the renorm word stream for each 4-bit lane refill mask.
+#[cfg(target_arch = "x86_64")]
+const RENORM_ADV: [usize; 16] = {
+    let mut tbl = [0usize; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        tbl[m] = (m.count_ones() as usize) * 2;
+        m += 1;
+    }
+    tbl
 };
 
 /// Accumulates order-k transitions from `bases` 2-bit packed bases into `counts`.
@@ -969,42 +1029,51 @@ impl MarkovModel {
         let mut packed = vec![0u8; bases.div_ceil(4)];
         let mut at = 0usize;
         if bytes_per_q > 0 {
-            let (left, right) = packed[..bytes_per_q * 4].split_at_mut(bytes_per_q * 2);
-            let (o0, o1) = left.split_at_mut(bytes_per_q);
-            let (o2, o3) = right.split_at_mut(bytes_per_q);
-            let (mut c0, mut c1, mut c2, mut c3) = (0usize, 0usize, 0usize, 0usize);
             let lut = self.lut.as_slice();
             let mask = self.mask;
+            if lut.len() != mask + 1 || !lut.len().is_power_of_two() {
+                return Err(wrong());
+            }
+            let (mut c0, mut c1, mut c2, mut c3) = (0usize, 0usize, 0usize, 0usize);
+            let mut idx = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() && word_bytes.len() >= 32 {
+                let mut states = [s0, s1, s2, s3];
+                let mut ctxs = [0u32; 4];
+                // SAFETY: `has_avx2()` holds, `lut.len() == mask + 1`, and `packed` fits `4 * bytes_per_q`.
+                (idx, at) = unsafe {
+                    decode_packed_avx2(
+                        lut,
+                        mask,
+                        word_bytes,
+                        &mut states,
+                        &mut ctxs,
+                        &mut packed,
+                        bytes_per_q,
+                    )
+                };
+                [s0, s1, s2, s3] = states;
+                [c0, c1, c2, c3] = ctxs.map(|x| x as usize);
+            }
             macro_rules! decode_sym {
-                ($s:ident, $c:ident, $b:ident, $shift:expr) => {{
-                    let [t1, t2, t3, _] = lut[$c];
+                ($s:ident, $c:ident, $b:ident) => {{
+                    let [t1, t2, t3, _] = lut[$c & mask];
                     let lo = ($s & 0xFF) as u8;
-                    let (sym, start, end) = if lo < t2 {
-                        if lo < t1 {
-                            (0u32, 0u32, u32::from(t1))
-                        } else {
-                            (1u32, u32::from(t1), u32::from(t2))
-                        }
-                    } else if lo < t3 {
-                        (2u32, u32::from(t2), u32::from(t3))
-                    } else {
-                        (3u32, u32::from(t3), 256u32)
-                    };
+                    let sym = usize::from(lo >= t1) + usize::from(lo >= t2) + usize::from(lo >= t3);
+                    let bounds = [0u32, u32::from(t1), u32::from(t2), u32::from(t3), 256];
+                    let start = bounds[sym];
+                    let end = bounds[sym + 1];
                     $s = (end - start) * ($s >> 8) + (u32::from(lo) - start);
-                    $c = (($c << 2) | sym as usize) & mask;
-                    $b |= (sym as u8) << $shift;
+                    $c = (($c << 2) | sym) & mask;
+                    $b = ($b >> 2) | ((sym as u8) << 6);
                 }};
             }
             macro_rules! renorm_fast {
                 ($s:ident) => {{
-                    let need = usize::from($s < RANS_L);
+                    let need = $s < RANS_L;
                     let w = u16::from_le_bytes([word_bytes[at], word_bytes[at + 1]]);
-                    $s = if need != 0 {
-                        ($s << 16) | u32::from(w)
-                    } else {
-                        $s
-                    };
-                    at += need * 2;
+                    $s = std::hint::select_unpredictable(need, ($s << 16) | u32::from(w), $s);
+                    at += usize::from(need) * 2;
                 }};
             }
             macro_rules! renorm_checked {
@@ -1019,29 +1088,42 @@ impl MarkovModel {
                     }
                 }};
             }
-            for idx in 0..bytes_per_q {
+            let wlen = word_bytes.len();
+            while idx < bytes_per_q && at + 32 <= wlen {
                 let (mut b0, mut b1, mut b2, mut b3) = (0u8, 0u8, 0u8, 0u8);
-                for shift in [0u8, 2, 4, 6] {
-                    decode_sym!(s0, c0, b0, shift);
-                    decode_sym!(s1, c1, b1, shift);
-                    decode_sym!(s2, c2, b2, shift);
-                    decode_sym!(s3, c3, b3, shift);
-                    if at + 8 <= word_bytes.len() {
-                        renorm_fast!(s0);
-                        renorm_fast!(s1);
-                        renorm_fast!(s2);
-                        renorm_fast!(s3);
-                    } else {
-                        renorm_checked!(s0);
-                        renorm_checked!(s1);
-                        renorm_checked!(s2);
-                        renorm_checked!(s3);
-                    }
+                for _ in 0..4 {
+                    decode_sym!(s0, c0, b0);
+                    decode_sym!(s1, c1, b1);
+                    decode_sym!(s2, c2, b2);
+                    decode_sym!(s3, c3, b3);
+                    renorm_fast!(s0);
+                    renorm_fast!(s1);
+                    renorm_fast!(s2);
+                    renorm_fast!(s3);
                 }
-                o0[idx] = b0;
-                o1[idx] = b1;
-                o2[idx] = b2;
-                o3[idx] = b3;
+                packed[idx] = b0;
+                packed[idx + bytes_per_q] = b1;
+                packed[idx + 2 * bytes_per_q] = b2;
+                packed[idx + 3 * bytes_per_q] = b3;
+                idx += 1;
+            }
+            while idx < bytes_per_q {
+                let (mut b0, mut b1, mut b2, mut b3) = (0u8, 0u8, 0u8, 0u8);
+                for _ in 0..4 {
+                    decode_sym!(s0, c0, b0);
+                    decode_sym!(s1, c1, b1);
+                    decode_sym!(s2, c2, b2);
+                    decode_sym!(s3, c3, b3);
+                    renorm_checked!(s0);
+                    renorm_checked!(s1);
+                    renorm_checked!(s2);
+                    renorm_checked!(s3);
+                }
+                packed[idx] = b0;
+                packed[idx + bytes_per_q] = b1;
+                packed[idx + 2 * bytes_per_q] = b2;
+                packed[idx + 3 * bytes_per_q] = b3;
+                idx += 1;
             }
         }
         if at != word_bytes.len() || s0 != RANS_L || s1 != RANS_L || s2 != RANS_L || s3 != RANS_L {
@@ -1057,6 +1139,100 @@ impl MarkovModel {
         packed[bytes_per_q * 4..].copy_from_slice(tail);
         Ok(packed)
     }
+}
+
+/// Branchless AVX2 4-way rANS core decoding `bytes_per_q` quads while at least 32 renorm bytes
+/// remain; returns `(next_idx, next_at)` for the checked scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_packed_avx2(
+    lut: &[[u8; 4]],
+    mask: usize,
+    word_bytes: &[u8],
+    states: &mut [u32; 4],
+    ctxs: &mut [u32; 4],
+    packed: &mut [u8],
+    bytes_per_q: usize,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: Caller verified `has_avx2()`, `lut.len() == mask + 1`, and `packed.len() >= 4 * bytes_per_q`.
+    let mut s = unsafe { _mm_loadu_si128(states.as_ptr().cast()) };
+    let mut c = _mm_setzero_si128();
+    let lut_ptr = lut.as_ptr().cast::<i32>();
+    let v_mask = _mm_set1_epi32(mask as i32);
+    let wlen = word_bytes.len();
+    let wptr = word_bytes.as_ptr();
+    let out_ptr = packed.as_mut_ptr();
+    let v_ff = _mm_set1_epi32(0xFF);
+    let v_3 = _mm_set1_epi32(3);
+    let v_zero = _mm_setzero_si128();
+    let shuf_t1 = _mm_setr_epi8(0, -1, -1, -1, 4, -1, -1, -1, 8, -1, -1, -1, 12, -1, -1, -1);
+    let shuf_t2 = _mm_setr_epi8(1, -1, -1, -1, 5, -1, -1, -1, 9, -1, -1, -1, 13, -1, -1, -1);
+    let shuf_t3 = _mm_setr_epi8(2, -1, -1, -1, 6, -1, -1, -1, 10, -1, -1, -1, 14, -1, -1, -1);
+    let shuf_f3 = _mm_setr_epi8(3, -1, -1, -1, 7, -1, -1, -1, 11, -1, -1, -1, 15, -1, -1, -1);
+    let mut idx = 0usize;
+    let mut at = 0usize;
+    while idx < bytes_per_q && at + 32 <= wlen {
+        let mut acc = v_zero;
+        for _ in 0..4 {
+            // SAFETY: Every lane of `c` is masked by `mask < lut.len()`.
+            let pack = unsafe { _mm_i32gather_epi32::<4>(lut_ptr, c) };
+            let freqs = _mm_sub_epi8(pack, _mm_slli_epi32(pack, 8));
+            let t1 = _mm_shuffle_epi8(pack, shuf_t1);
+            let t2 = _mm_shuffle_epi8(pack, shuf_t2);
+            let t3 = _mm_shuffle_epi8(pack, shuf_t3);
+            let f1 = _mm_shuffle_epi8(freqs, shuf_t2);
+            let f2 = _mm_shuffle_epi8(freqs, shuf_t3);
+            let f3 = _mm_shuffle_epi8(freqs, shuf_f3);
+            let lo = _mm_and_si128(s, v_ff);
+            let lt1 = _mm_cmpgt_epi32(t1, lo);
+            let lt2 = _mm_cmpgt_epi32(t2, lo);
+            let lt3 = _mm_cmpgt_epi32(t3, lo);
+            let sym = _mm_add_epi32(_mm_add_epi32(v_3, lt1), _mm_add_epi32(lt2, lt3));
+            c = _mm_and_si128(_mm_or_si128(_mm_slli_epi32(c, 2), sym), v_mask);
+            acc = _mm_or_si128(_mm_srli_epi32(acc, 2), _mm_slli_epi32(sym, 6));
+
+            let st_lo = _mm_andnot_si128(lt1, t1);
+            let st_hi = _mm_blendv_epi8(t3, t2, lt3);
+            let st = _mm_blendv_epi8(st_hi, st_lo, lt2);
+            let fr_lo = _mm_blendv_epi8(f1, t1, lt1);
+            let fr_hi = _mm_blendv_epi8(f3, f2, lt3);
+            let fr = _mm_blendv_epi8(fr_hi, fr_lo, lt2);
+            let q = _mm_srli_epi32(s, 8);
+            s = _mm_add_epi32(_mm_mullo_epi32(fr, q), _mm_sub_epi32(lo, st));
+
+            // High 16 bits of lane `i` are zero iff `s[i] < RANS_L`; bit 31 sets `m`'s lane bit.
+            let need16 = _mm_cmpeq_epi16(s, v_zero);
+            let m = _mm_movemask_ps(_mm_castsi128_ps(need16)) as usize;
+            // SAFETY: Loop entry checked `at + 32 <= wlen` and each of 4 rounds advances <= 8 bytes.
+            let raw_words = unsafe { _mm_loadl_epi64(wptr.add(at).cast()) };
+            // SAFETY: `m` is a 4-bit mask (`0..16`), indexing 16-entry shuffle tables.
+            let s_shuf = unsafe { _mm_loadu_si128(S_SHUF.as_ptr().add(m).cast()) };
+            let w_shuf = unsafe { _mm_loadu_si128(W_SHUF.as_ptr().add(m).cast()) };
+            s = _mm_or_si128(
+                _mm_shuffle_epi8(s, s_shuf),
+                _mm_shuffle_epi8(raw_words, w_shuf),
+            );
+            at += RENORM_ADV[m];
+        }
+        let a01 = _mm_cvtsi128_si64(acc) as u64;
+        let a23 = _mm_extract_epi64(acc, 1) as u64;
+        // SAFETY: `idx < bytes_per_q` and `packed.len() >= 4 * bytes_per_q`.
+        unsafe {
+            *out_ptr.add(idx) = a01 as u8;
+            *out_ptr.add(idx + bytes_per_q) = (a01 >> 32) as u8;
+            *out_ptr.add(idx + 2 * bytes_per_q) = a23 as u8;
+            *out_ptr.add(idx + 3 * bytes_per_q) = (a23 >> 32) as u8;
+        }
+        idx += 1;
+    }
+    // SAFETY: `states` and `ctxs` are 16-byte arrays.
+    unsafe {
+        _mm_storeu_si128(states.as_mut_ptr().cast(), s);
+        _mm_storeu_si128(ctxs.as_mut_ptr().cast(), c);
+    }
+    (idx, at)
 }
 
 /// Fast phase-invariant 16-mer check: returns true when `codes` has enough internal repeats
@@ -1094,12 +1270,13 @@ fn has_repeats(codes: &[u8]) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ModelBank {
     models: Vec<MarkovModel>,
-    bin_gc: Vec<u16>,
+    /// Training GC bins `(mean_gc, model_idx)`; `None` marks bins that missed `DELTA_SAVING`.
+    bins: Vec<(u16, Option<usize>)>,
 }
 
 impl ModelBank {
     /// Trains either a single pack-wide model or a 4-GC-bin Order-4 bank on `tiles`, choosing
-    /// whichever gives the lower estimated total size at the `DELTA_SAVING` (1/32) gate.
+    /// whichever gives the lower estimated total size at the `DELTA_SAVING` (1/20) gate.
     pub(crate) fn train_tiles(tiles: &[&[u8]]) -> Option<Self> {
         let total: u64 = tiles.iter().map(|t| t.len() as u64).sum();
         if total < 4_096 {
@@ -1138,7 +1315,7 @@ impl ModelBank {
                     let sampled_bases: u64 =
                         scored.iter().map(|&(_, i)| tiles[i].len() as u64).sum();
                     let mut models = Vec::with_capacity(MAX_MODELS);
-                    let mut bin_gc = Vec::with_capacity(MAX_MODELS);
+                    let mut bins = Vec::with_capacity(MAX_MODELS);
                     let mut bank_est = 0.0f64;
                     for q in 0..MAX_MODELS {
                         let lo = (q * n) / MAX_MODELS;
@@ -1154,15 +1331,17 @@ impl ModelBank {
                         if let Some((model, est)) = MarkovModel::train_codes_with(
                             &bin_tiles,
                             4,
-                            400,
-                            DELTA_SAVING,
+                            200,
+                            DELTA_SAVING + 4,
                             bin_real,
                             TRAIN_SAMPLE / MAX_MODELS,
                         ) {
+                            let idx = models.len();
                             models.push(model);
-                            bin_gc.push(mean_gc);
+                            bins.push((mean_gc, Some(idx)));
                             bank_est += est;
                         } else {
+                            bins.push((mean_gc, None));
                             bank_est += bin_real.div_ceil(4) as f64;
                         }
                     }
@@ -1170,14 +1349,14 @@ impl ModelBank {
                         .as_ref()
                         .map_or(total.div_ceil(4) as f64, |&(_, est)| est);
                     if !models.is_empty() && bank_est < single_est {
-                        return Some(Self { models, bin_gc });
+                        return Some(Self { models, bins });
                     }
                 }
             }
         }
         single.map(|(model, _)| Self {
             models: vec![model],
-            bin_gc: vec![500],
+            bins: vec![(500, Some(0))],
         })
     }
 
@@ -1208,7 +1387,7 @@ impl ModelBank {
         Ok((
             Self {
                 models,
-                bin_gc: Vec::new(),
+                bins: Vec::new(),
             },
             offset,
         ))
@@ -1218,16 +1397,17 @@ impl ModelBank {
         self.models
     }
 
-    /// Picks the model index whose training GC permille best matches `codes`.
-    fn pick(&self, codes: &[u8]) -> (usize, &MarkovModel) {
-        if self.models.len() == 1 {
-            return (0, &self.models[0]);
+    /// Picks the active model whose training GC bin best matches `codes`; `None` for dead bins.
+    fn pick(&self, codes: &[u8]) -> Option<(usize, &MarkovModel)> {
+        if self.bins.len() <= 1 {
+            return self.models.first().map(|m| (0, m));
         }
         let gc = tile_gc(codes);
-        let idx = (0..self.models.len())
-            .min_by_key(|&i| gc.abs_diff(self.bin_gc[i]))
-            .unwrap_or(0);
-        (idx, &self.models[idx])
+        let &(_, slot) = self
+            .bins
+            .iter()
+            .min_by_key(|&&(bin_gc, _)| gc.abs_diff(bin_gc))?;
+        slot.map(|idx| (idx, &self.models[idx]))
     }
 }
 
@@ -1244,24 +1424,31 @@ pub(crate) fn encode_tile_model(
     model: Option<&MarkovModel>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
-    encode_tile_inner(codes, model.map(|m| (0usize, m)), BLOCK_SAVING, out)
+    encode_tile_inner(
+        codes,
+        model.map(|m| (0usize, m)),
+        BLOCK_SAVING,
+        model.is_none(),
+        out,
+    )
 }
 
-/// As `encode_tile`, picking the best model from `bank` with a `1/saving` size gate.
+/// As `encode_tile`, picking the best active model from `bank` with a `1/saving` size gate.
 pub(crate) fn encode_tile_bank(
     codes: &[u8],
     bank: Option<&ModelBank>,
     saving: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
-    let picked = bank.map(|b| b.pick(codes));
-    encode_tile_inner(codes, picked, saving, out)
+    let picked = bank.and_then(|b| b.pick(codes));
+    encode_tile_inner(codes, picked, saving, false, out)
 }
 
 fn encode_tile_inner(
     codes: &[u8],
     picked: Option<(usize, &MarkovModel)>,
     saving: usize,
+    allow_inline: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
     let start = out.len();
@@ -1287,7 +1474,7 @@ fn encode_tile_inner(
                 best_payload = Some(buf);
             }
         }
-    } else if codes.len() >= 4_096 {
+    } else if allow_inline && codes.len() >= 4_096 {
         let hdr = 1 + 3 * 64;
         if let Some((inline, _)) = MarkovModel::train_codes_with(
             &[codes],
@@ -3534,3 +3721,88 @@ fn no_contig(contig: usize) -> IndexError {
 #[cfg(test)]
 #[path = "packed_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rans_tests {
+    use super::*;
+    use crate::test_support::rng;
+    use rand::RngExt;
+
+    /// Generates `len` 1-byte DNA codes with `gc_pct` GC content and mild Markov correlation.
+    fn skewed_codes(seed: u64, len: usize, gc_pct: usize) -> Vec<u8> {
+        let mut draw = rng(seed);
+        let gc = gc_pct.clamp(20, 80);
+        let at = 100 - gc;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let r = draw.random_range(0..200);
+            let sym = if r < at {
+                0
+            } else if r < at + gc {
+                1
+            } else if r < at + 2 * gc {
+                2
+            } else {
+                3
+            };
+            out.push(sym);
+        }
+        out
+    }
+
+    #[test]
+    fn dead_bins_raw() {
+        let mut tiles = Vec::new();
+        for i in 0..24 {
+            let gc = [26, 28, 50, 50, 72, 74][i % 6];
+            tiles.push(skewed_codes(0xd00d + i as u64, 32_768, gc));
+        }
+        let slices: Vec<&[u8]> = tiles.iter().map(Vec::as_slice).collect();
+        let bank = ModelBank::train_tiles(&slices).unwrap();
+        assert!(bank.bins.iter().any(|&(_, slot)| slot.is_none()));
+        assert!(bank.bins.iter().any(|&(_, slot)| slot.is_some()));
+        let balanced = skewed_codes(0x5050, 32_768, 50);
+        assert!(bank.pick(&balanced).is_none());
+        let mut raw_out = Vec::new();
+        encode_tile_bank(&balanced, Some(&bank), DELTA_SAVING, &mut raw_out).unwrap();
+        assert_eq!(raw_out[raw_out.len() - 5], BLOCK_RAW);
+
+        let skewed = skewed_codes(0x2828, 32_768, 26);
+        assert!(bank.pick(&skewed).is_some());
+        let mut comp_out = Vec::new();
+        encode_tile_bank(&skewed, Some(&bank), DELTA_SAVING, &mut comp_out).unwrap();
+        assert_ne!(comp_out[comp_out.len() - 5], BLOCK_RAW);
+        let decoded = decode_tile_models(&comp_out, skewed.len(), &bank.models).unwrap();
+        assert_eq!(decoded.as_ref(), pack_codes(&skewed).as_slice());
+    }
+
+    #[test]
+    fn rans_decode_bench() {
+        let mut sample = Vec::new();
+        for i in 0..8 {
+            sample.extend_from_slice(&skewed_codes(0xbac0 + i, 32_768, 26));
+        }
+        let model = MarkovModel::train_codes([sample.as_slice()], 5, 0).unwrap();
+        let tiles: Vec<(Vec<u8>, Vec<u8>)> = (0..32)
+            .map(|i| {
+                let codes = skewed_codes(0x1000 + i * 31, 32_768, 26);
+                let mut enc = Vec::new();
+                model.encode_codes(&codes, &mut enc);
+                (enc, pack_codes(&codes))
+            })
+            .collect();
+        for (enc, expected) in &tiles {
+            assert_eq!(model.decode_packed(enc, 32_768).unwrap(), *expected);
+        }
+        let rounds = 4usize;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            for (enc, _) in &tiles {
+                std::hint::black_box(model.decode_packed(enc, 32_768).unwrap());
+            }
+        }
+        let secs = started.elapsed().as_secs_f64();
+        let mbps = (rounds * tiles.len() * 32_768) as f64 / 1e6 / secs;
+        eprintln!("branchless rANS 32-tile decode: {mbps:.1} Mbp/s");
+    }
+}
