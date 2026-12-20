@@ -2123,6 +2123,19 @@ impl ClusterSequence {
                 span
             }
         };
+        self.lend_span(span, visit)
+    }
+
+    /// Lends reference `span` (up to `LEND_TILES` contiguous tiles) from local raw mmap or
+    /// already-decoded cache to `visit(view, reverse)` without allocating or caching raw tiles.
+    pub(crate) fn lend_span<T>(
+        &self,
+        span: ExactSpan,
+        visit: impl FnOnce(CleanPackedView<'_>, bool) -> T,
+    ) -> Result<Option<T>, IndexError> {
+        if span.end <= span.start || span.end > self.reference {
+            return Ok(None);
+        }
         let first_tile = (span.start / self.tile) as usize;
         let last_tile = ((span.end - 1) / self.tile) as usize;
         let count = last_tile - first_tile + 1;

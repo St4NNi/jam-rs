@@ -1215,6 +1215,31 @@ impl EntryRequest<'_> {
         {
             return None;
         }
+        let low = self.query.low.as_ref();
+        let (dense, examined) = (self.config.max_dense_bytes, self.config.max_examined);
+        if let Some(proved) = self.packed.visit_known_span(
+            contig,
+            span.cluster,
+            span.reverse,
+            span.start..span.end,
+            |v, reverse| {
+                let bases = crate::align::PackedBases {
+                    chunks: v.chunks,
+                    first: v.first_base_offset,
+                    len: v.len,
+                };
+                crate::align::TileAnchors::prove_packed(
+                    &self.query.table,
+                    low,
+                    bases,
+                    reverse,
+                    dense,
+                    examined,
+                )
+            },
+        ) {
+            return proved;
+        }
         let width = match tile_width {
             Some((cluster, width)) if cluster == span.cluster => Some(width),
             _ => self
@@ -1229,8 +1254,6 @@ impl EntryRequest<'_> {
         let last_tile = ((span.end - 1) / width) as usize;
         let rel_start = (span.start - first_tile as u64 * width) as usize;
         let len = usize::try_from(len).ok()?;
-        let low = self.query.low.as_ref();
-        let (dense, examined) = (self.config.max_dense_bytes, self.config.max_examined);
         if first_tile == last_tile {
             let (pack_id, _, tile_bases, bytes) = self.packed.rep_tile_of(contig, first_tile)?;
             if pack_id != span.cluster

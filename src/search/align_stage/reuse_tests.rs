@@ -381,9 +381,9 @@ fn inputs(shard: &Shard) -> Vec<usize> {
         .collect()
 }
 
-/// Clones stored in a cluster prove their empty windows from the reference tile they copy;
-/// reverse, changed and ambiguous copies read theirs, and every entry decides alike with and
-/// without the proofs, work included.
+/// Forward and reverse clean copies in a cluster prove their empty windows without reading them,
+/// changed and ambiguous copies read theirs, and every entry decides alike with and without the
+/// proofs, work included.
 #[test]
 fn clustered_proofs_parity() {
     use super::tests::{align_located, proven_windows, rule};
@@ -425,20 +425,17 @@ fn clustered_proofs_parity() {
         if shard.manifest().entries[entry].cluster.is_none() {
             continue;
         }
-        // Both empty windows lie in one tile of 4,096 bases each: a forward copy proves them.
+        // Clean copies (both strands) prove every empty window; entry 6 has no query in window 2.
         let packed = shard.packed(entry as u32).unwrap();
-        let forward = |window: &Range<u64>| {
-            let key = packed.exact_key(0, std::slice::from_ref(window));
-            key.is_some_and(|key| !key.copies[0].reverse)
+        let exact =
+            |window: &Range<u64>| packed.exact_key(0, std::slice::from_ref(window)).is_some();
+        let empty = match input {
+            6 => &located.alignment_windows[0].ranges[..],
+            _ => &located.alignment_windows[0].ranges[..2],
         };
-        let windows = &located.alignment_windows[0].ranges[..2];
-        assert_eq!(
-            with.1,
-            windows.iter().filter(|w| forward(w)).count(),
-            "{input}"
-        );
+        assert_eq!(with.1, empty.iter().filter(|w| exact(w)).count(), "{input}");
         if input == 6 {
-            assert_eq!(with.1, 0, "a reverse copy reads its windows");
+            assert_eq!(with.1, 3, "a reverse copy proves its empty windows too");
         }
         proven += with.1;
     }

@@ -2523,7 +2523,6 @@ impl PackedSequence {
     /// Lends the clean 2-bit bases `range` (contig coordinates) of a contig in a cluster or an
     /// open slot pack when they copy contiguous reference tiles on either strand without a change,
     /// passing `(view, reverse)` to `visit`; `None` otherwise or on any failure.
-    #[allow(dead_code)]
     pub(crate) fn visit_copied_oriented<T>(
         &self,
         contig: usize,
@@ -2549,6 +2548,36 @@ impl PackedSequence {
             .as_ref()?
             .open_slot(contig, bounds.end - bounds.start)?;
         pack.lend_copy_oriented(slot, range, None, visit).ok()?
+    }
+
+    /// Lends an already-resolved reference `range` (with strand `reverse`) of `cluster` from
+    /// local raw mmap or decoded cache without re-checking slices or allocating; `None` if not
+    /// raw/cached or if `cluster` mismatches.
+    pub(crate) fn visit_known_span<T>(
+        &self,
+        contig: usize,
+        cluster: u64,
+        reverse: bool,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>, bool) -> T,
+    ) -> Option<T> {
+        let pack = match (&self.cluster, &self.mixed) {
+            (Some(member), _) => member.cluster.clone(),
+            (None, Some(mixed)) => {
+                let bounds = self.contig_range(contig).ok()?;
+                mixed.open_slot(contig, bounds.end - bounds.start)?.0
+            }
+            (None, None) => return None,
+        };
+        if pack.id() != cluster {
+            return None;
+        }
+        let span = super::delta::ExactSpan {
+            reverse,
+            start: range.start,
+            end: range.end,
+        };
+        pack.lend_span(span, visit).ok()?
     }
 
     /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its

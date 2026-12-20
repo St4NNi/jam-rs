@@ -461,8 +461,8 @@ fn proven_empty(
     };
     let (contig, range) = (contig as usize, range.clone());
     let proven = match copied {
-        true => packed.visit_copied(contig, range, |v| {
-            prove(v.chunks, v.first_base_offset, v.len, false)
+        true => packed.visit_copied_oriented(contig, range, |v, reverse| {
+            prove(v.chunks, v.first_base_offset, v.len, reverse)
         }),
         false => {
             (packed.visit_clean_packed(contig, range, |v| {
