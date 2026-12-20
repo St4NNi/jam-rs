@@ -57,8 +57,8 @@ fn use_mmap(source: &dyn ReadAt) -> bool {
 }
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
-/// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
-const NAME_LEVEL: i32 = 3;
+/// The zstd level of name blocks: level 1 compresses ~2.5x faster with near-identical ratio.
+const NAME_LEVEL: i32 = 1;
 
 /// Collects the contigs of one entry and encodes its packed sequence file.
 #[derive(Default)]
@@ -553,7 +553,7 @@ pub(crate) const BLOCK_RAW: u8 = 0;
 /// Tag of a stored block that holds its bytes compressed with zstd.
 const BLOCK_ZSTD: u8 = 1;
 /// The zstd level of stored blocks, as for name blocks.
-const BLOCK_LEVEL: i32 = 3;
+const BLOCK_LEVEL: i32 = 1;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
 /// Delta tiles must save at least 1/20 (5.0%) so balanced-GC tiles stay zero-decode raw 2-bit.
@@ -648,14 +648,44 @@ fn tile_gc(codes: &[u8]) -> u16 {
     ((gc * 1_000) / codes.len()) as u16
 }
 
+/// Precomputed rANS encode parameters for one `(context, symbol)` pair (16 bytes, L1-resident).
+#[derive(Clone, Copy, Debug)]
+struct EncSym {
+    recip: u64,
+    start: u16,
+    freq: u16,
+    shift: u32,
+}
+
 /// Order-3, 4, or 5 Markov probability table (`M = 256`) for 8-way interleaved DNA rANS coding.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct MarkovModel {
     order: u8,
     mask: usize,
     /// Cumulative thresholds `[t1, t2, t3, 0]` per context with `1 <= t1 < t2 < t3 <= 255`.
     lut: Vec<[u8; 4]>,
+    /// Lazily built encode LUT (`4 * lut.len()` entries), allocated only when encoding.
+    enc: OnceLock<Box<[EncSym]>>,
 }
+
+impl Clone for MarkovModel {
+    fn clone(&self) -> Self {
+        Self {
+            order: self.order,
+            mask: self.mask,
+            lut: self.lut.clone(),
+            enc: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for MarkovModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order && self.mask == other.mask && self.lut == other.lut
+    }
+}
+
+impl Eq for MarkovModel {}
 
 impl MarkovModel {
     /// Trains an order `order` (`3..=5`) model from 1-byte DNA code slices (`0..4`). Samples
@@ -852,6 +882,7 @@ impl MarkovModel {
                 order,
                 mask: n - 1,
                 lut,
+                enc: OnceLock::new(),
             },
             est_bytes,
         ))
@@ -923,9 +954,32 @@ impl MarkovModel {
                 order,
                 mask: n - 1,
                 lut,
+                enc: OnceLock::new(),
             },
             used,
         ))
+    }
+
+    /// Lazily builds the flat `(ctx << 2) | sym` rANS encode table for single-lookup coding.
+    fn enc_table(&self) -> &[EncSym] {
+        self.enc.get_or_init(|| {
+            let mut out = Vec::with_capacity(self.lut.len() * 4);
+            for &[t1, t2, t3, _] in &self.lut {
+                let bounds = [0u16, u16::from(t1), u16::from(t2), u16::from(t3), 256u16];
+                for sym in 0..4 {
+                    let start = bounds[sym];
+                    let freq = bounds[sym + 1] - start;
+                    let (recip, shift) = RANS_RECIP[usize::from(freq)];
+                    out.push(EncSym {
+                        recip,
+                        start,
+                        freq,
+                        shift: u32::from(shift),
+                    });
+                }
+            }
+            out.into_boxed_slice()
+        })
     }
 
     /// Encodes 1-byte DNA `codes` (`0..4`) into 8-way interleaved rANS bytes appended to `out`.
@@ -951,6 +1005,7 @@ impl MarkovModel {
             (limit - RANS_HEAD - tail_bytes).div_ceil(2)
         };
         let mut state = [RANS_L; RANS_LANES];
+        let enc = self.enc_table();
         RANS_WORDS.with_borrow_mut(|words| {
             words.clear();
             if q_bases > 0 {
@@ -967,30 +1022,45 @@ impl MarkovModel {
                     }
                     ctx[i] = c & self.mask;
                 }
-                for pos in (0..q_bases).rev() {
-                    if words.len() >= word_limit {
+                let boundary = ord.min(q_bases - 1);
+                for pos in (boundary + 1..q_bases).rev() {
+                    if (pos & 15) == 0 && words.len() >= word_limit {
                         return false;
                     }
+                    let pre_at = pos - 1 - ord;
                     for i in (0..RANS_LANES).rev() {
-                        let sym = slices[i][pos] & 3;
-                        let [t1, t2, t3, _] = self.lut[ctx[i]];
-                        let (start, end) = match sym {
-                            0 => (0u32, u32::from(t1)),
-                            1 => (u32::from(t1), u32::from(t2)),
-                            2 => (u32::from(t2), u32::from(t3)),
-                            _ => (u32::from(t3), 256u32),
-                        };
-                        let freq = end - start;
+                        let s = slices[i];
+                        let sym = usize::from(s[pos] & 3);
+                        let e = enc[(ctx[i] << 2) | sym];
+                        let freq = u32::from(e.freq);
                         if state[i] >= (freq << 24) {
                             words.push((state[i] & 0xFFFF) as u16);
                             state[i] >>= 16;
                         }
-                        let (recip, shift) = RANS_RECIP[freq as usize];
-                        let q = ((u64::from(state[i]) * recip) >> shift) as u32;
-                        state[i] = (q << 8) + (state[i] - q * freq) + start;
+                        let q = ((u64::from(state[i]) * e.recip) >> e.shift) as u32;
+                        state[i] = (q << 8) + (state[i] - q * freq) + u32::from(e.start);
+                        let pre = usize::from(s[pre_at] & 3);
+                        ctx[i] = (ctx[i] >> 2) | (pre << top_shift);
+                    }
+                }
+                for pos in (0..=boundary).rev() {
+                    if words.len() >= word_limit {
+                        return false;
+                    }
+                    for i in (0..RANS_LANES).rev() {
+                        let s = slices[i];
+                        let sym = usize::from(s[pos] & 3);
+                        let e = enc[(ctx[i] << 2) | sym];
+                        let freq = u32::from(e.freq);
+                        if state[i] >= (freq << 24) {
+                            words.push((state[i] & 0xFFFF) as u16);
+                            state[i] >>= 16;
+                        }
+                        let q = ((u64::from(state[i]) * e.recip) >> e.shift) as u32;
+                        state[i] = (q << 8) + (state[i] - q * freq) + u32::from(e.start);
                         if pos > 0 {
                             let pre = if pos > ord {
-                                usize::from(slices[i][pos - 1 - ord] & 3)
+                                usize::from(s[pos - 1 - ord] & 3)
                             } else {
                                 0
                             };
@@ -1510,8 +1580,8 @@ fn encode_tile_inner(
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
     let start = out.len();
-    let packed = pack_codes(codes);
-    let threshold = packed.len() - packed.len() / saving;
+    let raw_len = codes.len().div_ceil(4);
+    let threshold = raw_len - raw_len / saving;
     let mut best_tag = BLOCK_RAW;
     let mut best_payload: Option<Vec<u8>> = None;
     let mut best_len = threshold;
@@ -1556,6 +1626,7 @@ fn encode_tile_inner(
             out.push(best_tag);
         }
         None => {
+            let packed = pack_codes(codes);
             out.extend_from_slice(&packed);
             out.push(BLOCK_RAW);
         }
