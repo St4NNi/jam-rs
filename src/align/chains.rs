@@ -743,24 +743,14 @@ fn ascii_main_run(
     Some(())
 }
 
-#[cold]
-#[inline(never)]
-fn low_has_ascii(low: &QueryTable, slice: &[u8]) -> bool {
-    let mut kmer = 0u64;
-    for &base in slice {
-        kmer = (kmer << 2) | clean_base_code(base);
-    }
-    low.has_kmer(kmer)
-}
-
 /// Whether no valid k-mer of clean ASCII `run` can start a dense walk in `low`.
 fn ascii_low_run(low: &QueryTable, run: &[u8]) -> bool {
     let a = usize::from(low.anchors().a);
     if run.len() < a {
         return true;
     }
+    let mask = (1u64 << (2 * a)) - 1;
     let Some(limit) = low.below.as_ref() else {
-        let mask = (1u64 << (2 * a)) - 1;
         let mut kmer = 0u64;
         for &base in &run[..a] {
             kmer = (kmer << 2) | clean_base_code(base);
@@ -780,7 +770,21 @@ fn ascii_low_run(low: &QueryTable, run: &[u8]) -> bool {
     for &base in &run[..a] {
         counts = counts.wrapping_add(BASE_LANE[usize::from(base)]);
     }
-    if limit.below_limit(counts) && low_has_ascii(low, &run[..a]) {
+    let mut kmer = 0u64;
+    let mut next_roll = usize::MAX;
+    let mut check_at = |at: usize| -> bool {
+        if at == next_roll {
+            kmer = ((kmer << 2) | clean_base_code(run[at + a - 1])) & mask;
+        } else {
+            kmer = 0;
+            for &base in &run[at..at + a] {
+                kmer = (kmer << 2) | clean_base_code(base);
+            }
+        }
+        next_roll = at + 1;
+        low.has_kmer(kmer)
+    };
+    if limit.below_limit(counts) && check_at(0) {
         return false;
     }
     let bias = limit.bias();
@@ -808,7 +812,7 @@ fn ascii_low_run(low: &QueryTable, run: &[u8]) -> bool {
             != 0
         {
             for (off, c) in [(1, c0), (2, c1), (3, c2), (4, c3)] {
-                if limit.below_limit(c) && low_has_ascii(low, &run[pos + off..pos + off + a]) {
+                if limit.below_limit(c) && check_at(pos + off) {
                     return false;
                 }
             }
@@ -820,7 +824,7 @@ fn ascii_low_run(low: &QueryTable, run: &[u8]) -> bool {
             .wrapping_add(BASE_LANE[usize::from(run[pos + a])])
             .wrapping_sub(BASE_LANE[usize::from(run[pos])]);
         pos += 1;
-        if limit.below_limit(counts) && low_has_ascii(low, &run[pos..pos + a]) {
+        if limit.below_limit(counts) && check_at(pos) {
             return false;
         }
     }

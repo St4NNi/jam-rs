@@ -289,8 +289,9 @@ impl QueryTable {
     #[inline(always)]
     pub(super) fn filter_may_hold(&self, hash: u64) -> bool {
         let words = self.filter.len();
-        let bit = filter_bit(hash, words);
-        self.filter[(bit >> 6) & (words - 1)] & (1 << (bit & 63)) != 0
+        let word = self.filter[filter_word(hash, words) & (words - 1)];
+        let mask = filter_mask(hash);
+        (word & mask) == mask
     }
 
     /// The slot key of `key`, the smaller of it and its reverse complement, and whether `key`
@@ -818,8 +819,7 @@ fn collect_anchors(
             table.anchors.stride,
             |start, forward| {
                 let hash = jamhash_u64(forward);
-                let bit = filter_bit(hash, filter_len);
-                prefetch_read(&raw const table.filter[bit / 64]);
+                prefetch_read(&raw const table.filter[filter_word(hash, filter_len)]);
                 within_cap = step(Some((start as u32, forward, hash)));
                 within_cap
             },
@@ -1716,9 +1716,14 @@ fn index_pairs(
         start: 0,
         count: 0,
     };
-    // At most one key per pair keeps the load at one half without counting keys first. The filter
-    // holds both strand words of a key.
-    let words = (pairs.len() * 16).next_power_of_two().max(1024) / 64;
+    // At most one key per pair keeps the load at one half without counting keys first. The
+    // blocked 3-bit filter holds both strands per key; short queries get 2x words within 16 KiB.
+    let bits = if pairs.len() <= 4_096 {
+        pairs.len() * 32
+    } else {
+        pairs.len() * 16
+    };
+    let words = bits.next_power_of_two().max(1024) / 64;
     filter.clear();
     filter.resize(words, 0);
     slots.clear();
@@ -1739,16 +1744,15 @@ fn index_pairs(
             let h2 = jamhash_u64(reverse_code(pair.0, usize::from(a)));
             *entry = (h1, h2);
             prefetch_read(&raw const slots[home_slot(h1, slots.len())]);
-            prefetch_read(&raw const filter[filter_bit(h1, words) / 64]);
-            prefetch_read(&raw const filter[filter_bit(h2, words) / 64]);
+            prefetch_read(&raw const filter[filter_word(h1, words)]);
+            prefetch_read(&raw const filter[filter_word(h2, words)]);
         }
         for (&(hash, rev_hash), &(key, code, position)) in hashes.iter().zip(chunk) {
             let at = key_slot(slots, key, hash);
             let slot = &mut slots[at];
             if slot.key == EMPTY {
                 for h in [hash, rev_hash] {
-                    let bit = filter_bit(h, words);
-                    filter[bit / 64] |= 1 << (bit % 64);
+                    filter[filter_word(h, words)] |= filter_mask(h);
                 }
                 if !palindrome(key) {
                     *slot = Slot {
@@ -1984,10 +1988,16 @@ fn home_slot(hash: u64, slots: usize) -> usize {
     (hash >> (64 - slots.trailing_zeros())) as usize
 }
 
-/// The bit of a key with hash `hash` in a filter of `words` 64-bit words (a power of two).
+/// The 64-bit word of `hash` in a blocked filter of `words` words (a power of two >= 16).
 #[inline(always)]
-fn filter_bit(hash: u64, words: usize) -> usize {
-    (hash >> (64 - (words * 64).trailing_zeros())) as usize
+fn filter_word(hash: u64, words: usize) -> usize {
+    (hash >> (64 - words.trailing_zeros())) as usize
+}
+
+/// Three bit positions within one 64-bit filter word from the low 18 bits of `hash`.
+#[inline(always)]
+fn filter_mask(hash: u64) -> u64 {
+    (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)) | (1u64 << ((hash >> 12) & 63))
 }
 
 /// The Shannon entropy in bits of `k` bases with the base counts `counts`.
