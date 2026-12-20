@@ -2313,7 +2313,7 @@ impl AlignmentWorkspace {
         ) != (2, -3, -5, -1)
             || config.max_cells <= config.band_width as usize
             || query.len().max(contig.len()) > MAX_WFA_LEN
-            || probe.left.max(probe.right) > 512
+            || probe.left.max(probe.right) > 2_048
         {
             return None;
         }
@@ -2340,12 +2340,12 @@ impl AlignmentWorkspace {
             };
             contig.get(offset..offset + length) == Some(word)
         };
-        let start = (probe.left + 24..(probe.left + 200).min(query.len()))
+        let start = (probe.left + 24..(probe.left + 320).min(query.len()))
             .find(|&at| matches(at - 8, 26, before))?;
         let limit = query.len().checked_sub(probe.right + 24)?;
-        let end = (limit.saturating_sub(180).max(10)..=limit)
+        let end = (limit.saturating_sub(300).max(16)..=limit)
             .rev()
-            .find(|&at| matches(at - 10, 18, after))?;
+            .find(|&at| matches(at - 16, 24, after))?;
         if start + 32 > end {
             return None;
         }
@@ -2391,7 +2391,7 @@ impl AlignmentWorkspace {
                         .any(|r| r.operation() != EditOperation::Match);
                     append_runs(&mut cand_runs, segment.drain(..)).ok()?;
                 } else {
-                    let limit = ((part.len() / 20) * 5).clamp(20, 85) as i32;
+                    let limit = ((part.len() * 2) / 5).clamp(25, 140) as i32;
                     let path = global_path::<true, true>(
                         &mut self.wfa,
                         part,
@@ -2409,7 +2409,7 @@ impl AlignmentWorkspace {
                 previous = (at, offset);
             }
         }
-        let (score, runs) = interior.certify_runs(&mut self.endpoint, &cand_runs)?;
+        let (score, runs) = interior.certify_runs(&mut self.endpoint, &mut self.wfa, &cand_runs)?;
         let mut left = self.flank_trace(query, contig, 0, start, config, before)?;
         let right = self.flank_trace(query, contig, end, query.len(), config, after)?;
         if (left.query_interval.1, left.contig_interval.1) != (start, first)
@@ -2515,6 +2515,11 @@ struct Interior<'a> {
     end: usize,
 }
 
+/// Maximum deficit certified inside one surplus-pin box (strictly dominated by 23 pins: 5*23=115).
+const MAX_BOX_DEF: usize = 110;
+/// Maximum query span of one surplus-pin box, leaving room for 23 disjoint 16-bp pins per side.
+const MAX_BOX_SPAN: usize = 1_024;
+
 impl<'a> Interior<'a> {
     fn new(
         query: &'a [u8],
@@ -2540,6 +2545,7 @@ impl<'a> Interior<'a> {
     fn certify_runs(
         self,
         workspace: &mut EndpointWorkspace,
+        wfa: &mut WfaWorkspace,
         runs: &[EditRun],
     ) -> Option<(i32, Vec<EditRun>)> {
         let mut entries = Vec::with_capacity(runs.len());
@@ -2627,7 +2633,7 @@ impl<'a> Interior<'a> {
                 }
                 c_hi += 1;
                 core_def += next.def;
-                if core_def >= 70 {
+                if core_def >= MAX_BOX_DEF {
                     return None;
                 }
             }
@@ -2647,11 +2653,11 @@ impl<'a> Interior<'a> {
                             left_blocked = true;
                             break;
                         };
-                        let max_q = (bq + 640).min(self.end);
+                        let max_q = (bq + MAX_BOX_SPAN).min(self.end);
                         let (ri, fq, fc, pins_r, d_r) =
                             self.right_zone(&entries, c_hi, max_q, core_def + d_l)?;
                         let total = d_l + core_def + d_r;
-                        if total >= 70 || fq - bq > 640 {
+                        if total >= MAX_BOX_DEF || fq - bq > MAX_BOX_SPAN {
                             return None;
                         }
                         if 5 * pins_l > total && 5 * pins_r > total {
@@ -2671,7 +2677,7 @@ impl<'a> Interior<'a> {
                     let pos = marks.iter().rposition(|m| m.is_box)?;
                     let prev = marks[pos];
                     let next_def: usize = entries[prev.c_lo..=c_hi].iter().map(|r| r.def).sum();
-                    if next_def >= 70 || entries[c_hi].q0 - entries[prev.c_lo].q0 > 500 {
+                    if next_def >= MAX_BOX_DEF || entries[c_hi].q0 - entries[prev.c_lo].q0 > 768 {
                         return None;
                     }
                     marks.truncate(pos);
@@ -2697,11 +2703,22 @@ impl<'a> Interior<'a> {
             }
             let part = self.query.get(begin_q..finish_q)?;
             let bases = self.contig.get(begin_c..finish_c)?;
-            let path = narrow_path(workspace, part, bases, self.config).or_else(|| {
-                (part.len().max(bases.len()) <= 256)
-                    .then(|| affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok())
-                    .flatten()
-            })?;
+            let path = narrow_path(workspace, part, bases, self.config)
+                .or_else(|| {
+                    let max_pen =
+                        (total_def as isize + (bases.len() as isize - part.len() as isize))
+                            .clamp(0, MAX_WFA_PENALTY as isize) as i32;
+                    global_path::<false, true>(wfa, part, bases, self.config, (max_pen, 196_608))
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    (part.len().max(bases.len()) <= 512)
+                        .then(|| {
+                            affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok()
+                        })
+                        .flatten()
+                })?;
             if 2 * part.len() as i32 - path.score != total_def as i32 {
                 return None;
             }
@@ -2740,9 +2757,9 @@ impl<'a> Interior<'a> {
         need_def: usize,
     ) -> Option<(usize, usize, usize, usize)> {
         let edge_q = entries[c_lo].q0;
-        let min_q = floor_q.max(edge_q.saturating_sub(320));
+        let min_q = floor_q.max(edge_q.saturating_sub(512));
         let mut d_between = 0usize;
-        let mut cached_pins = [0usize; 32];
+        let mut cached_pins = [0usize; 48];
         let mut l_idx = c_lo;
         while l_idx > 0 {
             l_idx -= 1;
@@ -2752,7 +2769,7 @@ impl<'a> Interior<'a> {
                     break;
                 }
                 d_between += run.def;
-                if need_def + d_between >= 70 {
+                if need_def + d_between >= MAX_BOX_DEF {
                     return None;
                 }
                 continue;
@@ -2795,7 +2812,7 @@ impl<'a> Interior<'a> {
             cached_pins[slot] = if q_lo == run.q0 {
                 p_first
             } else {
-                self.scan_pins(run.q0, run_end, 16, true)?.0
+                self.scan_pins(run.q0, run_end, 24, true)?.0
             };
         }
         None
@@ -2810,7 +2827,7 @@ impl<'a> Interior<'a> {
         need_def: usize,
     ) -> Option<(usize, usize, usize, usize, usize)> {
         let mut d_between = 0usize;
-        let mut cached_pins = [0usize; 32];
+        let mut cached_pins = [0usize; 48];
         let mut r_idx = c_hi + 1;
         while r_idx < entries.len() {
             let run = entries[r_idx];
@@ -2819,7 +2836,7 @@ impl<'a> Interior<'a> {
             }
             if run.op != EditOperation::Match {
                 d_between += run.def;
-                if need_def + d_between >= 70 {
+                if need_def + d_between >= MAX_BOX_DEF {
                     return None;
                 }
                 r_idx += 1;
@@ -3495,3 +3512,267 @@ fn normalize_local_runs(
 #[cfg(test)]
 #[path = "wfa_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use crate::align::Strand;
+    use crate::align::kernel::AlignmentInput;
+    use crate::test_support::{random_bases, rng, with_substitutions};
+
+    /// Verifies bit-exact parity of `split_alignment` and `align_fast` against DP across 80-100%
+    /// identity, indels, repeats, tie-breaks, and `70..110` deficit boxes.
+    #[test]
+    fn split_parity_spectrum() {
+        let mut random = rng(0x5917_9395);
+        let mut fast = AlignmentWorkspace::default();
+        let mut oracle = AlignmentWorkspace::scalar();
+        let config = AlignmentConfig::default();
+        let mut mid_id_hits = 0usize;
+        let mut deep_box_hits = 0usize;
+
+        for &identity in &[0.80, 0.85, 0.90, 0.93, 0.94, 0.95, 0.97, 0.99, 1.0] {
+            for trial in 0..8usize {
+                let len = if trial < 4 {
+                    900 + trial * 150
+                } else {
+                    2_400 + (trial - 4) * 150
+                };
+                let query = random_bases(&mut random, len);
+                let mut contig = if trial % 4 == 0 && (0.93..=0.955).contains(&identity) {
+                    // Realistic 93-95% identity: isolated SNPs (>=20 bp apart) plus SNP clusters
+                    // with conserved 260-bp flanks (matching conserved + hypervariable gene blocks).
+                    let mut out = query.clone();
+                    let flip = |b: u8| match b {
+                        b'A' => b'C',
+                        b'C' => b'G',
+                        b'G' => b'T',
+                        _ => b'A',
+                    };
+                    if len >= 2_400 {
+                        for c in 0..4usize {
+                            let base = 360 + c * 520;
+                            let per = if identity <= 0.935 { 15 } else { 12 };
+                            for step in 0..per {
+                                let pos = base + step * 3;
+                                out[pos] = flip(out[pos]);
+                            }
+                        }
+                        let mut pos = 56usize;
+                        while pos + 56 < len {
+                            let near_cluster = (0..4usize).any(|c| {
+                                let base = 360 + c * 520;
+                                pos >= base.saturating_sub(260) && pos <= base + 310
+                            });
+                            if !near_cluster {
+                                out[pos] = flip(out[pos]);
+                                pos += 20;
+                            } else {
+                                pos += 20;
+                            }
+                        }
+                    } else {
+                        for pos in (48..len - 48).step_by(20) {
+                            out[pos] = flip(out[pos]);
+                        }
+                        let mid = len / 2;
+                        for step in 0..6usize {
+                            out[mid + step * 3] = flip(out[mid + step * 3]);
+                        }
+                    }
+                    out
+                } else {
+                    with_substitutions(&mut random, &query, identity)
+                };
+                // Inject 1..8 bp indels and homopolymer / dinucleotide tie-break traps.
+                let mut shift = 0isize;
+                if trial % 2 == 1 {
+                    let at = (len / 3).min(600);
+                    let k = 1 + (trial % 7);
+                    contig.splice(at..at, random_bases(&mut random, k));
+                    shift += k as isize;
+                }
+                if trial % 3 == 2 {
+                    let at = ((2 * len / 3).min(1_400) as isize + shift) as usize;
+                    let k = 1 + (trial % 5);
+                    if at + k < contig.len() {
+                        contig.drain(at..at + k);
+                    }
+                }
+                // Build anchor points spaced every 256 bp where exact 15-mers align.
+                let mut points = Vec::new();
+                let mut next = 0usize;
+                for row in (0..len.saturating_sub(15)).step_by(4) {
+                    if row < next {
+                        continue;
+                    }
+                    let lo = row.saturating_sub(24);
+                    let hi = (row + 24).min(contig.len().saturating_sub(15));
+                    if let Some(col) =
+                        (lo..=hi).find(|&c| contig[c..c + 15] == query[row..row + 15])
+                    {
+                        points.push((row, col));
+                        next = row + 256;
+                    }
+                }
+                let (left, right) = if points.len() >= 2 {
+                    (
+                        points[0].0,
+                        len.saturating_sub(points[points.len() - 1].0 + 15),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let probe = WfaProbe {
+                    cap: 512,
+                    left,
+                    right,
+                    anchor: (points.len() >= 2).then_some(points.as_slice()),
+                    guide: &points,
+                };
+                let input = AlignmentInput {
+                    query: &query,
+                    query_offset: 0,
+                    contig: &contig,
+                    contig_offset: 0,
+                };
+                if let Some(split) = fast.split_alignment(&query, &contig, config, probe) {
+                    let exp = oracle.align_raw(&query, &contig, config).unwrap();
+                    assert_eq!(
+                        (
+                            split.score,
+                            split.query_interval,
+                            split.contig_interval,
+                            &split.runs
+                        ),
+                        (
+                            exp.score,
+                            exp.query_interval,
+                            exp.contig_interval,
+                            &exp.runs
+                        ),
+                        "split mismatch at id={identity} trial={trial}"
+                    );
+                    if (0.93..=0.955).contains(&identity) {
+                        mid_id_hits += 1;
+                    }
+                }
+                let got = fast
+                    .align_probed(input, Strand::Forward, config, probe)
+                    .unwrap();
+                let exp = oracle.align(input, Strand::Forward, config).unwrap();
+                assert_eq!(got, exp, "probed mismatch at id={identity} trial={trial}");
+            }
+        }
+        assert!(
+            mid_id_hits > 0,
+            "expected split_alignment to fire at 93-95% identity"
+        );
+
+        // Explicitly exercise boxes with deficit in 70..110 (e.g. 16-bp cluster + 10-bp indel).
+        for case in 0..24usize {
+            let mut query = random_bases(&mut random, 2_400);
+            let mut contig = query.clone();
+            // Plant a 15-bp dense substitution cluster (deficit 75) or 12-bp indel + nearby SNPs.
+            let mid = 1_100usize;
+            if case % 2 == 0 {
+                for off in 0..16 {
+                    contig[mid + off] = match contig[mid + off] {
+                        b'A' => b'C',
+                        b'C' => b'G',
+                        b'G' => b'T',
+                        _ => b'A',
+                    };
+                }
+            } else {
+                // Homopolymer tie-break trap beside a 14-bp insertion (deficit 47) + 6 SNPs (30).
+                query[mid..mid + 12].fill(b'A');
+                contig[mid..mid + 12].fill(b'A');
+                let ins = random_bases(&mut random, 10 + (case % 6));
+                contig.splice(mid + 6..mid + 6, ins);
+                for off in (20..50).step_by(5) {
+                    let p = mid + off + 10 + (case % 6);
+                    contig[p] = if contig[p] == b'T' { b'G' } else { b'T' };
+                }
+            }
+            let shift = contig.len() as isize - query.len() as isize;
+            let points = [
+                (64usize, 64usize),
+                (512, 512),
+                (1_000, 1_000),
+                (1_600, (1_600isize + shift) as usize),
+                (2_300, (2_300isize + shift) as usize),
+            ];
+            let probe = WfaProbe {
+                cap: 512,
+                left: 64,
+                right: 64,
+                anchor: Some(&points),
+                guide: &points,
+            };
+            if let Some(split) = fast.split_alignment(&query, &contig, config, probe) {
+                let exp = oracle.align_raw(&query, &contig, config).unwrap();
+                assert_eq!(
+                    (
+                        split.score,
+                        split.query_interval,
+                        split.contig_interval,
+                        &split.runs
+                    ),
+                    (
+                        exp.score,
+                        exp.query_interval,
+                        exp.contig_interval,
+                        &exp.runs
+                    ),
+                    "deep box mismatch case={case}"
+                );
+                deep_box_hits += 1;
+            }
+        }
+        assert!(
+            deep_box_hits > 0,
+            "expected boxes with 70..110 deficit to certify"
+        );
+
+        // Exercise spacer-bounded 1,200-bp flanks (`left.max(right) <= 2048`).
+        let flank = 1_200usize;
+        let core = random_bases(&mut random, 1_200);
+        let mut query = random_bases(&mut random, flank + core.len() + flank);
+        query[flank - 64..flank].fill(b'N');
+        query[flank..flank + core.len()].copy_from_slice(&core);
+        query[flank + core.len()..flank + core.len() + 64].fill(b'N');
+        let mut contig = random_bases(&mut random, query.len());
+        contig[flank..flank + core.len()].copy_from_slice(&with_substitutions(
+            &mut random,
+            &core,
+            0.96,
+        ));
+        let mut points = Vec::new();
+        for off in (0..core.len() - 15).step_by(256) {
+            if query[flank + off..flank + off + 15] == contig[flank + off..flank + off + 15] {
+                points.push((flank + off, flank + off));
+            }
+        }
+        if points.len() >= 2 {
+            let probe = WfaProbe {
+                cap: 512,
+                left: flank,
+                right: flank,
+                anchor: Some(&points),
+                guide: &points,
+            };
+            let input = AlignmentInput {
+                query: &query,
+                query_offset: 0,
+                contig: &contig,
+                contig_offset: 0,
+            };
+            let got = fast
+                .align_probed(input, Strand::Forward, config, probe)
+                .unwrap();
+            let exp = oracle.align(input, Strand::Forward, config).unwrap();
+            assert_eq!(got, exp);
+        }
+    }
+}
