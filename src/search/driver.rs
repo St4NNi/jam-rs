@@ -1223,11 +1223,6 @@ impl<'a> Searcher<'a> {
             return summary;
         }
         let base = *request;
-        let mut cache = if config.last_stage == SearchStage::Align {
-            AlignStageWorkspace::chain_cache(sketch.candidates.len(), config.align.memory_budget)
-        } else {
-            None
-        };
         // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
         // A shorter query aligns a window about as fast as it is read, so it reuses only by
         // copy keys that local or decoded bytes give.
@@ -1239,6 +1234,17 @@ impl<'a> Searcher<'a> {
         let reuse = match length >= self.reuse_from {
             true => shared.then(|| ExactReuse::for_search(memory)),
             false => (shared && self.selective && has_packs).then(|| ExactReuse::selective(memory)),
+        };
+        // Short queries with active `ExactReuse` cap `ChainAlignCache` at 32 MiB (512 MiB / 16).
+        let cache_memory = if reuse.is_some() && length < self.reuse_from {
+            memory.min(512 << 20)
+        } else {
+            memory
+        };
+        let mut cache = if config.last_stage == SearchStage::Align {
+            AlignStageWorkspace::chain_cache(sketch.candidates.len(), cache_memory)
+        } else {
+            None
         };
         let deferred = Mutex::new(Vec::new());
         let request = &Request {

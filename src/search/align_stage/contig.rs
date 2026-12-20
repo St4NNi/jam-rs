@@ -237,12 +237,12 @@ impl<'a> ContigJob<'a> {
             let known = still_windows(prepared, &spans);
             work.widenings += 1;
             merge_spans(&mut spans);
-            preserved.retain(|entry| spans.contains(&entry.span));
+            preserved.retain(|entry| has_span(&spans, &entry.span));
             step = step.saturating_mul(2);
             let round = self.prepare_until_still(spans, step, workspace, work, known)?;
             (spans, step) = (round.spans, round.step);
             prepared = round.prepared.unwrap_or_default();
-            preserved.retain(|entry| spans.contains(&entry.span));
+            preserved.retain(|entry| has_span(&spans, &entry.span));
         }
     }
 
@@ -324,27 +324,22 @@ impl<'a> ContigJob<'a> {
                 kind: Limit::WindowBases,
             });
         }
-        let held: Vec<Option<RoundWindow>> = (spans.iter())
-            .map(|span| {
-                let at = known.iter().position(|window| window.range() == *span)?;
-                Some(known.swap_remove(at))
-            })
-            .collect();
+        let held = take_matching(spans, &mut known, RoundWindow::range);
         let contig = self.contig as usize;
         let preread = |span: &Range<u64>| {
             self.preread
                 .and_then(|(input, base)| input.bases_of(span, base))
         };
-        let proven = |span: &Range<u64>| {
-            let mut proofs = self.proven.unwrap_or_default().iter();
-            proofs.find_map(|(known, anchors)| (known == span).then_some(*anchors))
-        };
-        let unread = || {
-            spans.iter().zip(&held).filter_map(|(span, kept)| {
-                let known = kept.is_some() || preread(span).is_some() || proven(span).is_some();
-                (!known).then_some(span)
-            })
-        };
+        let proven_counts = match_proven(spans, self.proven.unwrap_or_default());
+        let unread =
+            || {
+                spans.iter().zip(&held).zip(&proven_counts).filter_map(
+                    |((span, kept), &anchors)| {
+                        let known = kept.is_some() || preread(span).is_some() || anchors.is_some();
+                        (!known).then_some(span)
+                    },
+                )
+            };
         if step > config.widening.max(edge_reach(config)) {
             self.packed.will_need(unread().map(|span| (contig, span)));
         }
@@ -364,7 +359,7 @@ impl<'a> ContigJob<'a> {
             }
             self.control.check()?;
             let mut read_work = AlignWork::default();
-            if let Some(anchors) = proven(span) {
+            if let Some(anchors) = proven_counts[at] {
                 let (contig, query) = (self.contig, self.query);
                 let empty = empty_window(
                     packed,
@@ -420,7 +415,7 @@ impl<'a> ContigJob<'a> {
             work.add(&read_work);
             if let Some((reuse, copies)) = cache
                 && let Some(copy_span) = copies[at]
-                && proven(span).is_none()
+                && proven_counts[at].is_none()
                 && empty_cacheable(&window, span, k)
             {
                 reuse.cache_empty(copy_span, read_work.anchors as usize);
@@ -458,13 +453,7 @@ impl<'a> ContigJob<'a> {
         work: &mut AlignWork,
         preserved: &mut Vec<PreservedWindow>,
     ) -> Result<bool, AlignStageError> {
-        let held: Vec<Option<PreservedWindow>> = spans
-            .iter()
-            .map(|span| {
-                let at = preserved.iter().position(|entry| entry.span == *span)?;
-                Some(preserved.swap_remove(at))
-            })
-            .collect();
+        let held = take_matching(spans, preserved, |entry| entry.span.clone());
         preserved.clear();
         let align =
             |((window, span), kept): ((&RoundWindow, &Range<u64>), Option<PreservedWindow>)| {
@@ -641,6 +630,84 @@ fn still_windows(prepared: Vec<RoundWindow>, spans: &[Range<u64>]) -> Vec<RoundW
         .filter(|(window, span)| window.range() == **span)
         .map(|(window, _)| window)
         .collect()
+}
+
+/// Binary-search membership in sorted `spans`.
+fn has_span(spans: &[Range<u64>], needle: &Range<u64>) -> bool {
+    spans
+        .binary_search_by_key(&(needle.start, needle.end), |s| (s.start, s.end))
+        .is_ok()
+}
+
+/// Cursor-merges sorted `items` into `spans` in O(spans + items), preserving unconsumed items.
+fn take_matching<T>(
+    spans: &[Range<u64>],
+    items: &mut Vec<T>,
+    key: impl Fn(&T) -> Range<u64>,
+) -> Vec<Option<T>> {
+    if items.is_empty() {
+        return (0..spans.len()).map(|_| None).collect();
+    }
+    if items.len() > 1
+        && items.windows(2).any(|pair| {
+            let (a, b) = (key(&pair[0]), key(&pair[1]));
+            (a.start, a.end) > (b.start, b.end)
+        })
+    {
+        items.sort_unstable_by_key(|item| {
+            let r = key(item);
+            (r.start, r.end)
+        });
+    }
+    let mut held: Vec<Option<T>> = (0..spans.len()).map(|_| None).collect();
+    let mut rest = Vec::new();
+    let mut at = 0usize;
+    for item in items.drain(..) {
+        let range = key(&item);
+        while at < spans.len() && (spans[at].start, spans[at].end) < (range.start, range.end) {
+            at += 1;
+        }
+        if at < spans.len() && spans[at] == range && held[at].is_none() {
+            held[at] = Some(item);
+            at += 1;
+        } else {
+            rest.push(item);
+        }
+    }
+    *items = rest;
+    held
+}
+
+/// Matches sorted `proofs` against sorted `spans` in O(spans + proofs).
+fn match_proven(spans: &[Range<u64>], proofs: &[(Range<u64>, usize)]) -> Vec<Option<usize>> {
+    let mut out = vec![None; spans.len()];
+    if proofs.is_empty() {
+        return out;
+    }
+    let sorted = proofs
+        .windows(2)
+        .all(|pair| (pair[0].0.start, pair[0].0.end) <= (pair[1].0.start, pair[1].0.end));
+    if sorted {
+        let mut cursor = 0usize;
+        for (slot, span) in out.iter_mut().zip(spans) {
+            while cursor < proofs.len()
+                && (proofs[cursor].0.start, proofs[cursor].0.end) < (span.start, span.end)
+            {
+                cursor += 1;
+            }
+            if cursor < proofs.len() && proofs[cursor].0 == *span {
+                *slot = Some(proofs[cursor].1);
+                cursor += 1;
+            }
+        }
+    } else {
+        for (slot, span) in out.iter_mut().zip(spans) {
+            *slot = proofs
+                .iter()
+                .find_map(|(known, anchors)| (known == span).then_some(*anchors));
+        }
+    }
+    out
 }
 
 impl WindowOutput {

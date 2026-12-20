@@ -125,8 +125,10 @@ impl AlignStageWorkspace {
         let idle = || lock(&slots[worker.unwrap_or(0) % slots.len()]);
         let mut buffers = idle().pop().unwrap_or_else(new_window);
         let result = work(&mut buffers);
+        buffers.alignment.shrink_idle();
+        buffers.windows.trim_bases();
         let mut idle = idle();
-        if idle.len() < 2 {
+        if idle.is_empty() {
             idle.push(buffers);
         }
         result
@@ -1170,8 +1172,38 @@ impl EntryRequest<'_> {
         )
     }
 
-    /// Proves an uncached exact copy `span` empty via hot-tile `TileAnchors` build (once warm)
-    /// or direct oriented 2-bit `Rep(t)` scan (cold / cross-tile), caching proven spans.
+    /// Reference tile range `t0..t1` covered by `span` when empty proofs are enabled.
+    fn tile_range_of(
+        &self,
+        contig: usize,
+        span: CopySpan,
+        tile_width: Option<(u64, u64)>,
+    ) -> Option<(u64, Range<usize>)> {
+        let len = span.end.checked_sub(span.start)?;
+        if window::proofs_disabled()
+            || len < u64::from(self.config.anchors.a)
+            || self.query.table.circular()
+            || self.query.table.is_periodic()
+        {
+            return None;
+        }
+        let width = match tile_width {
+            Some((cluster, width)) if cluster == span.cluster => Some(width),
+            _ => self
+                .packed
+                .rep_tile_width(contig)
+                .and_then(|(cluster, width)| (cluster == span.cluster).then_some(width)),
+        }?;
+        if width == 0 {
+            return None;
+        }
+        let first = (span.start / width) as usize;
+        let last = ((span.end - 1) / width) as usize;
+        Some((width, first..last + 1))
+    }
+
+    /// Proves an uncached exact copy `span` empty via hot-tile `TileAnchors` build (once warm),
+    /// slice-free multi-tile certification, or direct oriented 2-bit `Rep(t)` scan.
     fn prove_uncached_copy(
         &self,
         contig: usize,
@@ -1193,6 +1225,20 @@ impl EntryRequest<'_> {
                 TileProbe::NonEmpty => return None,
                 TileProbe::Missed => {}
             }
+        } else if let Some((_, tiles)) = self.tile_range_of(contig, span, tile_width)
+            && tiles.len() > 1
+            && tiles.len() <= 16
+            && let Some(anchors) = reuse.prove_certified_tiles(
+                span.cluster,
+                tiles,
+                self.query,
+                self.config,
+                span.end - span.start,
+                |t| self.packed.rep_tile_of(contig, t),
+            )
+        {
+            reuse.cache_empty(span, anchors);
+            return Some(anchors);
         }
         let anchors = self.prove_copy_packed(contig, span, tile_width)?;
         reuse.cache_empty(span, anchors);

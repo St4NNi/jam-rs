@@ -425,15 +425,13 @@ fn clustered_proofs_parity() {
         if shard.manifest().entries[entry].cluster.is_none() {
             continue;
         }
-        // Clean copies (both strands) prove every empty window; entry 6 has no query in window 2.
-        let packed = shard.packed(entry as u32).unwrap();
-        let exact =
-            |window: &Range<u64>| packed.exact_key(0, std::slice::from_ref(window)).is_some();
+        // Clean copies (both strands) prove via packed, and changed/N-gapped empty windows prove
+        // via `ascii_empty` before `PreparedWindow` allocation.
         let empty = match input {
             6 => &located.alignment_windows[0].ranges[..],
             _ => &located.alignment_windows[0].ranges[..2],
         };
-        assert_eq!(with.1, empty.iter().filter(|w| exact(w)).count(), "{input}");
+        assert_eq!(with.1, empty.len(), "{input}");
         if input == 6 {
             assert_eq!(with.1, 3, "a reverse copy proves its empty windows too");
         }

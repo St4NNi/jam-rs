@@ -280,7 +280,31 @@ pub(super) fn prepare_window(
             precomputed_anchors,
             work,
             control,
+            true,
         );
+    }
+    if precomputed_anchors.is_none() && !proofs_disabled() {
+        // Read into scratch once and short-circuit empty windows via `ascii_empty` before
+        // allocating a `PreparedWindow` or chaining.
+        let mut scratch = std::mem::take(&mut buffers.bases);
+        scratch.clear();
+        let read_res = packed.read(contig as usize, range.clone(), &mut scratch);
+        if let Err(err) = read_res {
+            buffers.bases = scratch;
+            return Err(err.into());
+        }
+        if let Some(anchors) = prove_bases(&scratch, query, config) {
+            buffers.bases = scratch;
+            buffers.anchors.clear();
+            return Ok(empty_window(
+                packed, contig, range, query, config, anchors, work,
+            ));
+        }
+        let prepared = prepare_preread(
+            range, &scratch, query, config, buffers, None, work, control, false,
+        );
+        buffers.bases = scratch;
+        return prepared;
     }
     let window = read_window(
         packed,
@@ -309,7 +333,18 @@ fn prepare_preread(
     precomputed_anchors: Option<&[Anchor]>,
     work: &mut AlignWork,
     control: SearchControl<'_>,
+    try_prove: bool,
 ) -> Result<RoundWindow, AlignStageError> {
+    if try_prove
+        && precomputed_anchors.is_none()
+        && let Some(anchors) = prove_bases(read, query, config)
+    {
+        buffers.anchors.clear();
+        work.windows += 1;
+        work.bases_read += read.len() as u64;
+        work.anchors += anchors as u64;
+        return Ok(RoundWindow::Empty(range));
+    }
     work.windows += 1;
     work.bases_read += read.len() as u64;
     let stopped = || control.check().is_err();

@@ -217,6 +217,14 @@ impl AlignmentWorkspace {
         self.resident_budget = max_cells.min(MAX_RESIDENT_CELLS);
     }
 
+    /// Releases oversized resident traceback buffers before parking this workspace idle.
+    pub(crate) fn shrink_idle(&mut self) {
+        const MAX_IDLE_CELLS: usize = 4 << 20;
+        if self.compact_cells.capacity() > MAX_IDLE_CELLS {
+            self.compact_cells = Vec::new();
+        }
+    }
+
     /// A workspace that runs the scalar kernels even on hosts with AVX2.
     #[cfg(test)]
     pub(in crate::align) fn scalar() -> Self {
