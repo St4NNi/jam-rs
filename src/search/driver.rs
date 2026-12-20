@@ -5,8 +5,8 @@
 
 use super::align_stage::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, AlignedEntry, EntryRequest,
-    ExactReuse, KeptContigs, Limit, Limited, PreparedQuery, ReuseCounts, align_packed_entry,
-    align_shared_entry,
+    ExactReuse, KeptContigs, Limit, Limited, PreparedQuery, ReuseCounts, align_entry_par,
+    align_packed_entry, align_shared_entry,
 };
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
@@ -1226,9 +1226,15 @@ impl<'a> Searcher<'a> {
         // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
         // A shorter query aligns a window about as fast as it is read, so it reuses only by
         // copy keys that local or decoded bytes give.
-        let shared = config.last_stage == SearchStage::Align
-            && !self.shard.is_remote()
-            && sketch.candidates.len() >= 2;
+        // Mixed metagenome samples rarely share exact contig inputs across queries; skip reuse.
+        let unmixed = sketch
+            .candidates
+            .iter()
+            .filter(|c| !self.shard.is_mixed(c.entry))
+            .take(2)
+            .count()
+            >= 2;
+        let shared = config.last_stage == SearchStage::Align && !self.shard.is_remote() && unmixed;
         let memory = config.align.memory_budget;
         let has_packs = !self.shard.manifest().clusters.is_empty();
         let reuse = match length >= self.reuse_from {
@@ -1945,7 +1951,7 @@ impl<'a> Searcher<'a> {
         })?;
         let started = Instant::now();
         let last = match request.reuse {
-            Some(reuse) => {
+            Some(reuse) if !self.shard.is_mixed(located.entry) => {
                 // Short queries align a busy contig outright instead of deferring whole entries.
                 let bases = self.claims_bases(located.entry, reuse);
                 let defer = request.deferred.is_some() && bases && !reuse.is_selective();
@@ -1959,8 +1965,8 @@ impl<'a> Searcher<'a> {
                     (defer, parallel),
                 )
             }
-            None => self
-                .align(prepared, &packed, &located, request, worker, None)
+            _ => self
+                .align_par(prepared, &packed, &located, request, worker, None, parallel)
                 .map(Some),
         };
         worker.align.seconds += started.elapsed().as_secs_f64();
@@ -1998,10 +2004,24 @@ impl<'a> Searcher<'a> {
         worker: &mut Worker,
         kept: Option<&mut KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
+        self.align_par(prepared, packed, located, request, worker, kept, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn align_par(
+        &self,
+        prepared: &PreparedQuery,
+        packed: &PackedSequence,
+        located: &LocatedEntry,
+        request: &Request<'_>,
+        worker: &mut Worker,
+        kept: Option<&mut KeptContigs>,
+        parallel: bool,
+    ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
         if self.shard.is_remote() {
             hint_alignment(packed, &located.alignment_windows, self.shard.cache_ram());
         }
-        let aligned = align_packed_entry(
+        let aligned = align_entry_par(
             &EntryRequest {
                 packed,
                 query: prepared,
@@ -2013,6 +2033,7 @@ impl<'a> Searcher<'a> {
             },
             kept,
             request.cache,
+            parallel,
         );
         self.conclude(aligned, packed, located, request, worker)
     }

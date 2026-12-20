@@ -264,6 +264,16 @@ pub(super) fn align_packed_entry(
     decide_entry(request, kept, cache, None, Vec::new(), true)
 }
 
+/// As `align_packed_entry`, letting the outer search scheduler gate nested Rayon parallelism.
+pub(super) fn align_entry_par(
+    request: &EntryRequest<'_>,
+    kept: Option<&mut KeptContigs>,
+    cache: Option<&ChainAlignCache>,
+    parallel: bool,
+) -> Result<AlignedEntry, AlignStageError> {
+    decide_entry(request, kept, cache, None, Vec::new(), parallel)
+}
+
 /// As `align_packed_entry`, where a contig whose complete input another contig of the search
 /// already aligned takes that result. `None` with `defer` while another worker aligns an equal
 /// contig: the entry aligns again later. Without `bases`, contigs claim by copy keys alone.
