@@ -720,9 +720,12 @@ fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
 /// left out, so a test damages the directory and the body consistently.
 fn rewrite(bytes: &[u8], edit: impl FnOnce(&mut Directory), cut: Range<u64>) -> Vec<u8> {
     let recode = |encoded: &mut Vec<u8>| {
-        let mut directory: Directory = postcard::from_bytes(encoded).unwrap();
+        assert_eq!(encoded[0], HEAD_CONTIGS);
+        let mut directory: Directory = postcard::from_bytes(&encoded[1..]).unwrap();
         edit(&mut directory);
-        *encoded = postcard::to_allocvec(&directory).unwrap();
+        encoded.clear();
+        encoded.push(HEAD_CONTIGS);
+        postcard::to_io(&directory, encoded).unwrap();
     };
     rewrite_block(bytes, recode, cut)
 }
@@ -900,7 +903,7 @@ fn structure_damage_refused() {
     // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
     let tile = cluster.rep_at.get(1);
     assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
-    let literal = cluster.literals.tile_range(0);
+    let literal = cluster.lit_tiles.get(0);
     let empty = |d: &mut Directory| d.literal_tiles[0] = 0;
     assert!(open(rewrite(&bytes, empty, literal)).is_err());
     // A corrupt shared Markov model is refused on open.
@@ -1908,7 +1911,7 @@ impl Anatomy {
         let cluster = ClusterSequence::open(Arc::new(bytes.to_vec())).unwrap();
         let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
         let raw = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
-        let directory: Directory = postcard::from_bytes(&raw).unwrap();
+        let directory: Directory = postcard::from_bytes(&raw[1..]).unwrap();
         self.files += 1;
         self.bytes += bytes.len() as u64;
         self.padding += (bytes.len() as u64).next_multiple_of(4_096) - bytes.len() as u64;
@@ -1993,10 +1996,10 @@ impl Anatomy {
                 }
             }
         }
-        self.literal_tiles += cluster.literals.tiles.len() as u64;
-        self.literal_bytes += (0..cluster.literals.tiles.len())
+        self.literal_tiles += cluster.lit_tiles.len() as u64;
+        self.literal_bytes += (0..cluster.lit_tiles.len())
             .map(|t| {
-                let r = cluster.literals.tile_range(t);
+                let r = cluster.lit_tiles.get(t);
                 r.end - r.start
             })
             .sum::<u64>();
@@ -3079,7 +3082,7 @@ fn compact_tables_fallback() {
         }
         put(&mut raw, 1); // last span anchored at entry end
         let mut values = Values(&raw);
-        let mut table = LiteralTable::decode(&mut values, &lens).unwrap();
+        let table = LiteralTable::decode(&mut values, &lens).unwrap();
         assert!(values.0.is_empty());
         let expected_small = extra == 0;
         assert_eq!(
@@ -3094,8 +3097,8 @@ fn compact_tables_fallback() {
         let last = table.spans_of(1).at(39);
         assert_eq!(last.0 + last.1, extra + 10_000);
         let mut at = 2_000u64;
-        table.place_tiles(&[500], 4_096, &mut at).unwrap();
-        assert_eq!(table.tile_range(0), 2_000..2_500);
+        let lit_tiles = TileRanges::from_sizes(&[500], &mut at).unwrap();
+        assert_eq!(lit_tiles.get(0), 2_000..2_500);
     }
 }
 
