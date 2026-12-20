@@ -842,7 +842,7 @@ impl Seeder {
         low.passing = false;
         if kmers < w {
             scan.fill(run, use_avx2);
-            self.low_kmers(scan, kmers, offset, low);
+            self.low_kmers(scan, kmers, offset, low, use_avx2);
             self.short_run(scan, kmers, offset, emit);
         } else {
             let windows = kmers + 1 - w;
@@ -854,7 +854,7 @@ impl Seeder {
                     true => kmers - first,
                     false => count,
                 };
-                self.low_kmers(scan, block_kmers, offset + first, low);
+                self.low_kmers(scan, block_kmers, offset + first, low, use_avx2);
                 scan.window_keys(count, use_avx2);
                 for at in 0..count {
                     let Some(best) = scan.window_kmer(at) else {
@@ -920,35 +920,51 @@ impl Seeder {
 
     /// Record entropy passes and feed the first `kmers` to the low-complexity scanner.
     /// When anchor == k, low-complexity k-mers take `LOW_ORDER` so they yield in mixed windows.
-    fn low_kmers(&self, scan: &mut BlockScan, kmers: usize, offset: usize, low: &mut LowRuns) {
+    fn low_kmers(
+        &self,
+        scan: &mut BlockScan,
+        kmers: usize,
+        offset: usize,
+        low: &mut LowRuns,
+        use_avx2: simd::Avx2Flag,
+    ) {
         let k = scan.k;
         let delta = |code: u8| COUNT_DELTA[usize::from(code & 3)];
         let codes = &scan.codes;
         scan.all_pass = true;
         if self.safe_max < self.scheme.k {
-            // Each byte holds at most 32. Adding the bias sets its high bit exactly above
-            // the safe count and cannot carry into the next byte.
-            let bias = 0x0101_0101 * u32::from(127 - self.safe_max);
-            let mut counts: u32 = codes[..k - 1].iter().map(|&code| delta(code)).sum();
-            for (at, (&incoming, &outgoing)) in codes[k - 1..].iter().zip(codes).enumerate() {
-                counts += delta(incoming);
-                let pass = (counts + bias) & 0x8080_8080 == 0
-                    || self.passes_counts(
-                        (counts & 255) as usize,
-                        ((counts >> 8) & 255) as usize,
-                        ((counts >> 16) & 255) as usize,
-                    );
-                counts -= delta(outgoing);
-                if scan.all_pass {
-                    if pass {
-                        continue;
+            let done = simd::safe_kmer_prefix(codes, k, self.safe_max, use_avx2);
+            if done < codes.len() + 1 - k {
+                // Each byte holds at most 32. Adding the bias sets its high bit exactly above
+                // the safe count and cannot carry into the next byte.
+                let bias = 0x0101_0101 * u32::from(127 - self.safe_max);
+                let mut counts: u32 = codes[done..done + k - 1]
+                    .iter()
+                    .map(|&code| delta(code))
+                    .sum();
+                for (step, (&incoming, &outgoing)) in
+                    codes[done + k - 1..].iter().zip(&codes[done..]).enumerate()
+                {
+                    let at = done + step;
+                    counts += delta(incoming);
+                    let pass = (counts + bias) & 0x8080_8080 == 0
+                        || self.passes_counts(
+                            (counts & 255) as usize,
+                            ((counts >> 8) & 255) as usize,
+                            ((counts >> 16) & 255) as usize,
+                        );
+                    counts -= delta(outgoing);
+                    if scan.all_pass {
+                        if pass {
+                            continue;
+                        }
+                        scan.all_pass = false;
+                        scan.passes.clear();
+                        scan.passes.reserve(codes.len() + 1 - k);
+                        scan.passes.resize(at, true);
                     }
-                    scan.all_pass = false;
-                    scan.passes.clear();
-                    scan.passes.reserve(codes.len() + 1 - k);
-                    scan.passes.resize(at, true);
+                    scan.passes.push(pass);
                 }
-                scan.passes.push(pass);
             }
         }
         if scan.all_pass {
