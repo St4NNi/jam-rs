@@ -353,44 +353,56 @@ fn pack_quads(codes: &[u8], quads: &mut [u8]) {
     }
 }
 
-/// Returns the number of leading k-mers in `codes` (values in `0..=3`) whose maximum base count
-/// is at most `safe_max`, scanning 32 windows at a time with AVX2 when available.
-pub(super) fn safe_kmer_prefix(codes: &[u8], k: usize, safe_max: u8, use_avx2: Avx2Flag) -> usize {
+/// Returns the number of leading k-mers in `codes` (values in `0..=3`) that pass the entropy
+/// bitset `passes` (indexed by `(a * (k + 1) + c) * (k + 1) + g`), scanning 32 windows at a time.
+pub(super) fn safe_kmer_prefix(
+    codes: &[u8],
+    k: usize,
+    safe_max: u8,
+    passes: &[u64],
+    use_avx2: Avx2Flag,
+) -> usize {
     #[cfg(target_arch = "x86_64")]
     if use_avx2.0 && k > 0 && k <= 63 && safe_max < 127 && codes.len() >= k + 32 {
         // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`.
-        return unsafe { safe_prefix_avx2(codes, k, safe_max) };
+        return unsafe { safe_prefix_avx2(codes, k, safe_max, passes) };
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_avx2.0;
+    let _ = (use_avx2.0, passes);
     0
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn safe_prefix_avx2(codes: &[u8], k: usize, safe_max: u8) -> usize {
+unsafe fn safe_prefix_avx2(codes: &[u8], k: usize, safe_max: u8, passes: &[u64]) -> usize {
     use std::arch::x86_64::*;
 
+    let side = k + 1;
+    let passes_at = |a: usize, c: usize, g: usize| -> bool {
+        let idx = (a * side + c) * side + g;
+        (passes[idx >> 6] >> (idx & 63)) & 1 != 0
+    };
     let mut counts = [0i8; 4];
     for &code in &codes[..k] {
         counts[usize::from(code & 3)] += 1;
     }
     let limit = safe_max as i8;
-    if counts.iter().any(|&c| c > limit) {
+    if counts.iter().any(|&c| c > limit)
+        && !passes_at(counts[0] as usize, counts[1] as usize, counts[2] as usize)
+    {
         return 0;
     }
-    let (mut p0, mut p1, mut p2, mut p3) = (
+    let (mut p0, mut p1, mut p2) = (
         _mm256_set1_epi8(counts[0]),
         _mm256_set1_epi8(counts[1]),
         _mm256_set1_epi8(counts[2]),
-        _mm256_set1_epi8(counts[3]),
     );
-    let (v0, v1, v2, v3) = (
+    let (v0, v1, v2) = (
         _mm256_set1_epi8(0),
         _mm256_set1_epi8(1),
         _mm256_set1_epi8(2),
-        _mm256_set1_epi8(3),
     );
+    let vk = _mm256_set1_epi8(k as i8);
     let shuf15 = _mm256_set1_epi8(15);
     let safe = _mm256_set1_epi8(limit);
     let ptr = codes.as_ptr();
@@ -422,12 +434,30 @@ unsafe fn safe_prefix_avx2(codes: &[u8], k: usize, safe_max: u8) -> usize {
         let (c0, n0) = step(p0, v0);
         let (c1, n1) = step(p1, v1);
         let (c2, n2) = step(p2, v2);
-        let (c3, n3) = step(p3, v3);
+        let c3 = _mm256_sub_epi8(vk, _mm256_add_epi8(_mm256_add_epi8(c0, c1), c2));
         let mx = _mm256_max_epi8(_mm256_max_epi8(c0, c1), _mm256_max_epi8(c2, c3));
-        if _mm256_movemask_epi8(_mm256_cmpgt_epi8(mx, safe)) != 0 {
-            return at;
+        let mut mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(mx, safe)) as u32;
+        if mask != 0 {
+            let (mut a0, mut a1, mut a2) = ([0u8; 32], [0u8; 32], [0u8; 32]);
+            // SAFETY: stack arrays are 32 bytes each.
+            unsafe {
+                _mm256_storeu_si256(a0.as_mut_ptr().cast(), c0);
+                _mm256_storeu_si256(a1.as_mut_ptr().cast(), c1);
+                _mm256_storeu_si256(a2.as_mut_ptr().cast(), c2);
+            }
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if !passes_at(
+                    usize::from(a0[lane]),
+                    usize::from(a1[lane]),
+                    usize::from(a2[lane]),
+                ) {
+                    return at + lane;
+                }
+            }
         }
-        (p0, p1, p2, p3) = (n0, n1, n2, n3);
+        (p0, p1, p2) = (n0, n1, n2);
         at += 32;
     }
     at
@@ -444,145 +474,21 @@ pub(super) fn sliding_least_from<'a>(
     if width == 1 {
         return ranks;
     }
-    if width >= 8 && ranks.len() >= width {
-        sides.clear();
-        sides.extend_from_slice(ranks);
-        van_herk_least(sides, width, spare, use_avx2);
-        return sides;
-    }
     sides.resize(ranks.len() - 1, 0);
     least_pass_with(sides, ranks, 1, use_avx2);
     least_remaining(sides, width, spare, use_avx2, 2);
     sides
 }
 
-/// Replaces `values` by the least of each run of `width` (at least 1) values; `spare` is scratch.
+/// Replaces `values` by the least of each run of `width` (at least 1) values, by doubling the
+/// runs and joining two overlapping ones; `spare` is scratch.
 pub(super) fn sliding_least<T: Copy + Ord + Default>(
     values: &mut Vec<T>,
     width: usize,
     spare: &mut Vec<T>,
     use_avx2: Avx2Flag,
 ) {
-    if width >= 8 && values.len() >= width {
-        van_herk_least(values, width, spare, use_avx2);
-        return;
-    }
     least_remaining(values, width, spare, use_avx2, 1);
-}
-
-/// Exact Van Herk / Gil-Werman sliding minimum in two 4-block-parallel scans plus one combine.
-fn van_herk_least<T: Copy + Ord + Default>(
-    values: &mut Vec<T>,
-    width: usize,
-    spare: &mut Vec<T>,
-    use_avx2: Avx2Flag,
-) {
-    let len = values.len();
-    let out_len = len + 1 - width;
-    let full = len / width;
-    spare.resize(len, T::default());
-    let mut b = 0usize;
-    while b + 4 <= full {
-        let (o0, o1, o2, o3) = (b * width, (b + 1) * width, (b + 2) * width, (b + 3) * width);
-        let (v0, v1, v2, v3) = (
-            &values[o0..o0 + width],
-            &values[o1..o1 + width],
-            &values[o2..o2 + width],
-            &values[o3..o3 + width],
-        );
-        let (s0, rest) = spare[o0..o3 + width].split_at_mut(width);
-        let (s1, rest) = rest.split_at_mut(width);
-        let (s2, s3) = rest.split_at_mut(width);
-        let (mut m0, mut m1, mut m2, mut m3) = (v0[0], v1[0], v2[0], v3[0]);
-        (s0[0], s1[0], s2[0], s3[0]) = (m0, m1, m2, m3);
-        for j in 1..width {
-            m0 = m0.min(v0[j]);
-            m1 = m1.min(v1[j]);
-            m2 = m2.min(v2[j]);
-            m3 = m3.min(v3[j]);
-            (s0[j], s1[j], s2[j], s3[j]) = (m0, m1, m2, m3);
-        }
-        b += 4;
-    }
-    while b < full {
-        let off = b * width;
-        let v = &values[off..off + width];
-        let s = &mut spare[off..off + width];
-        let mut m = v[0];
-        s[0] = m;
-        for j in 1..width {
-            m = m.min(v[j]);
-            s[j] = m;
-        }
-        b += 1;
-    }
-    let tail = full * width;
-    if tail < len {
-        let mut m = values[tail];
-        spare[tail] = m;
-        for j in tail + 1..len {
-            m = m.min(values[j]);
-            spare[j] = m;
-        }
-    }
-    let mut b = 0usize;
-    while b + 4 <= full {
-        let (o0, o3) = (b * width, (b + 3) * width);
-        let (v0, rest) = values[o0..o3 + width].split_at_mut(width);
-        let (v1, rest) = rest.split_at_mut(width);
-        let (v2, v3) = rest.split_at_mut(width);
-        let (mut m0, mut m1, mut m2, mut m3) =
-            (v0[width - 1], v1[width - 1], v2[width - 1], v3[width - 1]);
-        for j in (0..width - 1).rev() {
-            m0 = m0.min(v0[j]);
-            m1 = m1.min(v1[j]);
-            m2 = m2.min(v2[j]);
-            m3 = m3.min(v3[j]);
-            (v0[j], v1[j], v2[j], v3[j]) = (m0, m1, m2, m3);
-        }
-        b += 4;
-    }
-    while b < full {
-        let off = b * width;
-        let v = &mut values[off..off + width];
-        let mut m = v[width - 1];
-        for j in (0..width - 1).rev() {
-            m = m.min(v[j]);
-            v[j] = m;
-        }
-        b += 1;
-    }
-    least_combine_with(
-        &mut values[..out_len],
-        &spare[width - 1..width - 1 + out_len],
-        use_avx2,
-    );
-    values.truncate(out_len);
-}
-
-#[inline]
-fn least_combine_with<T: Copy + Ord>(out: &mut [T], rhs: &[T], use_avx2: Avx2Flag) {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2.0 {
-        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`.
-        return unsafe { least_combine_avx2(out, rhs) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_avx2.0;
-    least_combine(out, rhs);
-}
-
-#[inline(always)]
-fn least_combine<T: Copy + Ord>(out: &mut [T], rhs: &[T]) {
-    for (a, &b) in out.iter_mut().zip(rhs) {
-        *a = (*a).min(b);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn least_combine_avx2<T: Copy + Ord>(out: &mut [T], rhs: &[T]) {
-    least_combine(out, rhs);
 }
 
 fn least_remaining<T: Copy + Ord + Default>(
@@ -1246,41 +1152,66 @@ mod tests {
     fn safe_prefix_matches_scalar() {
         let mut draws = rng(0x5a5a);
         for &k in &[15usize, 21, 25, 31] {
-            for &safe_max in &[8u8, 12, 14, 18] {
-                for &len in &[k, k + 1, k + 31, k + 32, k + 33, k + 100, k + 260] {
-                    let mut codes: Vec<u8> =
-                        (0..len).map(|_| draws.random_range(0u8..4u8)).collect();
-                    for mode in 0..3 {
-                        if mode == 1 {
-                            let start = (len / 2).min(len.saturating_sub(k));
-                            for b in &mut codes[start..len.min(start + k)] {
-                                *b = 2;
+            let side = k + 1;
+            for &min_entropy in &[1.0f64, 1.4] {
+                let mut passes = vec![0u64; (side * side * side).div_ceil(64)];
+                let mut true_safe = k as u8;
+                for a in 0..=k {
+                    for c in 0..=k - a {
+                        for g in 0..=k - a - c {
+                            let t = k - a - c - g;
+                            if crate::seeds::shannon_entropy([a, c, g, t], k) >= min_entropy {
+                                let idx = (a * side + c) * side + g;
+                                passes[idx >> 6] |= 1u64 << (idx & 63);
+                            } else {
+                                let largest = a.max(c).max(g).max(t);
+                                true_safe = true_safe.min(largest as u8 - 1);
                             }
-                        } else if mode == 2 {
-                            codes[..k].fill(3);
                         }
-                        let prefix = safe_kmer_prefix(&codes, k, safe_max, has_avx2());
-                        let total = len + 1 - k;
-                        assert!(prefix <= total);
-                        for at in 0..prefix {
-                            let mut counts = [0u8; 4];
-                            for &b in &codes[at..at + k] {
-                                counts[usize::from(b)] += 1;
+                    }
+                }
+                let passes_at = |a: usize, c: usize, g: usize| {
+                    let idx = (a * side + c) * side + g;
+                    (passes[idx >> 6] >> (idx & 63)) & 1 != 0
+                };
+                for &safe_max in &[true_safe, true_safe.saturating_sub(2), 0] {
+                    for &len in &[k, k + 1, k + 31, k + 32, k + 33, k + 100, k + 260] {
+                        let mut codes: Vec<u8> =
+                            (0..len).map(|_| draws.random_range(0u8..4u8)).collect();
+                        for mode in 0..3 {
+                            if mode == 1 {
+                                let start = (len / 2).min(len.saturating_sub(k));
+                                for b in &mut codes[start..len.min(start + k)] {
+                                    *b = 2;
+                                }
+                            } else if mode == 2 {
+                                codes[..k].fill(3);
                             }
-                            assert!(
-                                counts.iter().all(|&c| c <= safe_max),
-                                "k={k} safe={safe_max} len={len} mode={mode} at={at}"
-                            );
-                        }
-                        let first_bad = (0..total).position(|at| {
-                            let mut counts = [0u8; 4];
-                            for &b in &codes[at..at + k] {
-                                counts[usize::from(b)] += 1;
+                            let prefix = safe_kmer_prefix(&codes, k, safe_max, &passes, has_avx2());
+                            let total = len + 1 - k;
+                            assert!(prefix <= total);
+                            for at in 0..prefix {
+                                let mut counts = [0usize; 4];
+                                for &b in &codes[at..at + k] {
+                                    counts[usize::from(b)] += 1;
+                                }
+                                assert!(
+                                    passes_at(counts[0], counts[1], counts[2]),
+                                    "k={k} e={min_entropy} safe={safe_max} len={len} mode={mode} at={at}"
+                                );
                             }
-                            counts.iter().any(|&c| c > safe_max)
-                        });
-                        if let Some(bad) = first_bad {
-                            assert!(prefix <= bad);
+                            let first_bad = (0..total).position(|at| {
+                                let mut counts = [0usize; 4];
+                                for &b in &codes[at..at + k] {
+                                    counts[usize::from(b)] += 1;
+                                }
+                                !passes_at(counts[0], counts[1], counts[2])
+                            });
+                            if let Some(bad) = first_bad {
+                                assert!(prefix <= bad);
+                            } else if has_avx2().0 && len >= k + 32 {
+                                assert!(prefix + 31 >= total);
+                            }
                         }
                     }
                 }

@@ -933,7 +933,7 @@ impl Seeder {
         let codes = &scan.codes;
         scan.all_pass = true;
         if self.safe_max < self.scheme.k {
-            let done = simd::safe_kmer_prefix(codes, k, self.safe_max, use_avx2);
+            let done = simd::safe_kmer_prefix(codes, k, self.safe_max, &self.passes, use_avx2);
             if done < codes.len() + 1 - k {
                 // Each byte holds at most 32. Adding the bias sets its high bit exactly above
                 // the safe count and cannot carry into the next byte.
