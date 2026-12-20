@@ -3299,6 +3299,148 @@ impl ClusterSequence {
         self.lend_span(span, visit)
     }
 
+    /// Lends clean 2-bit bases `range` of `slot` to `visit` directly from mapped raw or cached
+    /// literal tiles when one literal span holds all of `range` across at most `LEND_TILES` tiles.
+    pub(crate) fn lend_literal<T>(
+        &self,
+        slot: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Result<Option<T>, IndexError> {
+        if slot == 0 || slot >= self.entry_count || range.is_empty() {
+            return Ok(None);
+        }
+        let page = self.page_for(slot, self.local)?;
+        if matches!(self.dir, ClusterDir::Slots(_)) && page.is_none() {
+            return Ok(None);
+        }
+        let bases = self.slot_bases(slot, page.as_deref())?;
+        if range.end > bases {
+            return Ok(None);
+        }
+        let (_, literals, local) = self.member_tables(slot, page.as_deref())?;
+        let spans = literals.spans_of(local);
+        let at = spans.first_after(range.start);
+        let Some((start, length)) = spans.get(at) else {
+            return Ok(None);
+        };
+        if start > range.start || range.end > start + length {
+            return Ok(None);
+        }
+        let pool_start = literals.pool_start(local, at) + (range.start - start);
+        let pool_end = pool_start + (range.end - range.start);
+        if pool_end > self.lit_total {
+            return Err(layout_wrong());
+        }
+        let first_tile = (pool_start / self.tile) as usize;
+        let last_tile = ((pool_end - 1) / self.tile) as usize;
+        let count = last_tile - first_tile + 1;
+        if count > LEND_TILES || last_tile >= self.lit_tiles.len() {
+            return Ok(None);
+        }
+        let first = (pool_start - first_tile as u64 * self.tile) as usize;
+        let len = (range.end - range.start) as usize;
+        let mut visit = Some(visit);
+        if count == 1 {
+            let mut out = None;
+            let lent = self.with_raw_lit(first_tile, |payload| {
+                let view = CleanPackedView {
+                    first_base_offset: first,
+                    len,
+                    chunks: &[payload],
+                };
+                out = visit.take().map(|f| f(view));
+            })?;
+            if lent {
+                return Ok(out);
+            }
+            let Some(Decoded::Tile(tile)) =
+                self.decoded.get_block(self.id, Block::Literal(first_tile))
+            else {
+                return Ok(None);
+            };
+            if (first + len).div_ceil(4) > tile.len() {
+                return Err(layout_wrong());
+            }
+            return Ok(visit.take().map(|f| {
+                f(CleanPackedView {
+                    first_base_offset: first,
+                    len,
+                    chunks: &[&tile[..]],
+                })
+            }));
+        }
+        let span_start = self.lit_tiles.get(first_tile).start;
+        let span_end = self.lit_tiles.get(last_tile).end;
+        let mut lend_multi = |mapped: Option<&[u8]>| -> Result<Option<T>, IndexError> {
+            let mut raw_spans: [Option<Range<usize>>; LEND_TILES] = Default::default();
+            let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+            for i in 0..count {
+                let t = first_tile + i;
+                if let Some(buf) = mapped {
+                    let r = self.lit_tiles.get(t);
+                    let tile_bases =
+                        (self.lit_total - t as u64 * self.tile).min(self.tile) as usize;
+                    if r.end - r.start == tile_bases.div_ceil(4) as u64 + 5 {
+                        let rel_start = (r.start - span_start) as usize;
+                        let rel_end = (r.end - span_start) as usize;
+                        let verified = is_verified(&self.verified_lit, t);
+                        if let Some(payload) =
+                            raw_tile_payload(&buf[rel_start..rel_end], tile_bases, verified)?
+                        {
+                            if !verified {
+                                mark_verified(&self.verified_lit, t);
+                            }
+                            raw_spans[i] = Some(rel_start..rel_start + payload.len());
+                            continue;
+                        }
+                    }
+                }
+                let Some(Decoded::Tile(tile)) = self.decoded.get_block(self.id, Block::Literal(t))
+                else {
+                    return Ok(None);
+                };
+                held[i] = Some(tile);
+            }
+            let tile_bytes = (self.tile / 4) as usize;
+            let mut chunks: [&[u8]; LEND_TILES] = [&[]; LEND_TILES];
+            for i in 0..count {
+                chunks[i] = match (&raw_spans[i], &held[i]) {
+                    (Some(r), _) => &mapped.ok_or_else(layout_wrong)?[r.clone()],
+                    (_, Some(tile)) => &tile[..],
+                    _ => return Ok(None),
+                };
+                if i + 1 < count && chunks[i].len() != tile_bytes {
+                    return Err(layout_wrong());
+                }
+            }
+            let last_end = (pool_end - last_tile as u64 * self.tile) as usize;
+            if last_end.div_ceil(4) > chunks[count - 1].len() {
+                return Err(layout_wrong());
+            }
+            Ok(visit.take().map(|f| {
+                f(CleanPackedView {
+                    first_base_offset: first,
+                    len,
+                    chunks: &chunks[..count],
+                })
+            }))
+        };
+        if self.local && span_end >= span_start && use_mmap(self.source.as_ref()) {
+            let mut mapped_out = None;
+            if self
+                .source
+                .with_mapped(span_start, span_end - span_start, &mut |buf| {
+                    mapped_out = Some(lend_multi(Some(buf)));
+                })
+                && let Some(res) = mapped_out
+            {
+                return res;
+            }
+        }
+        lend_multi(None)
+    }
+
     /// Lends reference `span` (up to `LEND_TILES` contiguous tiles) from local raw mmap or
     /// already-decoded cache to `visit(view, reverse)` without allocating or caching raw tiles.
     pub(crate) fn lend_span<T>(

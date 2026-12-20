@@ -492,7 +492,7 @@ fn prove_packed_view(
 }
 
 /// Outcome of probing a window's clean packed 2-bit view without a second storage read.
-enum PackedProbe {
+pub(super) enum PackedProbe {
     Empty(usize),
     Unpacked,
     Missed,
@@ -598,11 +598,19 @@ fn probe_packed(
     };
     let (contig, range) = (contig as usize, range.clone());
     let outcome = match copied {
-        true => packed
-            .visit_copied_oriented(contig, range, |v, reverse| {
+        true => {
+            let hit = packed.visit_copied_oriented(contig, range.clone(), |v, reverse| {
                 inspect(v.chunks, v.first_base_offset, v.len, reverse)
-            })
-            .unwrap_or(PackedProbe::Missed),
+            });
+            match hit {
+                Some(res) => res,
+                None => packed
+                    .visit_literal(contig, range, |v| {
+                        inspect(v.chunks, v.first_base_offset, v.len, false)
+                    })
+                    .unwrap_or(PackedProbe::Missed),
+            }
+        }
         false => packed
             .visit_clean_packed(contig, range, |v| {
                 inspect(v.chunks, v.first_base_offset, v.len, false)
@@ -614,6 +622,41 @@ fn probe_packed(
         gate.record(matches!(outcome, PackedProbe::Empty(_)));
     }
     Ok(outcome)
+}
+
+/// Probes clean 2-bit literal tiles of a cluster or slot-pack window without decoding slices or
+/// unpacking ASCII; unpacks directly into `out` when non-empty.
+pub(super) fn probe_literal(
+    packed: &PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    mut out: Option<&mut Vec<u8>>,
+) -> PackedProbe {
+    if proofs_disabled() {
+        return PackedProbe::Missed;
+    }
+    let expected_len = range.end - range.start;
+    if expected_len < u64::from(config.anchors.a) {
+        return PackedProbe::Missed;
+    }
+    packed
+        .visit_literal(contig as usize, range.clone(), |v| {
+            if let Some(anchors) =
+                prove_packed_view(v.chunks, v.first_base_offset, v.len, false, query, config)
+            {
+                return PackedProbe::Empty(anchors);
+            }
+            if let Some(buf) = out.as_deref_mut()
+                && v.len as u64 == expected_len
+            {
+                decode_packed_view(v.chunks, v.first_base_offset, v.len, false, buf);
+                return PackedProbe::Unpacked;
+            }
+            PackedProbe::Missed
+        })
+        .unwrap_or(PackedProbe::Missed)
 }
 
 /// Reads a window proven empty as before the proof and checks that it has no chain and no walk,

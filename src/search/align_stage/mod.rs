@@ -1571,12 +1571,35 @@ impl EntryRequest<'_> {
         let base = range.start;
         let run = |buffers: &mut window::WindowBuffers| {
             let scratch = &mut buffers.bases;
-            let result = match self.packed.read(contig as usize, range.clone(), scratch) {
-                Ok(()) => match window::prove_bases(scratch, self.query, self.config) {
-                    Some(anchors) => Ok(Err(anchors)),
-                    None => Ok(Ok(scratch.to_vec())),
-                },
-                Err(_) => Err(()),
+            let result = if mark_noncopy {
+                match window::probe_literal(
+                    self.packed,
+                    contig,
+                    range,
+                    self.query,
+                    self.config,
+                    Some(scratch),
+                ) {
+                    window::PackedProbe::Empty(anchors) => Ok(Err(anchors)),
+                    window::PackedProbe::Unpacked => Ok(Ok(scratch.to_vec())),
+                    window::PackedProbe::Missed => {
+                        match self.packed.read(contig as usize, range.clone(), scratch) {
+                            Ok(()) => match window::prove_bases(scratch, self.query, self.config) {
+                                Some(anchors) => Ok(Err(anchors)),
+                                None => Ok(Ok(scratch.to_vec())),
+                            },
+                            Err(_) => Err(()),
+                        }
+                    }
+                }
+            } else {
+                match self.packed.read(contig as usize, range.clone(), scratch) {
+                    Ok(()) => match window::prove_bases(scratch, self.query, self.config) {
+                        Some(anchors) => Ok(Err(anchors)),
+                        None => Ok(Ok(scratch.to_vec())),
+                    },
+                    Err(_) => Err(()),
+                }
             };
             buffers.trim_bases();
             result

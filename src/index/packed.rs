@@ -2737,6 +2737,35 @@ impl PackedSequence {
         pack.lend_copy_oriented(slot, range, None, visit).ok()?
     }
 
+    /// Lends clean 2-bit bases `range` (contig coordinates) of a pure-literal cluster or slot-pack
+    /// window directly from mapped raw or cached literal tiles; `None` if ambiguous or unavailable.
+    pub(crate) fn visit_literal<T>(
+        &self,
+        contig: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Option<T> {
+        let bounds = self.contig_range(contig).ok()?;
+        if range.is_empty() || range.end > bounds.end - bounds.start {
+            return None;
+        }
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        if self.table.runs_in(absolute.clone()).next().is_some() {
+            return None;
+        }
+        if let Some(member) = &self.cluster {
+            return member
+                .cluster
+                .lend_literal(member.local, absolute, visit)
+                .ok()?;
+        }
+        let (pack, slot) = self
+            .mixed
+            .as_ref()?
+            .open_slot(contig, bounds.end - bounds.start)?;
+        pack.lend_literal(slot, range, visit).ok()?
+    }
+
     /// Lends an already-resolved reference `range` (with strand `reverse`) of `cluster` from
     /// local raw mmap or decoded cache without re-checking slices or allocating; `None` if not
     /// raw/cached or if `cluster` mismatches.
