@@ -7164,6 +7164,7 @@ struct Reference {
     /// With repeat rescue, the first `MAX_COPIES` positions and strands of each repeated seed.
     copies: Option<FastMap<u64, Vec<(u32, bool)>>>,
     k: u64,
+    cut: u64,
     offset: u64,
 }
 
@@ -7171,7 +7172,134 @@ struct Reference {
 /// reference positions fit 32 bits.
 const REPEATED: u32 = u32::MAX;
 
+/// FracMinHash threshold for internal delta anchors, scaled solely from the seeder window so
+/// toggling `repeat_rescue` keeps identical anchors when no repeats are rescued.
+fn delta_cut(seeder: &Seeder, form: Form) -> u64 {
+    let w = u64::from(seeder.scheme().w);
+    let div = if form == Form::Slots || w <= 16 {
+        w.saturating_mul(2).clamp(2, 16)
+    } else {
+        (w / 2).clamp(8, 32)
+    };
+    u64::MAX / div
+}
+
+#[inline(always)]
+fn mix_delta(mut v: u64) -> u64 {
+    v ^= v >> 21;
+    v = v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    v ^ (v >> 31)
+}
+
+#[inline(always)]
+fn delta_low_complexity(canon: u64, hom_mask: u64, di_mask: u64) -> bool {
+    ((canon ^ (canon >> 2)) & hom_mask) == 0 || ((canon ^ (canon >> 4)) & di_mask) == 0
+}
+
+fn scan_delta_min(codes: &[u8], k: usize, out: &mut Vec<Seed>) {
+    let mask = (1u64 << (2 * k)) - 1;
+    let shift = 2 * (k - 1);
+    let mut fwd = 0u64;
+    let mut rev = 0u64;
+    for &c in &codes[..k - 1] {
+        let code = u64::from(c);
+        fwd = (fwd << 2) | code;
+        rev = (rev >> 2) | ((3 ^ code) << shift);
+    }
+    let (mut best_h, mut best_pos, mut best_rev) = (u64::MAX, 0usize, false);
+    for (pos, &c) in codes[k - 1..].iter().enumerate() {
+        let code = u64::from(c);
+        fwd = ((fwd << 2) | code) & mask;
+        rev = (rev >> 2) | ((3 ^ code) << shift);
+        let canon = fwd.min(rev);
+        let h = mix_delta(canon);
+        if h < best_h {
+            (best_h, best_pos, best_rev) = (h, pos, rev < fwd);
+        }
+    }
+    if best_h != u64::MAX
+        && let Some(seed) = Seed::from_parts(best_h, best_pos, best_rev)
+    {
+        out.push(seed);
+    }
+}
+
+/// Rolling canonical 2-bit FracMinHash scanner on 1-byte codes; emits anchors in ascending order.
+fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
+    out.clear();
+    if codes.len() < k || k == 0 || k > 31 {
+        return;
+    }
+    let mask = (1u64 << (2 * k)) - 1;
+    let shift = 2 * (k - 1);
+    let rev_lut = [3u64 << shift, 2u64 << shift, 1u64 << shift, 0u64];
+    let hom_mask = if k >= 5 {
+        (1u64 << (2 * (k - 1))) - 1
+    } else {
+        0
+    };
+    let di_mask = if k >= 5 {
+        (1u64 << (2 * (k - 2))) - 1
+    } else {
+        0
+    };
+    let mut fwd = 0u64;
+    let mut rev = 0u64;
+    for &c in &codes[..k - 1] {
+        let code = u64::from(c);
+        fwd = (fwd << 2) | code;
+        rev = (rev >> 2) | rev_lut[(code as usize) & 3];
+    }
+    if codes.len() >= 256 {
+        for (pos, &c) in codes[k - 1..].iter().enumerate() {
+            let code = u64::from(c);
+            fwd = ((fwd << 2) | code) & mask;
+            rev = (rev >> 2) | rev_lut[(code as usize) & 3];
+            let canon = fwd.min(rev);
+            let h = mix_delta(canon);
+            if h <= cut {
+                if hom_mask != 0 && delta_low_complexity(canon, hom_mask, di_mask) {
+                    continue;
+                }
+                if let Some(seed) = Seed::from_parts(h, pos, rev < fwd) {
+                    out.push(seed);
+                }
+            }
+        }
+        if out.is_empty() {
+            scan_delta_min(codes, k, out);
+        }
+        return;
+    }
+    let eff_cut = cut.saturating_mul(2);
+    let (mut best_h, mut best_pos, mut best_rev) = (u64::MAX, 0usize, false);
+    for (pos, &c) in codes[k - 1..].iter().enumerate() {
+        let code = u64::from(c);
+        fwd = ((fwd << 2) | code) & mask;
+        rev = (rev >> 2) | ((3 ^ code) << shift);
+        let canon = fwd.min(rev);
+        let h = mix_delta(canon);
+        if h <= eff_cut {
+            if hom_mask != 0 && delta_low_complexity(canon, hom_mask, di_mask) {
+                continue;
+            }
+            if let Some(seed) = Seed::from_parts(h, pos, rev < fwd) {
+                out.push(seed);
+            }
+        } else if out.is_empty() && h < best_h {
+            (best_h, best_pos, best_rev) = (h, pos, rev < fwd);
+        }
+    }
+    if out.is_empty()
+        && best_h != u64::MAX
+        && let Some(seed) = Seed::from_parts(best_h, best_pos, best_rev)
+    {
+        out.push(seed);
+    }
+}
+
 impl Reference {
+    #[cfg(test)]
     fn new(rep: EntryContigs<'_>, seeder: &Seeder, rescue: bool) -> Result<Self, IndexError> {
         let mut reference = Self {
             forward: Vec::new(),
@@ -7180,14 +7308,14 @@ impl Reference {
             seeds: FastMap::default(),
             copies: rescue.then(FastMap::default),
             k: u64::from(seeder.scheme().k),
+            cut: delta_cut(seeder, Form::Contigs),
             offset: 0,
         };
         let mut scratch = SeedScratch::new(seeder.scheme());
         let mut codes = Vec::new();
         let mut seeds = Vec::new();
         for &(_, bases) in rep {
-            codes.clear();
-            codes.extend(bases.iter().map(|&b| base_code(b).unwrap_or(0)));
+            fill_base_codes(bases, &mut codes);
             seeds.clear();
             seeder.seeds_into(bases, &mut scratch, |kmer| {
                 if let Some(seed) = Seed::from_kmer(kmer) {
@@ -7196,6 +7324,95 @@ impl Reference {
             });
             reference.append(&codes, &seeds)?;
         }
+        reference.orient();
+        Ok(reference)
+    }
+
+    fn new_with_cut(
+        rep: EntryContigs<'_>,
+        seeder: &Seeder,
+        cut: u64,
+        rescue: bool,
+    ) -> Result<Self, IndexError> {
+        let k = usize::from(seeder.scheme().k).clamp(1, 31);
+        let total: usize = rep.iter().map(|(_, b)| b.len()).sum();
+        let est = (total / 32).min(1 << 20);
+        let mut reference = Self {
+            forward: Vec::with_capacity(total),
+            reverse: Vec::new(),
+            reverse_at: 0,
+            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
+            copies: rescue.then(FastMap::default),
+            k: k as u64,
+            cut,
+            offset: 0,
+        };
+        let mut codes = Vec::new();
+        let mut seeds = Vec::new();
+        for &(_, bases) in rep {
+            fill_base_codes(bases, &mut codes);
+            scan_delta_seeds(&codes, k, cut, &mut seeds);
+            reference.append(&codes, &seeds)?;
+        }
+        reference.orient();
+        Ok(reference)
+    }
+
+    fn from_raw(
+        rep: &RawMember,
+        seeder: &Seeder,
+        cut: u64,
+        rescue: bool,
+    ) -> Result<Self, IndexError> {
+        let k = usize::from(seeder.scheme().k).clamp(1, 31);
+        let total = rep.codes.len();
+        let est = (total / 32).min(1 << 20);
+        let mut reference = Self {
+            forward: Vec::with_capacity(total),
+            reverse: Vec::new(),
+            reverse_at: 0,
+            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
+            copies: rescue.then(FastMap::default),
+            k: k as u64,
+            cut,
+            offset: 0,
+        };
+        let mut seeds = Vec::new();
+        let mut ranges = Vec::with_capacity(CONTIG_BLOCK);
+        for block in 0..rep.table.contig_count().div_ceil(CONTIG_BLOCK) {
+            rep.table
+                .block_contigs(block, |_, range| ranges.push(range))?;
+            for range in ranges.drain(..) {
+                let slice = &rep.codes[range.start as usize..range.end as usize];
+                scan_delta_seeds(slice, k, cut, &mut seeds);
+                reference.append(slice, &seeds)?;
+            }
+        }
+        reference.orient();
+        Ok(reference)
+    }
+
+    fn from_codes(
+        codes: &[u8],
+        seeder: &Seeder,
+        cut: u64,
+        rescue: bool,
+    ) -> Result<Self, IndexError> {
+        let k = usize::from(seeder.scheme().k).clamp(1, 31);
+        let est = (codes.len() / 16).min(1 << 20);
+        let mut reference = Self {
+            forward: Vec::with_capacity(codes.len()),
+            reverse: Vec::new(),
+            reverse_at: 0,
+            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
+            copies: rescue.then(FastMap::default),
+            k: k as u64,
+            cut,
+            offset: 0,
+        };
+        let mut seeds = Vec::new();
+        scan_delta_seeds(codes, k, cut, &mut seeds);
+        reference.append(codes, &seeds)?;
         reference.orient();
         Ok(reference)
     }
@@ -7209,6 +7426,7 @@ impl Reference {
             seeds: FastMap::default(),
             copies: before.copies.as_ref().map(|_| FastMap::default()),
             k: before.k,
+            cut: before.cut,
             offset: before.offset + before.length(),
         }
     }
@@ -7369,10 +7587,9 @@ struct Segment {
     changes: Vec<Change>,
 }
 
-/// Maps member bases onto one stretch of the reference with the seeder that indexed it.
+/// Maps member bases onto one stretch of the reference with rolling FracMinHash anchors.
 struct Mapper<'a> {
     reference: &'a Reference,
-    seeder: &'a Seeder,
     tile: u64,
     min_piece: u64,
 }
@@ -7381,7 +7598,6 @@ impl Mapper<'_> {
     /// The draft of one member: maps every contig onto `reference`, immediately trims full
     /// `codes`/`seeds` down to only `pending` (`>= least`) gaps, and stashes already-final
     /// literal spans within `stash_left`.
-    #[allow(clippy::too_many_arguments)]
     fn member(
         &self,
         contigs: EntryContigs<'_>,
@@ -7390,51 +7606,109 @@ impl Mapper<'_> {
         least: u64,
         allow_rescue: bool,
         stash_left: &AtomicUsize,
-        scratch: &mut SeedScratch,
     ) -> Result<Draft, IndexError> {
         let (shape, table, codes) = describe_codes(form, contigs)?;
+        self.map_codes(
+            shape,
+            table,
+            &codes,
+            member,
+            least,
+            allow_rescue,
+            stash_left,
+        )
+    }
+
+    fn member_raw(
+        &self,
+        raw: &RawMember,
+        member: u32,
+        least: u64,
+        allow_rescue: bool,
+        stash_left: &AtomicUsize,
+    ) -> Result<Draft, IndexError> {
+        let (meta, chunks) = pack_raw_meta(&raw.table, &raw.names)?;
+        self.map_codes(
+            Shape::Contigs(meta, chunks),
+            raw.table.clone(),
+            &raw.codes,
+            member,
+            least,
+            allow_rescue,
+            stash_left,
+        )
+    }
+
+    fn slot_codes(
+        &self,
+        codes: &[u8],
+        member: u32,
+        least: u64,
+        allow_rescue: bool,
+        stash_left: &AtomicUsize,
+    ) -> Result<Draft, IndexError> {
+        let len = codes.len() as u64;
+        self.map_codes(
+            Shape::Slot(len),
+            ContigTable::new([len], Vec::new()),
+            codes,
+            member,
+            least,
+            allow_rescue,
+            stash_left,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_codes(
+        &self,
+        shape: Shape,
+        table: ContigTable,
+        codes: &[u8],
+        member: u32,
+        least: u64,
+        allow_rescue: bool,
+        stash_left: &AtomicUsize,
+    ) -> Result<Draft, IndexError> {
         let (mut pieces, mut pending) = (Vec::new(), Vec::new());
         let mut final_lits: Vec<Range<u64>> = Vec::new();
         let mut final_bytes = 0usize;
-        let mut start = 0usize;
         let mut found = Vec::new();
+        let mut ranges = Vec::with_capacity(CONTIG_BLOCK);
         let k = self.reference.k;
-        for (contig, &(_, bases)) in contigs.iter().enumerate() {
-            let contig_len = bases.len() as u64;
-            let contig_codes = &codes[start..start + bases.len()];
-            found.clear();
-            self.seeder.seeds_into(bases, scratch, |kmer| {
-                if let Some(seed) = Seed::from_kmer(kmer) {
-                    found.push(seed);
+        let cut = self.reference.cut;
+        for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
+            table.block_contigs(block, |contig, range| ranges.push((contig, range)))?;
+            for (contig, range) in ranges.drain(..) {
+                let contig_len = range.end - range.start;
+                let contig_codes = &codes[range.start as usize..range.end as usize];
+                scan_delta_seeds(contig_codes, k as usize, cut, &mut found);
+                let mark = pieces.len();
+                for mut piece in self.span(&found, contig_codes, allow_rescue) {
+                    piece.place(member, contig, 0, contig_len);
+                    pieces.push(piece);
                 }
-            });
-            found.sort_unstable_by_key(|seed| seed.pos_rev & SEED_POS_MASK);
-            let mark = pieces.len();
-            for mut piece in self.span(&found, contig_codes, allow_rescue) {
-                piece.place(member, contig, 0, contig_len);
-                pieces.push(piece);
-            }
-            let kept: Vec<Range<u64>> = pieces[mark..]
-                .iter()
-                .filter(|p| !p.literal)
-                .map(|p| p.record.offset..p.record.offset + u64::from(p.record.length))
-                .collect();
-            for (g_start, g_len) in literal_spans(kept, contig_len) {
-                let gap = g_start..g_start + g_len;
-                if g_len >= least {
-                    pending.push(PendingGap {
-                        contig,
-                        codes: contig_codes[gap.start as usize..gap.end as usize].to_vec(),
-                        seeds: seeds_within(&found, &gap, k),
-                        gap,
-                    });
-                } else {
-                    let abs = start as u64 + g_start;
-                    final_lits.push(abs..abs + g_len);
-                    final_bytes += g_len as usize;
+                let kept: Vec<Range<u64>> = pieces[mark..]
+                    .iter()
+                    .filter(|p| !p.literal)
+                    .map(|p| p.record.offset..p.record.offset + u64::from(p.record.length))
+                    .collect();
+                for (g_start, g_len) in literal_spans(kept, contig_len) {
+                    let gap = g_start..g_start + g_len;
+                    if g_len >= least {
+                        pending.push(PendingGap {
+                            contig,
+                            codes: contig_codes[gap.start as usize..gap.end as usize].to_vec(),
+                            seeds: seeds_within(&found, &gap, k),
+                            gap,
+                        });
+                    } else {
+                        let abs = range.start + g_start;
+                        final_lits.push(abs..abs + g_len);
+                        final_bytes += g_len as usize;
+                    }
                 }
             }
-            start += bases.len();
         }
         let took = final_bytes == 0
             || stash_left
