@@ -6554,9 +6554,8 @@ impl Mapper<'_> {
 
     /// The pieces of member bases with codes `codes` and seeds `seeds`, at offsets within them.
     fn span(&self, seeds: &[Seed], codes: &[u8], allow_rescue: bool) -> Vec<Drafted> {
-        let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
-        for segment in build_segments(self.reference, codes, &anchors, self.min_piece) {
+        for segment in build_lazy(self.reference, seeds, codes, self.min_piece) {
             pieces.extend(cut_segment(
                 self.reference,
                 segment,
@@ -6622,7 +6621,7 @@ impl Mapper<'_> {
         while next < anchors.len() && budget > 0 {
             let member = anchors[next].member;
             let same = next + anchors[next..].partition_point(|anchor| anchor.member == member);
-            let mut best: Option<(u64, Vec<Drafted>)> = None;
+            let mut best: Option<(u64, Segment)> = None;
             let max_gain = (window.len() as u64 - covered) / 4;
             for index in next..same {
                 let segment = extend_anchor(self.reference, window, &anchors, index, covered);
@@ -6632,19 +6631,26 @@ impl Mapper<'_> {
                 let exact_full = segment.changes.is_empty()
                     && segment.member.start == covered
                     && segment.member.end == window.len() as u64;
-                let cut = cut_segment(self.reference, segment, self.tile, self.min_piece, window);
-                let gain = rescue_gain(&cut, covered, tiles, self.tile);
+                let gain = segment_gain(
+                    self.reference,
+                    &segment,
+                    covered,
+                    tiles,
+                    self.tile,
+                    self.min_piece,
+                );
                 if gain > best.as_ref().map_or(0, |best| best.0) {
-                    best = Some((gain, cut));
+                    best = Some((gain, segment));
                 }
                 if (exact_full && gain + 8 >= max_gain) || budget == 0 {
                     break;
                 }
             }
-            let Some((_, cut)) = best else {
+            let Some((_, winner)) = best else {
                 next = same;
                 continue;
             };
+            let cut = cut_segment(self.reference, winner, self.tile, self.min_piece, window);
             for piece in cut.into_iter().filter(|piece| !piece.literal) {
                 let t = u64::from(piece.record.rep_start) / self.tile;
                 if let Err(at) = tiles.binary_search(&t) {
@@ -6706,69 +6712,147 @@ impl Mapper<'_> {
         anchors.dedup();
         anchors
     }
+}
 
-    /// The member seeds `seeds` that occur once in the reference stretch, checked base by base,
-    /// in member order.
-    fn anchors(&self, seeds: &[Seed], codes: &[u8]) -> Vec<Anchor> {
-        let reference = self.reference;
-        let (k, length) = (reference.k, reference.length());
-        let mut anchors = Vec::new();
-        for &seed in seeds {
-            let Some(&(position, flipped)) = reference.seeds.get(&seed.hash()) else {
-                continue;
-            };
-            if position == REPEATED {
-                continue;
-            }
-            let reverse = seed.reverse() != flipped;
-            let rep = match reverse {
-                true => length - u64::from(position) - k,
-                false => u64::from(position),
-            };
-            let member = seed.position();
-            let oriented = reference.strand(reverse);
-            let kmer_bytes = codes.get(member as usize..(member + k) as usize);
-            if kmer_bytes.is_some() && kmer_bytes == oriented.get(rep as usize..(rep + k) as usize)
-            {
-                anchors.push(Anchor {
-                    member,
-                    reverse,
-                    rep,
-                });
-            }
-        }
-        anchors.sort_unstable();
-        anchors.dedup();
-        anchors
+/// Resolves one sorted member seed against unique reference seeds and verifies its `k` bases.
+#[inline]
+fn resolve_unique(reference: &Reference, seed: Seed, codes: &[u8]) -> Option<Anchor> {
+    let &(position, flipped) = reference.seeds.get(&seed.hash())?;
+    if position == REPEATED {
+        return None;
+    }
+    let (k, length) = (reference.k, reference.length());
+    let reverse = seed.reverse() != flipped;
+    let rep = if reverse {
+        length - u64::from(position) - k
+    } else {
+        u64::from(position)
+    };
+    let member = seed.position();
+    let oriented = reference.strand(reverse);
+    let kmer_bytes = codes.get(member as usize..(member + k) as usize)?;
+    if kmer_bytes == oriented.get(rep as usize..(rep + k) as usize)? {
+        Some(Anchor {
+            member,
+            reverse,
+            rep,
+        })
+    } else {
+        None
     }
 }
 
-/// Mapped segments of member bases, greedily in member order: each starts at the first anchor
-/// past the last one, extends both ways without gaps and bridges to near anchors past gaps.
-fn build_segments(
-    reference: &Reference,
-    codes: &[u8],
-    anchors: &[Anchor],
-    min_piece: u64,
-) -> Vec<Segment> {
+/// Demand-driven segment builder: only probes and verifies seeds past `covered` (and within
+/// `MAX_GAP` when bridging), avoiding upfront hash probes inside long ungapped match runs.
+fn build_lazy(reference: &Reference, seeds: &[Seed], codes: &[u8], min_piece: u64) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut covered = 0u64;
     let mut next = 0usize;
-    while next < anchors.len() {
-        if anchors[next].member < covered {
+    while next < seeds.len() {
+        if seeds[next].position() < covered {
             next += 1;
             continue;
         }
-        let segment = extend_anchor(reference, codes, anchors, next, covered);
+        let Some(anchor) = resolve_unique(reference, seeds[next], codes) else {
+            next += 1;
+            continue;
+        };
+        let segment = extend_lazy(reference, seeds, codes, anchor, next, covered);
         if segment.member.end - segment.member.start < min_piece {
             next += 1;
             continue;
         }
         covered = segment.member.end;
         segments.push(segment);
-        next = anchors.partition_point(|anchor| anchor.member < covered);
+        next = seeds.partition_point(|seed| seed.position() < covered);
     }
     segments
+}
+
+/// Grows one segment from resolved `first` anchor, resolving bridge candidates lazily on demand.
+fn extend_lazy(
+    reference: &Reference,
+    seeds: &[Seed],
+    codes: &[u8],
+    first: Anchor,
+    first_idx: usize,
+    floor: u64,
+) -> Segment {
+    let oriented = reference.strand(first.reverse);
+    let (left, mut changes) = extend_left(oriented, codes, first.member, first.rep, floor);
+    let (mut member, mut rep, mut index) = (first.member, first.rep, first_idx);
+    loop {
+        let (end_member, end_rep) = extend_right(oriented, codes, member, rep, &mut changes);
+        match bridge_lazy(
+            reference,
+            seeds,
+            codes,
+            index,
+            end_member,
+            end_rep,
+            first.reverse,
+        ) {
+            Some((next, target)) => {
+                if !bridge_gap(
+                    oriented,
+                    codes,
+                    (end_member, end_rep),
+                    (target.member, target.rep),
+                    &mut changes,
+                ) {
+                    let start = first.member - left;
+                    return Segment {
+                        member: start..end_member,
+                        rep: first.rep - left..end_rep,
+                        reverse: first.reverse,
+                        changes,
+                    };
+                }
+                (member, rep, index) = (target.member, target.rep, next);
+            }
+            None => {
+                let start = first.member - left;
+                return Segment {
+                    member: start..end_member,
+                    rep: first.rep - left..end_rep,
+                    reverse: first.reverse,
+                    changes,
+                };
+            }
+        }
+    }
+}
+
+/// Finds the first unique-seed anchor past `index` within `MAX_GAP` and `MAX_SHIFT` lazily.
+fn bridge_lazy(
+    reference: &Reference,
+    seeds: &[Seed],
+    codes: &[u8],
+    index: usize,
+    member: u64,
+    rep: u64,
+    reverse: bool,
+) -> Option<(usize, Anchor)> {
+    let from = seeds
+        .partition_point(|seed| seed.position() < member)
+        .max(index + 1);
+    for (offset, &seed) in seeds[from..].iter().enumerate() {
+        if seed.position() - member > MAX_GAP {
+            break;
+        }
+        let Some(anchor) = resolve_unique(reference, seed, codes) else {
+            continue;
+        };
+        let shift = (anchor.rep as i64 - rep as i64) - (anchor.member as i64 - member as i64);
+        if anchor.reverse == reverse
+            && anchor.rep >= rep
+            && anchor.rep - rep <= MAX_GAP
+            && shift.unsigned_abs() <= MAX_SHIFT
+        {
+            return Some((from + offset, anchor));
+        }
+    }
+    None
 }
 
 /// The segment grown from anchor `first`: left of it down to `floor`, right of it through every
@@ -6819,8 +6903,8 @@ fn extend_anchor(
     }
 }
 
-/// Extends left of member `member` and oriented reference `rep` without gaps, not below member
-/// `floor`. Returns the bases taken and their substitutions, ascending.
+/// Extends left of member `member` and oriented reference `rep` without gaps in 8-byte words,
+/// not below member `floor`. Returns the bases taken and their substitutions, ascending.
 fn extend_left(
     oriented: &[u8],
     codes: &[u8],
@@ -6831,21 +6915,57 @@ fn extend_left(
     let reach = (member - floor).min(rep);
     let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
     let mut seen = Vec::new();
-    for step in 1..=reach {
+    let mut step = 0u64;
+    while step < reach {
+        if step + 8 <= reach {
+            let (m_lo, r_lo) = ((member - step - 8) as usize, (rep - step - 8) as usize);
+            let mw = u64::from_le_bytes(codes[m_lo..m_lo + 8].try_into().unwrap());
+            let rw = u64::from_le_bytes(oriented[r_lo..r_lo + 8].try_into().unwrap());
+            let diff = mw ^ rw;
+            if diff == 0 {
+                score += 8;
+                step += 8;
+                if score > best {
+                    (best, taken) = (score, step);
+                }
+                continue;
+            }
+            let run = u64::from(diff.leading_zeros() / 8);
+            if run > 0 {
+                score += run as i64;
+                step += run;
+                if score > best {
+                    (best, taken) = (score, step);
+                }
+            }
+            step += 1;
+            score -= MISMATCH;
+            let (m, r) = ((member - step) as usize, (rep - step) as usize);
+            seen.push(Change {
+                at: r as u64,
+                kind: ChangeKind::Snp(codes[m]),
+            });
+            if score < best - X_DROP {
+                break;
+            }
+            continue;
+        }
+        step += 1;
         let (m, r) = ((member - step) as usize, (rep - step) as usize);
         if codes[m] == oriented[r] {
             score += 1;
+            if score > best {
+                (best, taken) = (score, step);
+            }
         } else {
             score -= MISMATCH;
             seen.push(Change {
                 at: r as u64,
                 kind: ChangeKind::Snp(codes[m]),
             });
-        }
-        if score > best {
-            (best, taken) = (score, step);
-        } else if score < best - X_DROP {
-            break;
+            if score < best - X_DROP {
+                break;
+            }
         }
     }
     seen.retain(|change| change.at >= rep - taken);
@@ -6853,7 +6973,7 @@ fn extend_left(
     (taken, seen)
 }
 
-/// Extends right of a matched start without gaps and adds the substitutions of the kept part.
+/// Extends right of a matched start without gaps in 8-byte words and adds kept substitutions.
 /// Returns the member and reference ends.
 fn extend_right(
     oriented: &[u8],
@@ -6865,27 +6985,104 @@ fn extend_right(
     let reach = (codes.len() as u64 - member).min(oriented.len() as u64 - rep);
     let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
     let mark = changes.len();
-    for step in 0..reach {
+    let mut step = 0u64;
+    while step < reach {
+        if step + 8 <= reach {
+            let (m, r) = ((member + step) as usize, (rep + step) as usize);
+            let mw = u64::from_le_bytes(codes[m..m + 8].try_into().unwrap());
+            let rw = u64::from_le_bytes(oriented[r..r + 8].try_into().unwrap());
+            let diff = mw ^ rw;
+            if diff == 0 {
+                score += 8;
+                step += 8;
+                if score > best {
+                    (best, taken) = (score, step);
+                }
+                continue;
+            }
+            let run = u64::from(diff.trailing_zeros() / 8);
+            if run > 0 {
+                score += run as i64;
+                step += run;
+                if score > best {
+                    (best, taken) = (score, step);
+                }
+            }
+            let (m, r) = ((member + step) as usize, (rep + step) as usize);
+            score -= MISMATCH;
+            changes.push(Change {
+                at: r as u64,
+                kind: ChangeKind::Snp(codes[m]),
+            });
+            step += 1;
+            if score < best - X_DROP {
+                break;
+            }
+            continue;
+        }
         let (m, r) = ((member + step) as usize, (rep + step) as usize);
         if codes[m] == oriented[r] {
             score += 1;
+            step += 1;
+            if score > best {
+                (best, taken) = (score, step);
+            }
         } else {
             score -= MISMATCH;
             changes.push(Change {
                 at: r as u64,
                 kind: ChangeKind::Snp(codes[m]),
             });
-        }
-        if score > best {
-            (best, taken) = (score, step + 1);
-        } else if score < best - X_DROP {
-            break;
+            step += 1;
+            if score < best - X_DROP {
+                break;
+            }
         }
     }
     let end = rep + taken;
     let kept = changes[mark..].iter().take_while(|c| c.at < end).count();
     changes.truncate(mark + kept);
     (member + taken, end)
+}
+
+/// Longest common prefix length of `a` and `b` using 8-byte `u64` word comparisons.
+#[inline]
+fn match_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut at = 0usize;
+    while at + 8 <= n {
+        let wa = u64::from_le_bytes(a[at..at + 8].try_into().unwrap());
+        let wb = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return at + (diff.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < n && a[at] == b[at] {
+        at += 1;
+    }
+    at
+}
+
+/// Longest common suffix length of `a` and `b` up to `limit` using 8-byte `u64` word comparisons.
+#[inline]
+fn match_suffix(a: &[u8], b: &[u8], limit: usize) -> usize {
+    let mut at = 0usize;
+    let (alen, blen) = (a.len(), b.len());
+    while at + 8 <= limit {
+        let wa = u64::from_le_bytes(a[alen - at - 8..alen - at].try_into().unwrap());
+        let wb = u64::from_le_bytes(b[blen - at - 8..blen - at].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return at + (diff.leading_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < limit && a[alen - 1 - at] == b[blen - 1 - at] {
+        at += 1;
+    }
+    at
 }
 
 /// The first anchor after `index` on the same strand that one gap and at most one indel away
@@ -6917,12 +7114,12 @@ fn bridge_gap(
     let (member, rep) = ((to.0 - from.0) as usize, (to.1 - from.1) as usize);
     let (m, r) = (from.0 as usize, from.1 as usize);
     let common = member.min(rep);
-    let prefix = (0..common)
-        .take_while(|&at| codes[m + at] == oriented[r + at])
-        .count();
-    let suffix = (0..common - prefix)
-        .take_while(|&at| codes[m + member - 1 - at] == oriented[r + rep - 1 - at])
-        .count();
+    let prefix = match_prefix(&codes[m..m + common], &oriented[r..r + common]);
+    let suffix = match_suffix(
+        &codes[m..m + member],
+        &oriented[r..r + rep],
+        common - prefix,
+    );
     let (inner_member, inner_rep) = (member - prefix - suffix, rep - prefix - suffix);
     let paired = inner_member.min(inner_rep);
     let mark = changes.len();
@@ -7071,9 +7268,113 @@ fn cut_segment(
     pieces
 }
 
+/// Zero-allocation rescue gain scored directly from `segment` without calling `cut_segment`,
+/// matching `rescue_gain(&cut_segment(...))` bit-for-bit across all tile splits and edits.
+fn segment_gain(
+    reference: &Reference,
+    segment: &Segment,
+    covered: u64,
+    tiles: &[u64],
+    tile: u64,
+    min_piece: u64,
+) -> u64 {
+    let (length, offset) = (reference.length(), reference.offset);
+    let oriented = reference.strand(segment.reverse);
+    let (mut saved, mut cost, mut at) = (0u64, 0u64, covered);
+    let (mut cursor, mut next, mut start) = (segment.member.start, 0usize, segment.rep.start);
+    let mut pending_del: Option<(u64, u64)> = None;
+    let mut added = [0u64; 16];
+    let mut added_n = 0usize;
+    let mut added_more: Vec<u64> = Vec::new();
+    while start < segment.rep.end {
+        let cut = if segment.reverse {
+            let rest = (offset + length - start) % tile;
+            start + if rest == 0 { tile } else { rest }
+        } else {
+            ((offset + start) / tile + 1) * tile - offset
+        };
+        let end = cut.min(segment.rep.end);
+        let (piece_start, mut last) = (cursor, start);
+        let mut weight = 8usize;
+        if let Some((del_at, del_rem)) = pending_del.take() {
+            let here = del_rem.min(end - del_at);
+            weight += 2;
+            last = del_at + here;
+            if here < del_rem {
+                pending_del = Some((end, del_rem - here));
+            }
+        }
+        if pending_del.is_none() {
+            while let Some(change) = segment.changes.get(next) {
+                let inside = change.at < end
+                    || (change.at == end
+                        && end == segment.rep.end
+                        && matches!(change.kind, ChangeKind::Ins(_)));
+                if !inside {
+                    break;
+                }
+                let skip = (change.at - last) as u32;
+                cursor += change.at - last;
+                match &change.kind {
+                    ChangeKind::Snp(code) => {
+                        let xor = *code ^ oriented[change.at as usize];
+                        let one_byte = (xor == 2 && skip < 64) || (xor != 2 && skip < 16);
+                        weight += if one_byte { 1 } else { 2 };
+                        (last, cursor) = (change.at + 1, cursor + 1);
+                    }
+                    ChangeKind::Del(deleted) => {
+                        let here = (*deleted).min(end - change.at);
+                        weight += 2;
+                        last = change.at + here;
+                        if here < *deleted {
+                            pending_del = Some((end, deleted - here));
+                            next += 1;
+                            break;
+                        }
+                    }
+                    ChangeKind::Ins(bases) => {
+                        weight += 2 + bases.len().div_ceil(4);
+                        (last, cursor) = (change.at, cursor + bases.len() as u64);
+                    }
+                }
+                next += 1;
+            }
+        }
+        cursor += end - last;
+        let member_bases = cursor - piece_start;
+        let kept =
+            member_bases >= min_piece && member_bases > 0 && weight as u64 * 4 <= member_bases;
+        if kept {
+            saved += member_bases / 4;
+            cost += weight as u64;
+            if piece_start > at {
+                cost += PIECE_BYTES;
+            }
+            at = piece_start + member_bases;
+            let rep_start = offset + if segment.reverse { length - end } else { start };
+            let t = rep_start / tile;
+            if tiles.binary_search(&t).is_err()
+                && !added[..added_n].contains(&t)
+                && !added_more.contains(&t)
+            {
+                if added_n < added.len() {
+                    added[added_n] = t;
+                    added_n += 1;
+                } else {
+                    added_more.push(t);
+                }
+                cost += FANOUT_BYTES;
+            }
+        }
+        start = end;
+    }
+    saved.saturating_sub(cost)
+}
+
 /// Bytes that the kept pieces of a rescued segment save against storing their member bases at
 /// two bits each, less their records and edits, one record per stretch they split off after
 /// `covered` and `FANOUT_BYTES` per reference tile not in `tiles`; zero when they save nothing.
+#[cfg(test)]
 fn rescue_gain(pieces: &[Drafted], covered: u64, tiles: &[u64], tile: u64) -> u64 {
     let (mut saved, mut cost, mut at) = (0u64, 0u64, covered);
     let mut added: Vec<u64> = Vec::new();
