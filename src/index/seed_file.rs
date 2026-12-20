@@ -3087,7 +3087,6 @@ impl SeedFile {
         }
 
         let section_len = section.end - section.start;
-        let memory_backed = self.source.memory_backed_at(section.start, section_len);
         let prefers_batched = self
             .source
             .prefers_batched_reads(section.start, section_len);
@@ -3218,17 +3217,16 @@ impl SeedFile {
             let gap = join_gap;
             let limit = cost.join_limit();
             let mut warm_buf = Vec::new();
-            let warm_mapped = memory_backed
-                && spans
-                    .iter()
-                    .find(|span| !span.has_unverified)
-                    .is_some_and(|span| {
-                        self.source.with_warm_mapped(
-                            span.range.start,
-                            span.range.end - span.range.start,
-                            &mut |_| {},
-                        )
-                    });
+            let warm_mapped = spans
+                .iter()
+                .find(|span| !span.has_unverified)
+                .is_some_and(|span| {
+                    self.source.with_warm_mapped(
+                        span.range.start,
+                        span.range.end - span.range.start,
+                        &mut |_| {},
+                    )
+                });
             // The kernel reads the next spans while this window waits on its reads: cold spans
             // when asked, verified spans that no mapping lends, only pages the cache misses.
             let wanted = |span: &CheckedSpan| {
@@ -3412,7 +3410,7 @@ impl SeedFile {
 
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
-        while memory_backed && let Some(first_span) = spans.get(span_idx) {
+        while let Some(first_span) = spans.get(span_idx) {
             if first_span.range.end - first_span.range.start > self.map_bytes {
                 let members = first_span.members.clone();
                 let first_r = &ranges[non_empty[members.start]];
