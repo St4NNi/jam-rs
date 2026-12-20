@@ -1507,6 +1507,28 @@ fn encode_tile_inner(
     Ok(())
 }
 
+/// Borrows the raw 2-bit payload of `stored` when tagged `BLOCK_RAW` (`Ok(None)` for compressed
+/// tiles), verifying the trailing CRC-32 unless `verified` is already set.
+pub(crate) fn raw_tile_payload<'a>(
+    stored: &'a [u8],
+    bases: usize,
+    verified: bool,
+) -> Result<Option<&'a [u8]>, IndexError> {
+    let damaged = || IndexError::Checksum("stored block".into());
+    let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
+    let (&tag, payload) = body.split_last().ok_or_else(damaged)?;
+    if tag != BLOCK_RAW {
+        return Ok(None);
+    }
+    if !verified && u32_at(crc, 0) != Some(crc32fast::hash(body)) {
+        return Err(damaged());
+    }
+    if payload.len() != bases.div_ceil(4) {
+        return Err(IndexError::format("stored block"));
+    }
+    Ok(Some(payload))
+}
+
 /// Whether a stored tile uses any shared model from the enclosing pack's `ModelBank`.
 pub(crate) fn uses_model(stored: &[u8]) -> bool {
     stored.len() >= 5
@@ -2444,13 +2466,33 @@ impl PackedSequence {
     }
 
     /// Lends the clean 2-bit bases `range` (contig coordinates) of a contig in a cluster or an
-    /// open slot pack when they copy one decoded reference tile without a change; `None` else,
-    /// also on any failure there, which the read of the window then reports as before.
+    /// open slot pack when they copy contiguous reference tiles forward without a change; `None`
+    /// else, also on any failure there, which the read of the window then reports as before.
     pub(crate) fn visit_copied<T>(
         &self,
         contig: usize,
         range: Range<u64>,
         visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Option<T> {
+        let mut visit = Some(visit);
+        self.visit_copied_oriented(contig, range, |view, reverse| {
+            if reverse {
+                return None;
+            }
+            visit.take().map(|f| f(view))
+        })
+        .flatten()
+    }
+
+    /// Lends the clean 2-bit bases `range` (contig coordinates) of a contig in a cluster or an
+    /// open slot pack when they copy contiguous reference tiles on either strand without a change,
+    /// passing `(view, reverse)` to `visit`; `None` otherwise or on any failure.
+    #[allow(dead_code)]
+    pub(crate) fn visit_copied_oriented<T>(
+        &self,
+        contig: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>, bool) -> T,
     ) -> Option<T> {
         let bounds = self.contig_range(contig).ok()?;
         if range.is_empty() || range.end > bounds.end - bounds.start {
@@ -2463,14 +2505,14 @@ impl PackedSequence {
         if let Some(member) = &self.cluster {
             return member
                 .cluster
-                .lend_copy(member.local, absolute, visit)
+                .lend_copy_oriented(member.local, absolute, None, visit)
                 .ok()?;
         }
         let (pack, slot) = self
             .mixed
             .as_ref()?
             .open_slot(contig, bounds.end - bounds.start)?;
-        pack.lend_copy(slot, range, visit).ok()?
+        pack.lend_copy_oriented(slot, range, None, visit).ok()?
     }
 
     /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its

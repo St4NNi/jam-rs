@@ -6,9 +6,9 @@
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
 use super::packed::{
-    CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block, decode_tile_models,
-    encode_block, encode_tile_bank, pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks,
-    uses_model, zstd_compress, zstd_decompress,
+    BLOCK_RAW, CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block,
+    decode_tile_models, encode_block, encode_tile_bank, pack_codes, packed_blocks,
+    raw_tile_payload, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
@@ -74,6 +74,8 @@ const RESCUE_WORK: u64 = 16;
 /// member costs repeat rescue: it prefers fewer tiles per read.
 const PIECE_BYTES: u64 = 16;
 const FANOUT_BYTES: u64 = 32;
+/// Most contiguous reference tiles lent at once in a zero-copy borrowed view.
+const LEND_TILES: usize = 4;
 /// Maximum RAM spent stashing unmapped literal codes across Pass A to skip Pass B disk rereads.
 const STASH_CAP: usize = 64 << 20;
 
@@ -614,6 +616,8 @@ pub(crate) struct ClusterSequence {
     literals: LiteralTable,
     /// Optional shared Markov model bank (0..=4 models) for reference and literal tiles.
     models: Vec<MarkovModel>,
+    /// Per-tile CRC verification bitset for raw mapped reference tiles.
+    verified_rep: Vec<AtomicU64>,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
@@ -869,6 +873,7 @@ impl LiteralSpans {
         Ok(())
     }
 
+    #[cfg(test)]
     #[cfg(test)]
     fn len(&self) -> usize {
         match self {
@@ -1382,6 +1387,9 @@ impl ClusterSequence {
         literals.shrink();
         let mut models = models;
         models.shrink_to_fit();
+        let verified_rep: Vec<AtomicU64> = (0..rep_at.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
         Ok(Self {
             source,
             local,
@@ -1398,6 +1406,7 @@ impl ClusterSequence {
             slices,
             literals,
             models,
+            verified_rep,
             id,
             decoded,
             flights: Mutex::default(),
@@ -1435,6 +1444,7 @@ impl ClusterSequence {
                 .iter()
                 .map(MarkovModel::memory_bytes)
                 .sum::<usize>()
+            + capacity_bytes(&self.verified_rep)
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -1660,6 +1670,69 @@ impl ClusterSequence {
         self.copy_parts(entry, range, &blocks, &decoded, out)
     }
 
+    /// Borrows mapped `BLOCK_RAW` reference tile `t`, verifying its CRC-32 once.
+    fn with_raw_rep(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
+        let range = self.rep_at.get(tile);
+        let bases = self.tile_bases(tile) as usize;
+        self.with_raw_tile(range, bases, &self.verified_rep, tile, visit)
+    }
+
+    fn with_raw_tile(
+        &self,
+        range: Range<u64>,
+        bases: usize,
+        bits: &[AtomicU64],
+        idx: usize,
+        visit: impl FnOnce(&[u8]),
+    ) -> Result<bool, IndexError> {
+        if !self.local {
+            return Ok(false);
+        }
+        let len = range.end - range.start;
+        if len < 5 {
+            return Ok(false);
+        }
+        let verified = is_verified(bits, idx);
+        let mut visit = Some(visit);
+        let mut outcome: Option<Result<bool, IndexError>> = None;
+        self.source.with_mapped(range.start, len, &mut |bytes| {
+            outcome = Some(match raw_tile_payload(bytes, bases, verified) {
+                Ok(Some(payload)) => {
+                    if !verified {
+                        mark_verified(bits, idx);
+                    }
+                    if let Some(f) = visit.take() {
+                        f(payload);
+                    }
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(err) => Err(err),
+            });
+        });
+        outcome.transpose().map(|opt| opt.unwrap_or(false))
+    }
+
+    /// Checks the 1-byte tag of reference tile `t` in local mmap without hashing or locking.
+    fn is_raw_rep(&self, t: usize) -> bool {
+        if !self.local || t >= self.rep_at.len() {
+            return false;
+        }
+        let range = self.rep_at.get(t);
+        if range.end - range.start < 5 {
+            return false;
+        }
+        let mut raw = false;
+        self.source
+            .with_mapped(range.end - 5, 1, &mut |b| raw = b[0] == BLOCK_RAW);
+        raw
+    }
+
+    /// Whether reference tile `t` can be lent without decompressing: raw in mmap or cached.
+    fn tile_lendable(&self, t: usize) -> bool {
+        self.is_raw_rep(t) || self.decoded.get().contains(&(self.id, Block::Rep(t)))
+    }
+
     /// The blocks of a member read with their data, in block order, from one lookup in the
     /// cache. Only when all cluster bytes are local and a candidate tile is not decoded, it reads
     /// the slices first, then the tiles their pieces copy. Other reads stay one round.
@@ -1777,57 +1850,175 @@ impl ClusterSequence {
     }
 
     /// Lends the clean bases `range` of a slot or entry to `visit` as 2-bit codes when they copy
-    /// one decoded reference tile forward without a change, reading no tile and slices only when
-    /// local. `None` for reverse, edited, literal, cross-tile or undecoded bases, which are read.
+    /// contiguous reference tiles forward without a change, reading no tile and slices only when
+    /// local. `None` for reverse, edited, literal, undecoded, or >4-tile spans.
     pub(crate) fn lend_copy<T>(
         &self,
         slot: usize,
         range: Range<u64>,
         visit: impl FnOnce(CleanPackedView<'_>) -> T,
     ) -> Result<Option<T>, IndexError> {
+        let mut visit = Some(visit);
+        let out = self.lend_copy_oriented(slot, range, None, |view, reverse| {
+            if reverse {
+                return None;
+            }
+            visit.take().map(|f| f(view))
+        })?;
+        Ok(out.flatten())
+    }
+
+    /// Lends the clean bases `range` of a slot or entry to `visit(view, reverse)` when they copy
+    /// up to four contiguous reference tiles on either strand without edits. Reuses `known` when
+    /// supplied and borrows local `BLOCK_RAW` tiles directly from mmap without caching.
+    pub(crate) fn lend_copy_oriented<T>(
+        &self,
+        slot: usize,
+        range: Range<u64>,
+        known: Option<ExactSpan>,
+        visit: impl FnOnce(CleanPackedView<'_>, bool) -> T,
+    ) -> Result<Option<T>, IndexError> {
         if range.is_empty() || range.end > self.slot_len(slot)? {
             return Ok(None);
         }
-        // Few tiles of a pack read cold are decoded: one lookup spares most windows their slices.
-        let first = match slot {
-            0 => Some(range.start / self.tile),
-            _ => self
-                .index
-                .list(slot, range.start / INDEX_BASES)
-                .first()
-                .map(u64::from),
+        let span = match known {
+            Some(span) => {
+                if span.end <= span.start
+                    || span.end > self.reference
+                    || span.end - span.start != range.end - range.start
+                {
+                    return Ok(None);
+                }
+                span
+            }
+            None => {
+                let can_lend = match slot {
+                    0 => self.tile_lendable((range.start / self.tile) as usize),
+                    _ => self
+                        .index
+                        .list(slot, range.start / INDEX_BASES)
+                        .iter()
+                        .any(|t| self.tile_lendable(t as usize)),
+                };
+                if !can_lend {
+                    return Ok(None);
+                }
+                let Some(span) = self.copied_span(slot, range, self.local)? else {
+                    return Ok(None);
+                };
+                span
+            }
         };
-        let decoded = |t: u64| {
-            self.decoded
-                .get()
-                .contains(&(self.id, Block::Rep(t as usize)))
-        };
-        if !first.is_some_and(decoded) {
+        let first_tile = (span.start / self.tile) as usize;
+        let last_tile = ((span.end - 1) / self.tile) as usize;
+        let count = last_tile - first_tile + 1;
+        if count > LEND_TILES || last_tile >= self.rep_at.len() {
             return Ok(None);
         }
-        let Some(span) = self.copied_span(slot, range, self.local)? else {
-            return Ok(None);
-        };
-        let t = span.start / self.tile;
-        if span.reverse || span.end <= span.start || (span.end - 1) / self.tile != t {
-            return Ok(None);
+        let first = (span.start - first_tile as u64 * self.tile) as usize;
+        let len = (span.end - span.start) as usize;
+        let mut visit = Some(visit);
+        if count == 1 {
+            let mut out = None;
+            let lent = self.with_raw_rep(first_tile, |payload| {
+                let view = CleanPackedView {
+                    first_base_offset: first,
+                    len,
+                    chunks: &[payload],
+                };
+                out = visit.take().map(|f| f(view, span.reverse));
+            })?;
+            if lent {
+                return Ok(out);
+            }
+            let cached = self.decoded.get().get(&(self.id, Block::Rep(first_tile)));
+            let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
+                return Ok(None);
+            };
+            if (first + len).div_ceil(4) > tile.len() {
+                return Err(layout_wrong());
+            }
+            return Ok(visit.take().map(|f| {
+                f(
+                    CleanPackedView {
+                        first_base_offset: first,
+                        len,
+                        chunks: &[&tile[..]],
+                    },
+                    span.reverse,
+                )
+            }));
         }
-        let cached = self.decoded.get().get(&(self.id, Block::Rep(t as usize)));
-        let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
-            return Ok(None);
+        let span_start = self.rep_at.get(first_tile).start;
+        let span_end = self.rep_at.get(last_tile).end;
+        let mut lend_multi = |mapped: Option<&[u8]>| -> Result<Option<T>, IndexError> {
+            let mut raw_spans: [Option<Range<usize>>; LEND_TILES] = Default::default();
+            let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+            for i in 0..count {
+                let t = first_tile + i;
+                if let Some(buf) = mapped {
+                    let r = self.rep_at.get(t);
+                    let rel_start = (r.start - span_start) as usize;
+                    let rel_end = (r.end - span_start) as usize;
+                    let verified = is_verified(&self.verified_rep, t);
+                    if let Some(payload) = raw_tile_payload(
+                        &buf[rel_start..rel_end],
+                        self.tile_bases(t) as usize,
+                        verified,
+                    )? {
+                        if !verified {
+                            mark_verified(&self.verified_rep, t);
+                        }
+                        raw_spans[i] = Some(rel_start..rel_start + payload.len());
+                        continue;
+                    }
+                }
+                let cached = self.decoded.get().get(&(self.id, Block::Rep(t)));
+                let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
+                    return Ok(None);
+                };
+                held[i] = Some(tile.clone());
+            }
+            let tile_bytes = (self.tile / 4) as usize;
+            let mut chunks: [&[u8]; LEND_TILES] = [&[]; LEND_TILES];
+            for i in 0..count {
+                chunks[i] = match (&raw_spans[i], &held[i]) {
+                    (Some(r), _) => &mapped.ok_or_else(layout_wrong)?[r.clone()],
+                    (_, Some(tile)) => &tile[..],
+                    _ => return Ok(None),
+                };
+                if i + 1 < count && chunks[i].len() != tile_bytes {
+                    return Err(layout_wrong());
+                }
+            }
+            let last_end = (span.end - last_tile as u64 * self.tile) as usize;
+            if last_end.div_ceil(4) > chunks[count - 1].len() {
+                return Err(layout_wrong());
+            }
+            Ok(visit.take().map(|f| {
+                f(
+                    CleanPackedView {
+                        first_base_offset: first,
+                        len,
+                        chunks: &chunks[..count],
+                    },
+                    span.reverse,
+                )
+            }))
         };
-        let (first, len) = (
-            (span.start - t * self.tile) as usize,
-            (span.end - span.start) as usize,
-        );
-        if (first + len).div_ceil(4) > tile.len() {
-            return Err(layout_wrong());
+        if self.local && span_end >= span_start {
+            let mut mapped_out = None;
+            if self
+                .source
+                .with_mapped(span_start, span_end - span_start, &mut |buf| {
+                    mapped_out = Some(lend_multi(Some(buf)));
+                })
+                && let Some(res) = mapped_out
+            {
+                return res;
+            }
         }
-        Ok(Some(visit(CleanPackedView {
-            first_base_offset: first,
-            len,
-            chunks: &[&tile[..]],
-        })))
+        lend_multi(None)
     }
 
     /// The key of this open cluster in the decoded cache, unique within the process.
@@ -2632,13 +2823,6 @@ enum TileSlice<'a> {
 }
 
 impl<'a> TileSlice<'a> {
-    fn first(self) -> Option<u32> {
-        match self {
-            Self::Small(items) => items.first().copied().map(u32::from),
-            Self::Large(items) => items.first().copied(),
-        }
-    }
-
     fn iter(self) -> TileIter<'a> {
         match self {
             Self::Small(items) => TileIter::Small(items.iter()),
@@ -5262,6 +5446,19 @@ fn unpack_codes(packed: &[u8], bases: usize) -> Vec<u8> {
         }
     }
     codes
+}
+
+/// Whether tile `idx` already passed its CRC-32 check on this open cluster.
+fn is_verified(bits: &[AtomicU64], idx: usize) -> bool {
+    bits.get(idx / 64)
+        .is_some_and(|word| (word.load(Ordering::Relaxed) >> (idx & 63)) & 1 != 0)
+}
+
+/// Records that tile `idx` passed its CRC-32 check on this open cluster.
+fn mark_verified(bits: &[AtomicU64], idx: usize) {
+    if let Some(word) = bits.get(idx / 64) {
+        word.fetch_or(1u64 << (idx & 63), Ordering::Relaxed);
+    }
 }
 
 /// Bytes that the buffer of a vector takes, its spare room included.

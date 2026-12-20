@@ -1679,18 +1679,27 @@ fn open_reads_once() {
     assert!(ClusterSequence::from_meta(body, &encoded.bytes[..meta as usize - 1], 0).is_err());
 }
 
-/// Bases of a 2-bit view of one lent tile, as upper case ASCII.
+/// Bases of a 2-bit view of one or more lent tiles, as upper case ASCII.
 fn unpacked(view: CleanPackedView<'_>) -> Vec<u8> {
-    assert_eq!(view.chunks.len(), 1, "a lent tile is one chunk");
-    let codes = view.chunks[0];
-    (view.first_base_offset..view.first_base_offset + view.len)
-        .map(|base| b"ACGT"[usize::from(codes[base / 4] >> (2 * (base % 4)) & 3)])
-        .collect()
+    let mut out = Vec::with_capacity(view.len);
+    let mut left = view.len;
+    let mut offset = view.first_base_offset;
+    for &codes in view.chunks {
+        let cap = codes.len() * 4;
+        let take = left.min(cap.saturating_sub(offset));
+        for base in offset..offset + take {
+            out.push(b"ACGT"[usize::from((codes[base / 4] >> (2 * (base % 4))) & 3)]);
+        }
+        left -= take;
+        offset = 0;
+    }
+    out
 }
 
-/// Windows that copy one reference tile forward without a change lend that tile, equal to the
-/// bases read, also to the empty-window view of an entry; reverse, changed, ambiguous and
-/// cross-tile windows lend nothing and are read.
+/// Windows that copy contiguous reference tiles without edits lend those tiles directly: cold
+/// mapped `BLOCK_RAW` tiles without caching, up to 4 contiguous tiles, and both strands via
+/// `lend_copy_oriented` / `visit_copied_oriented`. Unmapped cold tiles, edited/ambiguous windows,
+/// and >4-tile spans lend nothing; `lend_copy` stays forward-only.
 #[test]
 fn copies_lend_tiles() {
     let tile = 4_096u64;
@@ -1711,9 +1720,52 @@ fn copies_lend_tiles() {
         one_contig("gapped", gapped),
     ];
     let encoded = encode_entries(&one_contig("rep", rep_bases.clone()), &members, &options);
-    let cluster = Arc::new(ClusterSequence::open(Arc::new(encoded.bytes)).unwrap());
-    let cold = cluster.lend_copy(1, 1_000..3_000, unpacked).unwrap();
-    assert!(cold.is_none(), "a tile not decoded yet is read, not lent");
+    let meta = encoded.stats.directory_bytes;
+    let cache = DecodedCache::new(CACHE_BYTES);
+    let cluster = Arc::new(
+        ClusterSequence::open_in(
+            Arc::new(encoded.bytes.clone()),
+            meta,
+            ClusterSequence::next_id(),
+            cache.clone(),
+        )
+        .unwrap(),
+    );
+    // Cold BLOCK_RAW mmap tiles lend immediately with zero Rep tile insertion into DecodedCache.
+    let cold_raw = cluster.lend_copy(0, 1_000..3_000, unpacked).unwrap();
+    assert_eq!(cold_raw.unwrap(), &rep_bases[1_000..3_000]);
+    assert_eq!(cache.usage(), 0);
+    // Corrupting a mapped BLOCK_RAW tile fails CRC-32 verification on first lend.
+    let mut bad_bytes = encoded.bytes.clone();
+    let t0 = cluster.rep_at.get(0);
+    bad_bytes[t0.start as usize] ^= 1;
+    let bad_cluster = ClusterSequence::open_in(
+        Arc::new(bad_bytes),
+        meta,
+        ClusterSequence::next_id(),
+        DecodedCache::new(CACHE_BYTES),
+    )
+    .unwrap();
+    let err = bad_cluster.lend_copy(0, 0..100, unpacked).unwrap_err();
+    assert!(matches!(err, IndexError::Checksum(_)), "{err}");
+    // Unmapped cold source lends nothing before decode.
+    let unmapped = Arc::new(Reads {
+        bytes: encoded.bytes.clone(),
+        reads: Default::default(),
+    });
+    let unmapped_cluster = ClusterSequence::open_in(
+        unmapped,
+        meta,
+        ClusterSequence::next_id(),
+        DecodedCache::new(CACHE_BYTES),
+    )
+    .unwrap();
+    assert!(
+        unmapped_cluster
+            .lend_copy(1, 1_000..3_000, unpacked)
+            .unwrap()
+            .is_none()
+    );
     let mut out = Vec::new();
     cluster.read_bases(0, 0..20_000, &mut out).unwrap();
     let lent = |entry: usize, range: Range<u64>| {
@@ -1725,13 +1777,34 @@ fn copies_lend_tiles() {
     };
     assert!(lent(0, 5_000..7_000) && lent(1, 1_000..3_000) && lent(1, 4_096..8_192));
     assert!(lent(3, 1_000..3_000) && lent(4, 5_000..7_000));
+    // Cross-tile spans up to 4 tiles lend; 5 tiles return None.
+    assert!(lent(1, 3_000..5_000), "2-tile cross-tile span lends");
+    assert!(lent(1, 3_000..13_000), "4-tile cross-tile span lends");
+    assert!(!lent(1, 3_000..17_000), ">4 tiles returns None");
     assert!(
-        !lent(1, 3_000..5_000),
-        "a window across a tile edge is read"
+        !lent(2, 1_000..3_000),
+        "forward-only lend_copy skips reverse"
     );
-    assert!(!lent(2, 1_000..3_000), "a reverse copy is read");
     assert!(!lent(3, 8_500..9_500), "a changed window is read");
     assert!(!lent(4, 1_000..3_000), "an edited tile is read");
+    // Reverse strand lends through lend_copy_oriented and visit_copied_oriented, including known.
+    let rev_range = 3_000..5_500;
+    let span = cluster.exact_span(2, rev_range.clone()).unwrap().unwrap();
+    assert!(span.reverse);
+    let (rev_bases, rev_flag) = cluster
+        .lend_copy_oriented(2, rev_range.clone(), Some(span), |v, rev| {
+            (unpacked(v), rev)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(rev_flag);
+    cluster.read_bases(2, rev_range.clone(), &mut out).unwrap();
+    assert_eq!(reverse_complement(&rev_bases), out);
+    let packed_rev = crate::index::PackedSequence::from_cluster(cluster.clone(), 2).unwrap();
+    let (v_bases, v_rev) = packed_rev
+        .visit_copied_oriented(0, rev_range.clone(), |v, rev| (unpacked(v), rev))
+        .unwrap();
+    assert!(v_rev && reverse_complement(&v_bases) == out);
     let view = |entry: usize, range: Range<u64>| {
         let packed = crate::index::PackedSequence::from_cluster(cluster.clone(), entry).unwrap();
         packed.visit_copied(0, range, unpacked)
