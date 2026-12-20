@@ -5800,9 +5800,9 @@ impl Draft {
         }
     }
 
-    /// Maps the trimmed pending gaps of the member onto the new bases of its batch so far, then
-    /// adds stretches still unmapped (`>= least`) to `fresh` as exact pieces; returns whether
-    /// `fresh` gained new bases (leaving `fresh.orient()` deferred until another draft needs it).
+    /// Maps all trimmed pending gaps of the member against the already-oriented `fresh` batch
+    /// reference first, then appends stretches still unmapped (`>= least`) to `fresh` as exact
+    /// pieces (leaving `fresh.orient()` deferred until a later draft with pending gaps runs).
     fn add_novel(
         &mut self,
         fresh: &mut Reference,
@@ -5812,8 +5812,9 @@ impl Draft {
         allow_rescue: bool,
         stash_left: &AtomicUsize,
     ) -> Result<bool, IndexError> {
-        let mut added = false;
-        for pg in std::mem::take(&mut self.pending) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut mapped = Vec::with_capacity(pending.len());
+        for pg in pending {
             let range = self.table.contig_range(pg.contig)?;
             let (contig_start, contig_len) = (range.start, range.end - range.start);
             let mapper = Mapper {
@@ -5842,6 +5843,10 @@ impl Draft {
             if gap_len > covered {
                 sub_gaps.push(covered..gap_len);
             }
+            mapped.push((pg, contig_start, contig_len, sub_gaps));
+        }
+        let mut added = false;
+        for (pg, contig_start, contig_len, sub_gaps) in mapped {
             for sub in sub_gaps {
                 let sub_codes = &pg.codes[sub.start as usize..sub.end as usize];
                 let stretch = pg.gap.start + sub.start..pg.gap.start + sub.end;
@@ -6407,6 +6412,7 @@ impl Reference {
 
     fn strand(&self, reverse: bool) -> &[u8] {
         if reverse {
+            debug_assert_eq!(self.reverse.len() - self.reverse_at, self.forward.len());
             &self.reverse[self.reverse_at..]
         } else {
             &self.forward
