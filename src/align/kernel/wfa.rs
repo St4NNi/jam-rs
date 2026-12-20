@@ -3119,6 +3119,58 @@ pub(super) fn local_floor(
     i64::from(p.scale).checked_mul(score)
 }
 
+/// Exact necessary condition for `wfa_local_fast` to return `Ok(Some(_))` on clean inputs:
+/// at least one of `max_edits + 1` disjoint 12-mers in the mandatory interior must hit in band.
+pub(super) fn may_reach_floor(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    max_penalty: i32,
+    clean: bool,
+) -> bool {
+    if !clean {
+        return true;
+    }
+    let Some(p) = LocalPenalties::from_config(config) else {
+        return true;
+    };
+    let (m, n) = (query.len(), contig.len());
+    let k_lo = config
+        .diagonal_offset
+        .saturating_sub(i64::from(config.band_width))
+        .max(-(m as i64));
+    if k_lo > n as i64 {
+        return false;
+    }
+    let aligned_cap = m.min((n as i64 - k_lo) as usize);
+    let max_skip = (m - aligned_cap).saturating_add((max_penalty / p.sm) as usize);
+    let min_edit = p.sub.min(p.del_first).min(p.ins_ext);
+    if min_edit <= 0 {
+        return true;
+    }
+    let probes = (max_penalty / min_edit) as usize + 1;
+    let Some(interior) = m.checked_sub(2 * max_skip) else {
+        return true;
+    };
+    if interior < probes.saturating_mul(12) {
+        return true;
+    }
+    let step = interior / probes;
+    for idx in 0..probes {
+        let pos = max_skip + idx * step;
+        let Some(word) = query.get(pos..).and_then(|s| s.first_chunk::<12>()) else {
+            return true;
+        };
+        let Some((c_lo, c_hi, _)) = band_contig_span(pos, pos + 12, n, config) else {
+            return true;
+        };
+        if c_lo < c_hi && count_word(&contig[c_lo..c_hi], word, true) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Both inputs already compare by byte equality. Ambiguous traces still fall back to DP.
 pub(super) fn wfa_local_fast(
     workspace: &mut WfaWorkspace,
@@ -3227,6 +3279,7 @@ pub(super) fn wfa_local_fast(
         query_interval: (start_i, best.i as usize),
         contig_interval: (start_j, best.j as usize),
         runs,
+        dead_sides: 0,
     }))
 }
 

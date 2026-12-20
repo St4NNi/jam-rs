@@ -183,6 +183,18 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
         guide: &[(usize, usize)],
     ) -> Result<RawAlignment, AlignmentError> {
+        self.align_narrow_with(query, contig, config, guide, None)
+    }
+
+    /// Exact narrow-band DP on folded inputs with reversed `contig`, reusing a precomputed witness.
+    pub(super) fn align_narrow_with(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        guide: &[(usize, usize)],
+        known_bound: Option<i32>,
+    ) -> Result<RawAlignment, AlignmentError> {
         // Validate original geometry first so all error returns match un-narrowed DP.
         config.validate()?;
         if query.is_empty() {
@@ -203,7 +215,9 @@ impl AlignmentWorkspace {
             });
         }
         let (narrowed, floor) = if config.band_width > 8 && cells >= 4_096 {
-            let bound = witness_score(query, contig, config, guide, self.backend.vector());
+            let bound = known_bound.unwrap_or_else(|| {
+                witness_oriented::<true>(query, contig, config, guide, self.backend.vector())
+            });
             let nb = narrow_band(query.len(), contig.len(), config, bound);
             let max_s = i64::from(config.match_score) * query.len().min(contig.len()) as i64;
             let deficit = max_s.saturating_sub(i64::from(bound));
@@ -542,7 +556,19 @@ pub(super) unsafe fn striped_u8_score(
 
 /// Constructive local alignment lower bound inside `config`'s band on folded `(query, contig_rev)`.
 /// Walks monotone `guide` anchor points (with single gaps on diagonal shifts), or center diagonal.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn witness_score(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    guide: &[(usize, usize)],
+    vector: bool,
+) -> i32 {
+    witness_oriented::<true>(query, contig, config, guide, vector)
+}
+
+/// Constructive local alignment lower bound on folded `(query, contig)` (reversed when `REVERSED`).
+pub(super) fn witness_oriented<const REVERSED: bool>(
     query: &[u8],
     contig: &[u8],
     config: AlignmentConfig,
@@ -573,7 +599,7 @@ pub(super) fn witness_score(
     let mut prev: Option<(usize, usize)> = None;
     let scan = |q0: usize, c0: usize, len: usize, cur: &mut i64, best: &mut i64| {
         if len > 0 {
-            scan_segment(
+            scan_segment::<REVERSED>(
                 query,
                 contig,
                 (q0, c0, len),
@@ -583,6 +609,7 @@ pub(super) fn witness_score(
             );
         }
     };
+    let at_c = |col: usize| if REVERSED { n - 1 - col } else { col };
     for &(row, col) in guide {
         if !in_band(row, col) {
             continue;
@@ -604,8 +631,8 @@ pub(super) fn witness_score(
                     let (mut diff, mut best_diff, mut split) = (0i64, 0i64, 0usize);
                     let (r2, c2) = (row - len, col - len);
                     for t in 0..len {
-                        let m1 = query[pr + t] == contig[n - 1 - (pc + t)];
-                        let m2 = query[r2 + t] == contig[n - 1 - (c2 + t)];
+                        let m1 = query[pr + t] == contig[at_c(pc + t)];
+                        let m2 = query[r2 + t] == contig[at_c(c2 + t)];
                         diff += i64::from(m1) - i64::from(m2);
                         if diff > best_diff {
                             best_diff = diff;
@@ -641,7 +668,7 @@ pub(super) fn witness_score(
 }
 
 #[inline]
-fn scan_segment(
+fn scan_segment<const REVERSED: bool>(
     query: &[u8],
     contig: &[u8],
     (q0, c0, len): (usize, usize, usize),
@@ -652,16 +679,16 @@ fn scan_segment(
     #[cfg(target_arch = "x86_64")]
     if vector && len >= 32 {
         // SAFETY: `vector` verified AVX2 support at runtime.
-        unsafe { scan_avx2(query, contig, (q0, c0, len), scores, state) };
+        unsafe { scan_avx2::<REVERSED>(query, contig, (q0, c0, len), scores, state) };
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = vector;
-    scan_scalar(query, contig, (q0, c0, len), scores, state);
+    scan_scalar::<REVERSED>(query, contig, (q0, c0, len), scores, state);
 }
 
 #[inline]
-fn scan_scalar(
+fn scan_scalar<const REVERSED: bool>(
     query: &[u8],
     contig: &[u8],
     (q0, c0, len): (usize, usize, usize),
@@ -670,7 +697,12 @@ fn scan_scalar(
 ) {
     let n = contig.len();
     for t in 0..len {
-        if query[q0 + t] == contig[n - 1 - (c0 + t)] {
+        let cb = if REVERSED {
+            contig[n - 1 - (c0 + t)]
+        } else {
+            contig[c0 + t]
+        };
+        if query[q0 + t] == cb {
             *cur = cur.saturating_add(match_s);
             *best = (*best).max(*cur);
         } else {
@@ -681,7 +713,7 @@ fn scan_scalar(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn scan_avx2(
+unsafe fn scan_avx2<const REVERSED: bool>(
     query: &[u8],
     contig: &[u8],
     (q0, c0, len): (usize, usize, usize),
@@ -698,10 +730,12 @@ unsafe fn scan_avx2(
     while t + 32 <= len {
         // SAFETY: `q0 + t + 32 <= query.len()` and `c0 + t + 32 <= n == contig.len()`.
         let (qv, cv) = unsafe {
-            (
-                _mm256_loadu_si256(qp.add(q0 + t).cast()),
-                super::reverse_block(_mm256_loadu_si256(cp.add(n - c0 - t - 32).cast())),
-            )
+            let cv = if REVERSED {
+                super::reverse_block(_mm256_loadu_si256(cp.add(n - c0 - t - 32).cast()))
+            } else {
+                _mm256_loadu_si256(cp.add(c0 + t).cast())
+            };
+            (_mm256_loadu_si256(qp.add(q0 + t).cast()), cv)
         };
         let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(qv, cv)) as u32;
         let (mut diff, mut prev) = (!eq, 0u32);
@@ -724,7 +758,7 @@ unsafe fn scan_avx2(
     *cur = c;
     *best = b;
     if t < len {
-        scan_scalar(
+        scan_scalar::<REVERSED>(
             query,
             contig,
             (q0 + t, c0 + t, len - t),
@@ -894,6 +928,7 @@ impl AlignmentWorkspace {
             query_interval: (query_start, best.query_index),
             contig_interval: (contig_start, best.contig_index),
             runs: crate::align::cigar::runs_of(&self.operations)?,
+            dead_sides: 0,
         })
     }
 
