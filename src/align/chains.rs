@@ -247,16 +247,45 @@ const BASE_STEP: [u32; 16] = {
     step
 };
 
+/// Packed edge bases (`<= 30` 2-bit bases each) of one reference tile for seam k-mer checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TileEdges {
+    left: u64,
+    right: u64,
+    len: usize,
+}
+
+impl TileEdges {
+    pub(crate) fn full_edge(self) -> bool {
+        self.len >= 30
+    }
+}
+
 /// Pre-scanned query anchor positions of one cluster reference tile `Rep(t)`. Proves emptiness
 /// of any single-tile exact copy (forward or reverse) in O(log H) without touching tile bases.
 pub(crate) struct TileAnchors {
     hits: Box<[(u32, u32)]>,
     low_hits: Box<[u32]>,
     len: usize,
+    left_edge: u64,
+    right_edge: u64,
+    #[allow(dead_code)]
+    pub(crate) right_seam_empty: bool,
     k: u8,
     low_k: u8,
     stride: u8,
     has_low: bool,
+}
+
+/// Packs `count <= 30` 2-bit bases starting at `start` in `packed` into bits `0..2*count`.
+fn pack_edge(packed: &[u8], start: usize, count: usize) -> u64 {
+    let mut bits = 0u64;
+    for i in 0..count {
+        let at = start + i;
+        let code = u64::from((packed[at / 4] >> (2 * (at % 4))) & 3);
+        bits |= code << (2 * i);
+    }
+    bits
 }
 
 impl TileAnchors {
@@ -295,15 +324,158 @@ impl TileAnchors {
                 (hits, low_hits, low_k, true)
             }
         };
+        let edge = len.min(30);
+        let left_edge = pack_edge(packed, 0, edge);
+        let right_edge = pack_edge(packed, len - edge, edge);
         Some(Self {
             hits: hits.into_boxed_slice(),
             low_hits: low_hits.into_boxed_slice(),
             len,
+            left_edge,
+            right_edge,
+            right_seam_empty: false,
             k,
             low_k,
             stride,
             has_low,
         })
+    }
+
+    /// Whether the entire tile holds zero query anchors and zero low-complexity hits.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hits.is_empty() && self.low_hits.is_empty()
+    }
+
+    /// Packed edge bases of this tile for lock-free inter-tile seam certification.
+    pub(crate) fn edges(&self) -> TileEdges {
+        TileEdges {
+            left: self.left_edge,
+            right: self.right_edge,
+            len: self.len,
+        }
+    }
+
+    /// Records the certified emptiness state of the seam to the following tile.
+    #[allow(dead_code)]
+    pub(crate) fn set_right_seam(&mut self, empty: bool) {
+        self.right_seam_empty = empty;
+    }
+
+    /// Whether this tile index was built for a query with matching k-mer and low parameters.
+    pub(crate) fn matches_query(&self, table: &QueryTable, low: Option<&QueryTable>) -> bool {
+        !table.circular()
+            && !table.is_periodic()
+            && table.anchors().a == self.k
+            && table.anchors().stride == self.stride
+            && low.is_some() == self.has_low
+            && low.map_or(0, |l| l.anchors().a) == self.low_k
+    }
+
+    /// Whether zero anchors satisfy `empty_fits` for `table` and `max_examined`.
+    pub(crate) fn empty_zero_fits(table: &QueryTable, max_examined: u64) -> bool {
+        empty_fits(table, max_examined, 0)
+    }
+
+    /// Whether no query anchor at `phase` (modulo `stride`) and no `low` hit starts in `starts`.
+    #[allow(dead_code)]
+    pub(crate) fn range_empty(&self, starts: Range<usize>, phase: u8, has_low: bool) -> bool {
+        if starts.start >= starts.end {
+            return true;
+        }
+        if has_low && !self.low_hits.is_empty() {
+            let at = self
+                .low_hits
+                .partition_point(|&pos| pos < starts.start as u32);
+            if self
+                .low_hits
+                .get(at)
+                .is_some_and(|&pos| (pos as usize) < starts.end)
+            {
+                return false;
+            }
+        }
+        if !self.hits.is_empty() {
+            let mask = u32::from(self.stride) - 1;
+            let want = u32::from(phase) & mask;
+            let at = self
+                .hits
+                .partition_point(|&(pos, _)| pos < starts.start as u32);
+            for &(pos, _) in &self.hits[at..] {
+                if pos as usize >= starts.end {
+                    break;
+                }
+                if (pos & mask) == want {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Checks all canonical k-mers straddling `left || right` (`2*(max(a, low_k)-1)` bases)
+    /// against `table` and `low` (`below_either`). Returns `false` if a tile is too short.
+    pub(crate) fn seam_empty(
+        table: &QueryTable,
+        low: Option<&QueryTable>,
+        left: TileEdges,
+        right: TileEdges,
+        require_right: bool,
+    ) -> bool {
+        if table.circular() || table.is_periodic() {
+            return false;
+        }
+        let a = usize::from(table.anchors().a);
+        let low_k = low.map_or(0, |l| usize::from(l.anchors().a));
+        let pad = a.max(low_k).saturating_sub(1);
+        if pad > 30 || left.len < pad || (require_right && right.len < pad) {
+            return false;
+        }
+        if pad == 0 {
+            return true;
+        }
+        let l_take = left.len.min(pad);
+        let r_take = right.len.min(pad);
+        let l_edge_len = left.len.min(30);
+        let l_skip = l_edge_len - l_take;
+        let mut codes = [0u8; 60];
+        for i in 0..l_take {
+            codes[i] = ((left.right >> (2 * (l_skip + i))) & 3) as u8;
+        }
+        for i in 0..r_take {
+            codes[l_take + i] = ((right.left >> (2 * i)) & 3) as u8;
+        }
+        let total = l_take + r_take;
+        if total >= a {
+            let mask = (1u64 << (2 * a)) - 1;
+            let mut kmer = 0u64;
+            for (idx, &code) in codes[..total].iter().enumerate() {
+                kmer = ((kmer << 2) | u64::from(code)) & mask;
+                if idx + 1 >= a {
+                    let start = idx + 1 - a;
+                    if start < l_take && start + a > l_take && table.multiplicity(kmer) > 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(low) = low
+            && total >= low_k
+        {
+            let (mask, shift) = ((1u64 << (2 * low_k)) - 1, 2 * (low_k - 1));
+            let (mut kmer, mut counts) = (0u64, low_k as u32);
+            for (idx, &code) in codes[..total].iter().enumerate() {
+                let c = u64::from(code);
+                counts = counts.wrapping_add(BASE_STEP[((c << 2) | (kmer >> shift)) as usize]);
+                kmer = ((kmer << 2) | c) & mask;
+                if idx + 1 >= low_k {
+                    let start = idx + 1 - low_k;
+                    if start < l_take && start + low_k > l_take && tile_low_hit(low, counts, kmer) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Exact anchor count for an exact-copy window `range` (tile coordinates, on `reverse`
@@ -2178,5 +2350,67 @@ mod tile_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tile_seam_exact() {
+        let mut random = rng(0x711e_5ea4);
+        let a = 15usize;
+        let query = [random_bases(&mut random, 400), vec![b'A'; 40]].concat();
+        let (table, low_all) = QueryTable::split(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let low = (low_all.max_occurrences() > 0).then_some(&low_all);
+        let left_clean = random_bases(&mut random, 128);
+        let right_clean = random_bases(&mut random, 128);
+        let mut t_left =
+            TileAnchors::build(&table, low, &pack_tile(&left_clean), left_clean.len()).unwrap();
+        let t_right =
+            TileAnchors::build(&table, low, &pack_tile(&right_clean), right_clean.len()).unwrap();
+        assert!(t_left.is_empty() && t_right.is_empty());
+        assert!(t_left.range_empty(0..left_clean.len(), 0, low.is_some()));
+        let seam_ok = TileAnchors::seam_empty(&table, low, t_left.edges(), t_right.edges(), true);
+        assert!(seam_ok);
+        t_left.set_right_seam(seam_ok);
+        assert!(t_left.right_seam_empty);
+        // Plant an exact query 15-mer (and its reverse complement) straddling every split offset.
+        for word in [
+            &query[80..80 + a],
+            reverse_complement(&query[80..80 + a]).as_slice(),
+        ] {
+            for split in 1..a {
+                let mut l = left_clean.clone();
+                let mut r = right_clean.clone();
+                let l_len = l.len();
+                l[l_len - split..].copy_from_slice(&word[..split]);
+                r[..a - split].copy_from_slice(&word[split..]);
+                let tl = TileAnchors::build(&table, low, &pack_tile(&l), l.len()).unwrap();
+                let tr = TileAnchors::build(&table, low, &pack_tile(&r), r.len()).unwrap();
+                assert!(
+                    !TileAnchors::seam_empty(&table, low, tl.edges(), tr.edges(), true),
+                    "split={split}"
+                );
+            }
+        }
+        // Plant a low-complexity poly-A run straddling the seam.
+        let mut l = left_clean.clone();
+        let mut r = right_clean.clone();
+        let l_len = l.len();
+        l[l_len - 8..].fill(b'A');
+        r[..8].fill(b'A');
+        let tl = TileAnchors::build(&table, low, &pack_tile(&l), l.len()).unwrap();
+        let tr = TileAnchors::build(&table, low, &pack_tile(&r), r.len()).unwrap();
+        assert!(tl.is_empty() && tr.is_empty());
+        assert!(!TileAnchors::seam_empty(
+            &table,
+            low,
+            tl.edges(),
+            tr.edges(),
+            true
+        ));
     }
 }

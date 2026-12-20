@@ -301,7 +301,13 @@ struct TileEntry {
     tile: usize,
     hash: u64,
     anchors: TileAnchors,
+    /// Cached seam state to `tile + 1`: `0` = unchecked, `1` = empty, `2` = non-empty.
+    right_seam: AtomicU8,
 }
+
+const SEAM_UNKNOWN: u8 = 0;
+const SEAM_EMPTY: u8 = 1;
+const SEAM_HIT: u8 = 2;
 
 /// Fixed table-slot overhead charged per cached tile index beside its anchor arrays.
 const TILE_OVERHEAD: usize = 5 * (size_of::<TileEntry>() + 1);
@@ -652,6 +658,7 @@ impl ExactReuse {
                 tile,
                 hash,
                 anchors,
+                right_seam: AtomicU8::new(SEAM_UNKNOWN),
             };
             table.insert_unique(hash, entry, |e| e.hash);
             self.has_tiles.store(true, Ordering::Release);
@@ -660,6 +667,140 @@ impl ExactReuse {
             Some(anchors) => TileProbe::Empty(anchors),
             None => TileProbe::NonEmpty,
         }
+    }
+
+    /// Certifies a contiguous range of cluster reference tiles empty (`Some(0)`) without reading
+    /// window slices, iff every tile in `tiles` has zero anchors/low hits and every adjacent pair
+    /// `(t, t + 1)` has an empty canonical seam.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_certified_tiles(
+        &self,
+        cluster: u64,
+        tiles: Range<usize>,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        len: u64,
+        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> Option<usize> {
+        if super::window::proofs_disabled()
+            || tiles.is_empty()
+            || len < u64::from(config.anchors.a)
+            || query.table.circular()
+            || query.table.is_periodic()
+        {
+            return None;
+        }
+        let len_usize = usize::try_from(len).ok()?;
+        u32::try_from(len).ok()?;
+        let low = query.low.as_ref();
+        if low.is_some() && len_usize > config.max_dense_bytes {
+            return None;
+        }
+        if !TileAnchors::empty_zero_fits(&query.table, config.max_examined) {
+            return None;
+        }
+        // Reject immediately if any already-cached tile or seam in `tiles` is known non-empty.
+        if self.has_tiles.load(Ordering::Acquire)
+            && let Some(shards) = self.tiles.get()
+        {
+            for tile in tiles.clone() {
+                let hash = hash_of(&(cluster, tile));
+                let table = read_lock(&shards[shard_of(hash)]);
+                if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
+                    if !entry.anchors.is_empty() || !entry.anchors.matches_query(&query.table, low)
+                    {
+                        return None;
+                    }
+                    if tile + 1 < tiles.end && entry.right_seam.load(Ordering::Acquire) == SEAM_HIT
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut prev = None;
+        for tile in tiles.clone() {
+            let hash = hash_of(&(cluster, tile));
+            let cached = self.tiles.get().and_then(|shards| {
+                let table = read_lock(&shards[shard_of(hash)]);
+                let entry = table.find(hash, |e| e.cluster == cluster && e.tile == tile)?;
+                let ok = entry.anchors.is_empty() && entry.anchors.matches_query(&query.table, low);
+                Some((
+                    ok,
+                    entry.anchors.edges(),
+                    entry.right_seam.load(Ordering::Acquire),
+                ))
+            });
+            let (edges, seam_state) = match cached {
+                Some((false, _, _)) => return None,
+                Some((true, edges, seam)) => (edges, seam),
+                None => {
+                    let (loaded_cluster, _, tile_bases, packed) = load_tile(tile)?;
+                    debug_assert_eq!(loaded_cluster, cluster);
+                    let anchors = TileAnchors::build(&query.table, low, &packed, tile_bases)?;
+                    let ok = anchors.is_empty() && anchors.matches_query(&query.table, low);
+                    let edges = anchors.edges();
+                    let bytes = TILE_OVERHEAD + anchors.bytes();
+                    let mut table = write_lock(&self.tiles_shards()[shard_of(hash)]);
+                    let seam = if let Some(entry) =
+                        table.find(hash, |e| e.cluster == cluster && e.tile == tile)
+                    {
+                        entry.right_seam.load(Ordering::Acquire)
+                    } else {
+                        if self.reserve_tile(bytes) {
+                            let entry = TileEntry {
+                                cluster,
+                                tile,
+                                hash,
+                                anchors,
+                                right_seam: AtomicU8::new(SEAM_UNKNOWN),
+                            };
+                            table.insert_unique(hash, entry, |e| e.hash);
+                            self.has_tiles.store(true, Ordering::Release);
+                        }
+                        SEAM_UNKNOWN
+                    };
+                    drop(table);
+                    if !ok {
+                        return None;
+                    }
+                    (edges, seam)
+                }
+            };
+            if let Some((prev_tile, prev_edges, prev_seam)) = prev {
+                match prev_seam {
+                    SEAM_EMPTY => {}
+                    SEAM_HIT => return None,
+                    _ => {
+                        let require_right = tile + 1 < tiles.end;
+                        let ok = TileAnchors::seam_empty(
+                            &query.table,
+                            low,
+                            prev_edges,
+                            edges,
+                            require_right,
+                        );
+                        let state = if ok { SEAM_EMPTY } else { SEAM_HIT };
+                        if (require_right || edges.full_edge() || !ok)
+                            && let Some(shards) = self.tiles.get()
+                        {
+                            let p_hash = hash_of(&(cluster, prev_tile));
+                            let table = read_lock(&shards[shard_of(p_hash)]);
+                            if let Some(entry) =
+                                table.find(p_hash, |e| e.cluster == cluster && e.tile == prev_tile)
+                            {
+                                entry.right_seam.store(state, Ordering::Release);
+                            }
+                        }
+                        if !ok {
+                            return None;
+                        }
+                    }
+                }
+            }
+            prev = Some((tile, edges, seam_state));
+        }
+        Some(0)
     }
 
     /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
@@ -1678,5 +1819,56 @@ mod tests {
         assert!(reuse.has_copy(true, &spans, &at_end, &key));
         drop(lead);
         assert!(!reuse.has_copy(true, &spans, &at_end, &key));
+    }
+
+    #[test]
+    fn certified_tiles_exact() {
+        use crate::test_support::{random_bases, rng};
+        let pack = |bases: &[u8]| -> Arc<[u8]> {
+            let mut out = vec![0u8; bases.len().div_ceil(4)];
+            for (idx, &b) in bases.iter().enumerate() {
+                let code = match b {
+                    b'A' => 0u8,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                out[idx / 4] |= code << (2 * (idx % 4));
+            }
+            Arc::from(out)
+        };
+        let mut random = rng(0xce27_711e);
+        let query_bases = random_bases(&mut random, 400);
+        let config = AlignStageConfig::default();
+        let query = PreparedQuery::new(&query_bases, false, &config).unwrap();
+        let t0 = random_bases(&mut random, 256);
+        let t1 = random_bases(&mut random, 256);
+        let t2 = random_bases(&mut random, 256);
+        let tiles = [pack(&t0), pack(&t1), pack(&t2)];
+        let reuse = ExactReuse::new(4 << 20);
+        let mut loads = 0usize;
+        let proved = reuse.prove_certified_tiles(7, 0..3, &query, &config, 600, |t| {
+            loads += 1;
+            Some((7, (t * 256) as u64, 256, Arc::clone(&tiles[t])))
+        });
+        assert_eq!(proved, Some(0));
+        assert_eq!(loads, 3);
+        // Second call hits cached tiles and cached seams with zero tile loads.
+        let again = reuse.prove_certified_tiles(7, 0..3, &query, &config, 600, |_| {
+            loads += 1;
+            None
+        });
+        assert_eq!(again, Some(0));
+        assert_eq!(loads, 3);
+        // A seam-straddling query k-mer between tiles 0 and 1 must reject certification.
+        let mut s0 = t0.clone();
+        let mut s1 = t1.clone();
+        s0[256 - 7..].copy_from_slice(&query_bases[40..47]);
+        s1[..8].copy_from_slice(&query_bases[47..55]);
+        let seam_tiles = [pack(&s0), pack(&s1)];
+        let rej = reuse.prove_certified_tiles(8, 0..2, &query, &config, 400, |t| {
+            Some((8, (t * 256) as u64, 256, Arc::clone(&seam_tiles[t])))
+        });
+        assert_eq!(rej, None);
     }
 }
