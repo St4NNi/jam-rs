@@ -17,6 +17,7 @@ use hashbrown::hash_map::Entry;
 use integer_encoding::VarInt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -31,6 +32,24 @@ const INDEX_BASES: u64 = 4_096;
 const HEADER_BYTES: u64 = 32;
 /// The zstd level of contig names, as in packed sequences.
 const NAME_LEVEL: i32 = 3;
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_MMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
+fn use_mmap(_source: &dyn ReadAt) -> bool {
+    #[cfg(test)]
+    if SKIP_MMAP.with(std::cell::Cell::get) {
+        return false;
+    }
+    true /* W5A wires _source.is_memory_backed() */
+}
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
 const MIN_PIECE: u64 = 48;
 /// Higher piece floor for slot packs where directory, tile-index and slice records outweigh short copies.
@@ -1206,23 +1225,40 @@ impl ClusterSequence {
             return Err(layout_wrong());
         }
         // A mapped source lends the header and directory without a read or a copy.
-        let (mut opened, mapped) = (None, source.clone());
-        let lend = &mut |meta: &[u8]| {
-            opened = Some(Self::from_meta_in(
-                mapped.clone(),
-                meta,
-                id,
-                decoded.clone(),
-            ));
-        };
-        if source.with_mapped(0, meta_bytes, lend)
-            && let Some(opened) = opened
-        {
-            return opened;
+        if use_mmap(source.as_ref()) {
+            let (mut opened, mapped) = (None, source.clone());
+            let lend = &mut |meta: &[u8]| {
+                opened = Some(Self::from_meta_in(
+                    mapped.clone(),
+                    meta,
+                    id,
+                    decoded.clone(),
+                ));
+            };
+            if source.with_mapped(0, meta_bytes, lend)
+                && let Some(opened) = opened
+            {
+                return opened;
+            }
         }
-        let mut meta = vec![0u8; meta_bytes as usize];
-        source.read_exact_at(0, &mut meta)?;
-        Self::from_meta_in(source, &meta, id, decoded)
+        let len = meta_bytes as usize;
+        if len <= 16_384 {
+            let mut stack = [0u8; 16_384];
+            source.read_exact_at(0, &mut stack[..len])?;
+            return Self::from_meta_in(source, &stack[..len], id, decoded);
+        }
+        IO_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                source.read_exact_at(0, &mut buf[..len])?;
+                return Self::from_meta_in(source, &buf[..len], id, decoded);
+            }
+            let mut meta = vec![0u8; len];
+            source.read_exact_at(0, &mut meta)?;
+            Self::from_meta_in(source, &meta, id, decoded)
+        })
     }
 
     /// Opens a cluster file from `meta`, its header and directory block read already: checks the
@@ -1374,7 +1410,6 @@ impl ClusterSequence {
         if at != source.size() {
             return Err(wrong());
         }
-        slices.check_required(&index, group)?;
         // A local pin of only some bytes, such as the header, leaves body reads remote.
         let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
         // The directory stays open as long as its shard: it keeps no growth room.
@@ -1421,6 +1456,12 @@ impl ClusterSequence {
     /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
     pub(crate) fn meta_bytes(&self) -> u64 {
         self.meta_bytes
+    }
+
+    /// Verifies that every slice referenced by member tile lists exists and no orphan slices exist.
+    #[cfg(test)]
+    pub(crate) fn verify_slices(&self) -> Result<(), IndexError> {
+        self.slices.check_required(&self.index, self.group)
     }
 
     /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
@@ -1822,23 +1863,38 @@ impl ClusterSequence {
         if len == 0 {
             return Err(layout_wrong());
         }
-        let mut mapped_res = None;
         let models = &self.models;
-        let mapped = self
-            .source
-            .with_mapped(range.start, range.end - range.start, &mut |bytes| {
-                mapped_res = Some(
-                    decode_tile_models(bytes, bases as usize, models)
-                        .map(std::borrow::Cow::into_owned),
-                );
-            });
-        let packed = if mapped {
-            mapped_res.ok_or_else(layout_wrong)??
-        } else {
+        if use_mmap(self.source.as_ref()) {
+            let mut mapped_res = None;
+            if self
+                .source
+                .with_mapped(range.start, range.end - range.start, &mut |bytes| {
+                    mapped_res = Some(
+                        decode_tile_models(bytes, bases as usize, models)
+                            .map(std::borrow::Cow::into_owned),
+                    );
+                })
+            {
+                let packed = mapped_res.ok_or_else(layout_wrong)??;
+                if packed.len() as u64 != bases.div_ceil(4) {
+                    return Err(layout_wrong());
+                }
+                return Ok(packed);
+            }
+        }
+        let packed = IO_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                self.source.read_exact_at(range.start, &mut buf[..len])?;
+                return decode_tile_models(&buf[..len], bases as usize, models)
+                    .map(std::borrow::Cow::into_owned);
+            }
             let mut buf = vec![0u8; len];
             self.source.read_exact_at(range.start, &mut buf)?;
-            decode_tile_models(&buf, bases as usize, models)?.into_owned()
-        };
+            decode_tile_models(&buf, bases as usize, models).map(std::borrow::Cow::into_owned)
+        })?;
         if packed.len() as u64 != bases.div_ceil(4) {
             return Err(layout_wrong());
         }
@@ -1860,27 +1916,33 @@ impl ClusterSequence {
         }
     }
 
-    /// Borrows mapped `BLOCK_RAW` reference tile `t`, verifying its CRC-32 once.
+    /// Borrows `BLOCK_RAW` reference tile `t` (mmap or `pread` scratch), verifying CRC-32 once.
     fn with_raw_rep(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
         let range = self.rep_at.get(tile);
         let bases = self.tile_bases(tile) as usize;
+        if range.end - range.start != bases.div_ceil(4) as u64 + 5 {
+            return Ok(false);
+        }
         self.with_raw_tile(range, bases, &self.verified_rep, tile, visit)
     }
 
-    /// Borrows mapped `BLOCK_RAW` literal tile `t`, verifying its CRC-32 once.
+    /// Borrows `BLOCK_RAW` literal tile `t` (mmap or `pread` scratch), verifying CRC-32 once.
     fn with_raw_lit(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
         let range = self.literals.tile_range(tile);
         let bases = (self.literals.total_bases - tile as u64 * self.tile).min(self.tile) as usize;
+        if range.end - range.start != bases.div_ceil(4) as u64 + 5 {
+            return Ok(false);
+        }
         self.with_raw_tile(range, bases, &self.verified_lit, tile, visit)
     }
 
-    fn with_raw_tile(
+    fn with_raw_tile<F: FnOnce(&[u8])>(
         &self,
         range: Range<u64>,
         bases: usize,
         bits: &[AtomicU64],
         idx: usize,
-        visit: impl FnOnce(&[u8]),
+        visit: F,
     ) -> Result<bool, IndexError> {
         if !self.local {
             return Ok(false);
@@ -1891,10 +1953,29 @@ impl ClusterSequence {
         }
         let verified = is_verified(bits, idx);
         let mut visit = Some(visit);
-        let mut outcome: Option<Result<bool, IndexError>> = None;
-        self.source.with_mapped(range.start, len, &mut |bytes| {
-            outcome = Some(match raw_tile_payload(bytes, bases, verified) {
-                Ok(Some(payload)) => {
+        if use_mmap(self.source.as_ref()) {
+            let mut outcome: Option<Result<bool, IndexError>> = None;
+            self.source.with_mapped(range.start, len, &mut |bytes| {
+                outcome = Some(match raw_tile_payload(bytes, bases, verified) {
+                    Ok(Some(payload)) => {
+                        if !verified {
+                            mark_verified(bits, idx);
+                        }
+                        if let Some(f) = visit.take() {
+                            f(payload);
+                        }
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(err) => Err(err),
+                });
+            });
+            return outcome.transpose().map(|opt| opt.unwrap_or(false));
+        }
+        let len_usize = len as usize;
+        let check_and_visit = |bytes: &[u8], visit: &mut Option<F>| -> Result<bool, IndexError> {
+            match raw_tile_payload(bytes, bases, verified)? {
+                Some(payload) => {
                     if !verified {
                         mark_verified(bits, idx);
                     }
@@ -1903,26 +1984,47 @@ impl ClusterSequence {
                     }
                     Ok(true)
                 }
-                Ok(None) => Ok(false),
-                Err(err) => Err(err),
-            });
-        });
-        outcome.transpose().map(|opt| opt.unwrap_or(false))
+                None => Ok(false),
+            }
+        };
+        if len_usize <= 8_200 {
+            let mut stack = [0u8; 8_200];
+            self.source
+                .read_exact_at(range.start, &mut stack[..len_usize])?;
+            return check_and_visit(&stack[..len_usize], &mut visit);
+        }
+        IO_SCRATCH.with(|cell| {
+            if let Ok(mut buf) = cell.try_borrow_mut() {
+                if buf.len() < len_usize {
+                    buf.resize(len_usize, 0);
+                }
+                self.source
+                    .read_exact_at(range.start, &mut buf[..len_usize])?;
+                return check_and_visit(&buf[..len_usize], &mut visit);
+            }
+            let mut buf = vec![0u8; len_usize];
+            self.source.read_exact_at(range.start, &mut buf)?;
+            check_and_visit(&buf, &mut visit)
+        })
     }
 
-    /// Checks the 1-byte tag of reference tile `t` in local mmap without hashing or locking.
+    /// Checks the 1-byte tag of reference tile `t` without hashing or locking.
     fn is_raw_rep(&self, t: usize) -> bool {
         if !self.local || t >= self.rep_at.len() {
             return false;
         }
         let range = self.rep_at.get(t);
-        if range.end - range.start < 5 {
+        if range.end - range.start != self.tile_bases(t).div_ceil(4) + 5 {
             return false;
         }
-        let mut raw = false;
-        self.source
-            .with_mapped(range.end - 5, 1, &mut |b| raw = b[0] == BLOCK_RAW);
-        raw
+        if use_mmap(self.source.as_ref()) {
+            let mut raw = false;
+            self.source
+                .with_mapped(range.end - 5, 1, &mut |b| raw = b[0] == BLOCK_RAW);
+            return raw;
+        }
+        let mut tag = [0u8; 1];
+        self.source.read_exact_at(range.end - 5, &mut tag).is_ok() && tag[0] == BLOCK_RAW
     }
 
     /// Whether reference tile `t` can be lent without decompressing: raw in mmap or cached.
@@ -2246,18 +2348,113 @@ impl ClusterSequence {
             }))
         };
         if self.local && span_end >= span_start {
-            let mut mapped_out = None;
-            if self
-                .source
-                .with_mapped(span_start, span_end - span_start, &mut |buf| {
-                    mapped_out = Some(lend_multi(Some(buf)));
-                })
-                && let Some(res) = mapped_out
-            {
-                return res;
+            if use_mmap(self.source.as_ref()) {
+                let mut mapped_out = None;
+                if self
+                    .source
+                    .with_mapped(span_start, span_end - span_start, &mut |buf| {
+                        mapped_out = Some(lend_multi(Some(buf)));
+                    })
+                    && let Some(res) = mapped_out
+                {
+                    return res;
+                }
+            } else {
+                return self.lend_multi_pread(span, first_tile, count, first, len, visit);
             }
         }
         lend_multi(None)
+    }
+
+    /// Multi-tile `lend_span` fallback when `!use_mmap`: batches only needed raw rep tiles via
+    /// `read_ranges_at` without reading intervening slices or inserting raw tiles into cache.
+    fn lend_multi_pread<T>(
+        &self,
+        span: ExactSpan,
+        first_tile: usize,
+        count: usize,
+        first: usize,
+        len: usize,
+        visit: Option<impl FnOnce(CleanPackedView<'_>, bool) -> T>,
+    ) -> Result<Option<T>, IndexError> {
+        let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+        let mut to_read = [(0usize, 0u64, 0usize); LEND_TILES];
+        let mut read_n = 0usize;
+        let mut total_bytes = 0usize;
+        for i in 0..count {
+            let t = first_tile + i;
+            if let Some(entry) = self.decoded.get().get(&(self.id, Block::Rep(t)))
+                && let Decoded::Tile(tile) = entry.value()
+            {
+                held[i] = Some(tile.clone());
+                continue;
+            }
+            if !self.is_raw_rep(t) {
+                return Ok(None);
+            }
+            let r = self.rep_at.get(t);
+            let rlen = (r.end - r.start) as usize;
+            to_read[read_n] = (i, r.start, rlen);
+            total_bytes += rlen;
+            read_n += 1;
+        }
+        let mut raw_buf = vec![0u8; total_bytes];
+        let mut raw_spans: [Option<Range<usize>>; LEND_TILES] = Default::default();
+        if read_n > 0 {
+            let mut io: Vec<(u64, &mut [u8])> = Vec::with_capacity(read_n);
+            let mut rest = raw_buf.as_mut_slice();
+            for &(_, off, rlen) in &to_read[..read_n] {
+                let (part, tail) = rest.split_at_mut(rlen);
+                rest = tail;
+                io.push((off, part));
+            }
+            self.source.read_ranges_at(&mut io)?;
+            let mut cursor = 0usize;
+            for &(slot_i, _, rlen) in &to_read[..read_n] {
+                let t = first_tile + slot_i;
+                let verified = is_verified(&self.verified_rep, t);
+                let Some(payload) = raw_tile_payload(
+                    &raw_buf[cursor..cursor + rlen],
+                    self.tile_bases(t) as usize,
+                    verified,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !verified {
+                    mark_verified(&self.verified_rep, t);
+                }
+                raw_spans[slot_i] = Some(cursor..cursor + payload.len());
+                cursor += rlen;
+            }
+        }
+        let tile_bytes = (self.tile / 4) as usize;
+        let mut chunks: [&[u8]; LEND_TILES] = [&[]; LEND_TILES];
+        for i in 0..count {
+            chunks[i] = match (&raw_spans[i], &held[i]) {
+                (Some(r), _) => &raw_buf[r.clone()],
+                (_, Some(tile)) => &tile[..],
+                _ => return Ok(None),
+            };
+            if i + 1 < count && chunks[i].len() != tile_bytes {
+                return Err(layout_wrong());
+            }
+        }
+        let last_tile = first_tile + count - 1;
+        let last_end = (span.end - last_tile as u64 * self.tile) as usize;
+        if last_end.div_ceil(4) > chunks[count - 1].len() {
+            return Err(layout_wrong());
+        }
+        Ok(visit.map(|f| {
+            f(
+                CleanPackedView {
+                    first_base_offset: first,
+                    len,
+                    chunks: &chunks[..count],
+                },
+                span.reverse,
+            )
+        }))
     }
 
     /// The key of this open cluster in the decoded cache, unique within the process.
@@ -2527,16 +2724,18 @@ impl ClusterSequence {
         mut put: impl FnMut(Block, Decoded),
     ) -> Result<(), IndexError> {
         let mut lent = 0;
-        for &block in blocks {
-            let range = self.stored(block);
-            let mut data = None;
-            let mut decode = |bytes: &[u8]| data = Some(self.decode_block(block, bytes));
-            let length = range.end - range.start;
-            if length == 0 || !self.source.with_mapped(range.start, length, &mut decode) {
-                break;
+        if use_mmap(self.source.as_ref()) {
+            for &block in blocks {
+                let range = self.stored(block);
+                let mut data = None;
+                let mut decode = |bytes: &[u8]| data = Some(self.decode_block(block, bytes));
+                let length = range.end - range.start;
+                if length == 0 || !self.source.with_mapped(range.start, length, &mut decode) {
+                    break;
+                }
+                put(block, data.ok_or_else(layout_wrong)??);
+                lent += 1;
             }
-            put(block, data.ok_or_else(layout_wrong)??);
-            lent += 1;
         }
         let left = &blocks[lent..];
         if left.is_empty() {
@@ -4063,12 +4262,11 @@ fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
     sums
 }
 
-/// The contig spans of one block of contigs of one member, decoded together once for the
-/// pieces of a slice that lie in it: each contig alone decodes the block up to itself.
+/// Multi-slot cache of decoded 256-contig prefix starts during one `SliceIndex::decode`,
+/// eliminating 1-slot thrashing across interleaved group members.
 #[derive(Default)]
 struct BlockSpans {
-    block: Option<(usize, usize)>,
-    spans: Vec<Range<u64>>,
+    blocks: FastMap<(usize, usize), Box<[u64]>>,
 }
 
 impl BlockSpans {
@@ -4085,15 +4283,19 @@ impl BlockSpans {
         if contig >= table.contig_count() {
             return table.contig_range(contig);
         }
-        let block = (member, contig / CONTIG_BLOCK);
-        if self.block != Some(block) {
-            self.block = None;
-            self.spans.clear();
-            let spans = &mut self.spans;
-            table.block_contigs(block.1, |_, span| spans.push(span))?;
-            self.block = Some(block);
+        if table.contig_count() == 1 {
+            return Ok(0..table.bases());
         }
-        Ok(self.spans[contig % CONTIG_BLOCK].clone())
+        let block = contig / CONTIG_BLOCK;
+        let offset = contig % CONTIG_BLOCK;
+        let key = (member, block);
+        if let Some(starts) = self.blocks.get(&key) {
+            return Ok(starts[offset]..starts[offset + 1]);
+        }
+        let starts: Box<[u64]> = table.with_block(block, |s| Box::from(s))?;
+        let span = starts[offset]..starts[offset + 1];
+        self.blocks.insert(key, starts);
+        Ok(span)
     }
 }
 

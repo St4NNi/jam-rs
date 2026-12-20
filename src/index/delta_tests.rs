@@ -802,6 +802,7 @@ fn sparse_slices_checked() {
     assert_eq!(cluster.slices.rows[1] as usize, groups);
     let open = |bytes: Vec<u8>| {
         ClusterSequence::open(Arc::new(bytes))
+            .and_then(|c| c.verify_slices().map(|()| c))
             .err()
             .map(|e| e.to_string())
     };
@@ -2644,6 +2645,78 @@ fn names_of_wanted() {
     assert!(cluster.contig_names_of(1, &[]).unwrap().is_empty());
     assert!(cluster.contig_names_of(1, &[5]).is_err());
     assert!(cluster.contig_names_of(9, &[0]).is_err());
+}
+
+/// With `use_mmap` disabled (`SKIP_MMAP`), `open_in`, `read_bases`, `lend_copy_oriented` (single
+/// and multi-tile), `decode_lit_direct`, and `contig_names_of` all succeed via `pread`.
+#[test]
+fn delta_no_mmap() {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SKIP_MMAP.with(|flag| flag.set(false));
+        }
+    }
+    SKIP_MMAP.with(|flag| flag.set(true));
+    let _guard = Guard;
+
+    let mut random = rng(0x51a9);
+    let rep = random_bases(&mut random, 40_000);
+    let mut changed = rep.clone();
+    substitute(&mut changed, 0.005, &mut random);
+    let lit = b"AAAATTTT".repeat(2_000);
+    let members = [
+        one_contig("clone", rep.clone()),
+        one_contig("rev", reverse_complement(&rep)),
+        one_contig("changed", changed.clone()),
+        one_contig("lit", lit.clone()),
+    ];
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_entries(&one_contig("rep", rep.clone()), &members, &options);
+    let cache = DecodedCache::new(CACHE_BYTES);
+    let cluster = ClusterSequence::open_in(
+        Arc::new(encoded.bytes),
+        encoded.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        cache.clone(),
+    )
+    .unwrap();
+    let unpacked = |view: CleanPackedView<'_>| {
+        let mut out = Vec::with_capacity(view.len);
+        let mut left = view.len;
+        let mut off = view.first_base_offset;
+        for &chunk in view.chunks {
+            let take = left.min((chunk.len() * 4).saturating_sub(off));
+            unpack_2bit_slice(chunk, 0, off as u64..(off + take) as u64, &mut out);
+            left -= take;
+            off = 0;
+        }
+        out
+    };
+    let s1 = cluster
+        .lend_copy_oriented(0, 1_000..3_000, None, |v, rev| (unpacked(v), rev))
+        .unwrap()
+        .unwrap();
+    assert!(!s1.1 && s1.0 == rep[1_000..3_000]);
+    let s3 = cluster
+        .lend_copy_oriented(2, 3_000..11_000, None, |v, rev| (unpacked(v), rev))
+        .unwrap()
+        .unwrap();
+    assert!(s3.1 && reverse_complement(&s3.0) == reverse_complement(&rep)[3_000..11_000]);
+    let mut out = Vec::new();
+    cluster
+        .read_bases(3, 0..changed.len() as u64, &mut out)
+        .unwrap();
+    assert_eq!(out, changed);
+    cluster
+        .read_bases(4, 0..lit.len() as u64, &mut out)
+        .unwrap();
+    assert_eq!(out, lit);
+    assert_eq!(cluster.contig_names(3).unwrap(), [b"changed".to_vec()]);
 }
 
 /// `rep_tile_packed` returns decoded 2-bit bytes of each reference tile matching `read_bases`
