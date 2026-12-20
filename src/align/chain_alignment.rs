@@ -11,7 +11,7 @@ use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
 use super::kernel::{
     AlignmentInput, RawAlignment, WfaProbe, band_contig_span, count_word, finish,
-    reverse_complement_into, reverse_direct,
+    reverse_complement_into,
 };
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
@@ -390,6 +390,11 @@ fn align_chain_kernel_with_buf(
     let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
     let coverage = (chain.anchors.len() as u64).saturating_mul(u64::from(table.anchors().stride));
+    let spacer_bounded = !table.circular()
+        && table
+            .piece_bounds(geometry.first_query, geometry.first_query + geometry.span)
+            .is_some();
+    let max_flank = if spacer_bounded { 2_048 } else { 512 };
     let widest = geometry.stretch(geometry.extension);
     let widest_right = widest.query_span - widest.left - geometry.span.min(widest.query_span);
     // A window that reaches at most the margin beyond the chain always counts as run into: the
@@ -450,23 +455,14 @@ fn align_chain_kernel_with_buf(
             contig_offset: offset + forward_low,
         };
         let right = query_span - left - geometry.span.min(query_span);
-        let cap = if (chain.anchors.len() == 1 && query_span >= 128)
-            || geometry.margin.saturating_sub(u64::from(DRIFT_MARGIN)) > 160
-            || (query_span >= 256 && coverage.saturating_mul(2) < geometry.span)
-        {
-            0
-        } else if geometry.band <= 256 && coverage.saturating_mul(2) >= geometry.span {
-            512
-        } else {
-            160
-        };
+        let drift = geometry.margin.saturating_sub(u64::from(DRIFT_MARGIN));
         points.clear();
-        if cap > 0
+        if drift <= 160
             && chain.anchors.len() > 1
             && geometry.band <= 256
             && geometry.span >= 256
-            && coverage.saturating_mul(3) >= geometry.span.saturating_mul(2)
-            && left.max(right) <= 512
+            && coverage.saturating_mul(4) >= geometry.span
+            && left.max(right) <= max_flank
         {
             let mut next = 0;
             for (anchor, &offset) in chain.anchors.iter().zip(&chain.offsets) {
@@ -475,10 +471,22 @@ fn align_chain_kernel_with_buf(
                         left as usize + offset as usize,
                         (u64::from(anchor.contig) - contig_low) as usize,
                     ));
-                    next = offset.saturating_add(512);
+                    next = offset.saturating_add(256);
                 }
             }
         }
+        let cap = if (chain.anchors.len() == 1 && query_span >= 128)
+            || drift > 160
+            || (points.is_empty()
+                && query_span >= 256
+                && coverage.saturating_mul(2) < geometry.span)
+        {
+            0
+        } else if geometry.band <= 256 && coverage.saturating_mul(2) >= geometry.span {
+            512
+        } else {
+            160
+        };
         guide.clear();
         let mut last_diag = i64::MIN;
         for (idx, (anchor, &off)) in chain.anchors.iter().zip(&chain.offsets).enumerate() {
@@ -502,10 +510,8 @@ fn align_chain_kernel_with_buf(
         let keyed = cache
             .filter(|cache| input.contig.len() <= cache.max_target())
             .map(|cache| {
-                let direct =
-                    chain.strand.is_reverse() && reverse_direct(input, scores, probe, query_clean);
-                // The kernel reads this reverse complement, so it is the target to compare.
-                let target = if chain.strand.is_reverse() && !direct {
+                // Orient reverse slices so both strands share unified cache entries.
+                let target = if chain.strand.is_reverse() {
                     reverse_complement_into(input.contig, oriented);
                     oriented.as_slice()
                 } else {
@@ -518,7 +524,7 @@ fn align_chain_kernel_with_buf(
                 };
                 let key = CacheKey {
                     table_id: table.table_id(),
-                    direct,
+                    direct: false,
                     scores,
                     query_key,
                     query_span,
@@ -538,10 +544,10 @@ fn align_chain_kernel_with_buf(
         } else {
             let computed = match keyed {
                 // The target is the slice as oriented for the key, so it is not oriented again.
-                Some((_, key, target)) if !key.direct => {
+                Some((_, _, target)) => {
                     workspace.align_raw_oriented(input.query, target, scores, probe, query_clean)
                 }
-                _ => workspace.align_raw_probed(input, chain.strand, scores, probe, query_clean),
+                None => workspace.align_raw_probed(input, chain.strand, scores, probe, query_clean),
             };
             match computed {
                 Ok(mut raw) => {
@@ -562,12 +568,28 @@ fn align_chain_kernel_with_buf(
                 Err(error) => return Err(error),
             }
         };
+        let dead_sides = raw.dead_sides();
         let alignment = finish(raw, input, chain.strand)?;
         let (aligned_start, aligned_end) = (
             alignment.query_interval.start - query_start,
             alignment.query_interval.end - query_start,
         );
-        let (left_done, right_done) = geometry.exhausted_sides(&stretch, &widest);
+        let (mut left_done, mut right_done) = geometry.exhausted_sides(&stretch, &widest);
+        // A side certified dead across a 64-N spacer cannot extend further unless the band clipped.
+        if (dead_sides & 1) != 0
+            && (contig_low == 0
+                || aligned_start as i64 + scores.diagonal_offset - i64::from(scores.band_width)
+                    >= 0)
+        {
+            left_done = true;
+        }
+        if (dead_sides & 2) != 0
+            && (contig_high == window.len() as u64
+                || aligned_end as i64 + scores.diagonal_offset + i64::from(scores.band_width)
+                    <= input.contig.len() as i64)
+        {
+            right_done = true;
+        }
         // Keep widening when the full query would trigger endpoint completion.
         let needs_complete = !table.circular()
             && query_span < length
@@ -1160,3 +1182,163 @@ struct Stretch {
 #[cfg(test)]
 #[path = "chain_alignment_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::align::{AnchorConfig, CHAINING_BYTES, ChainConfig, MAX_EXAMINED, window_chains};
+    use crate::seeds::reverse_complement;
+    use crate::test_support::{random_bases, rng, with_substitutions};
+
+    /// Reverse hits on targets shorter than the query share forward `ChainAlignCache` entries.
+    #[test]
+    fn strand_cache_shared() {
+        let mut random = rng(0x57a4_dcac);
+        let query = random_bases(&mut random, 2_000);
+        // Sparse 91% copy with `(len - 15) % 4 == 0` so both strands share exact anchor positions.
+        let copy = with_substitutions(&mut random, &query[500..1_003], 0.91);
+        let rev_copy = reverse_complement(&copy);
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let config = BandConfig::default();
+        let cache = ChainAlignCache::with_budget(8 << 20);
+        let mut ws = AlignmentWorkspace::default();
+        let fwd_chains = window_chains(
+            &table,
+            &copy,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        let rev_chains = window_chains(
+            &table,
+            &rev_copy,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(!fwd_chains.is_empty() && !rev_chains.is_empty());
+        let fwd_res = align_chain_cached(
+            &fwd_chains[0],
+            &copy,
+            0,
+            &table,
+            config,
+            &mut ws,
+            Some(&cache),
+            2_000,
+        )
+        .unwrap();
+        let hits_before = cache.usage().0;
+        let rev_res = align_chain_cached(
+            &rev_chains[0],
+            &rev_copy,
+            0,
+            &table,
+            config,
+            &mut ws,
+            Some(&cache),
+            2_000,
+        )
+        .unwrap();
+        let expected_rev =
+            align_chain(&rev_chains[0], &rev_copy, 0, &table, config, &mut ws, 2_000).unwrap();
+        assert_eq!(rev_res, expected_rev);
+        assert!(fwd_res.is_some());
+        assert!(
+            cache.usage().0 > hits_before,
+            "reverse hit should reuse forward cache entry"
+        );
+    }
+
+    /// Spacer-bounded chains preserve exact alignment parity with and without `ChainAlignCache`.
+    #[test]
+    fn spacer_bounds_exact() {
+        let mut random = rng(0x59ac_e264);
+        let left_piece = random_bases(&mut random, 1_500);
+        let mid_piece = random_bases(&mut random, 1_200);
+        let right_piece = random_bases(&mut random, 1_500);
+        let query = [
+            left_piece.as_slice(),
+            &[b'N'; 64],
+            mid_piece.as_slice(),
+            &[b'N'; 64],
+            right_piece.as_slice(),
+        ]
+        .concat();
+        // Mutate the first 64 bp of `mid_piece` so the first anchor starts ~64 bp after the spacer.
+        let mut window = random_bases(&mut random, 4_000);
+        let mut hit = with_substitutions(&mut random, &mid_piece, 0.94);
+        for pos in (0..64).step_by(8) {
+            hit[pos] = if hit[pos] == b'A' { b'C' } else { b'A' };
+        }
+        window[1_200..1_200 + hit.len()].copy_from_slice(&hit);
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let chains = window_chains(
+            &table,
+            &window,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(!chains.is_empty());
+        let cache = ChainAlignCache::with_budget(8 << 20);
+        let mut ws = AlignmentWorkspace::default();
+        for chain in &chains {
+            let uncached = align_chain(
+                chain,
+                &window,
+                0,
+                &table,
+                BandConfig::default(),
+                &mut ws,
+                5_000,
+            )
+            .unwrap();
+            let cached_1 = align_chain_cached(
+                chain,
+                &window,
+                0,
+                &table,
+                BandConfig::default(),
+                &mut ws,
+                Some(&cache),
+                5_000,
+            )
+            .unwrap();
+            let cached_2 = align_chain_cached(
+                chain,
+                &window,
+                0,
+                &table,
+                BandConfig::default(),
+                &mut ws,
+                Some(&cache),
+                5_000,
+            )
+            .unwrap();
+            assert_eq!(cached_1, uncached);
+            assert_eq!(cached_2, uncached);
+        }
+    }
+}
