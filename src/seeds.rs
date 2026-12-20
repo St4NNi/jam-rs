@@ -113,11 +113,18 @@ impl SeedScheme {
             return true;
         }
         let word = strand_word(unmix_key(key, self.tier_widths().main), k);
-        let mask = (1u64 << (2 * anchor)) - 1;
-        let order = |at: usize| anchor_class((word >> (2 * at)) & mask, anchor);
+        let ranks = ranks();
+        let count = k - RANK_BASES + 1;
+        let mut r = [0u16; 32];
+        let mut w = word;
+        for slot in &mut r[..count] {
+            *slot = ranks[(w & 0x3fff) as usize];
+            w >>= 2;
+        }
+        let span = anchor - RANK_BASES;
         let last = k - anchor;
-        let endpoint = order(0).min(order(last));
-        (1..last).all(|at| endpoint <= order(at))
+        let endpoint = slice_class(&r[..=span]).min(slice_class(&r[last..=last + span]));
+        (1..last).all(|at| endpoint <= slice_class(&r[at..=at + span]))
     }
 
     pub(crate) fn endpoint_orders(self, key: u64) -> (u16, u16) {
@@ -1781,20 +1788,66 @@ pub(crate) fn kmer_order(bases: &[u8]) -> u16 {
     anchor_class(code, bases.len())
 }
 
+/// Class and least 7-mer rank of an anchor given its 7-mer ranks from low to high shift.
+#[inline]
+fn slice_class(r: &[u16]) -> u16 {
+    let span = r.len() - 1;
+    let mid_j = span.div_ceil(2);
+    let mut least = r[0];
+    let mut count = 1u32;
+    for &rank in &r[1..] {
+        if rank < least {
+            least = rank;
+            count = 1;
+        } else if rank == least {
+            count += 1;
+        }
+    }
+    let class = if r[mid_j] == least && count == 1 {
+        0
+    } else if r[0] == least || r[span] == least {
+        1
+    } else {
+        2
+    };
+    (class << 13) | least
+}
+
 /// The class of an anchor of `bases` bases read as `anchor`, the same on both strands: open (0)
 /// when its least 7-mer rank lies alone at its middle, closed (1) when at either end, else 2,
 /// in the top bits, and that least rank in the low 13.
-fn anchor_class(anchor: u64, bases: usize) -> u16 {
+#[inline]
+fn anchor_class(mut anchor: u64, bases: usize) -> u16 {
     let ranks = ranks();
-    let last = bases - RANK_BASES;
-    let rank_at = |at: usize| ranks[((anchor >> (2 * (last - at))) & 0x3fff) as usize];
-    let least = (0..=last).map(rank_at).min().unwrap_or(0);
-    let middle = last / 2;
-    let open = (0..=last).all(|at| (at == middle) == (rank_at(at) == least));
-    let class = match open {
-        true => 0,
-        false if rank_at(0) == least || rank_at(last) == least => 1,
-        false => 2,
+    let span = bases - RANK_BASES;
+    let mid_j = span.div_ceil(2);
+    let r_last = ranks[(anchor & 0x3fff) as usize];
+    let mut least = r_last;
+    let mut count = 1u32;
+    let mut r_mid = r_last;
+    let mut r_first = r_last;
+    for j in 1..=span {
+        anchor >>= 2;
+        let rank = ranks[(anchor & 0x3fff) as usize];
+        if j == mid_j {
+            r_mid = rank;
+        }
+        if j == span {
+            r_first = rank;
+        }
+        if rank < least {
+            least = rank;
+            count = 1;
+        } else if rank == least {
+            count += 1;
+        }
+    }
+    let class = if r_mid == least && count == 1 {
+        0
+    } else if r_first == least || r_last == least {
+        1
+    } else {
+        2
     };
     (class << 13) | least
 }

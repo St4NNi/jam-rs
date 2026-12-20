@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Bits of the filter per stored seed: about one false hit in 185 missing keys.
 const BITS_PER_SEED: u64 = 12;
@@ -952,16 +952,34 @@ fn build_filter(
             })?;
         }
     } else {
-        let shared: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
+        let shared: Vec<[AtomicU64; 4]> = (0..layout.blocks).map(|_| Default::default()).collect();
         chunks.into_par_iter().try_for_each(|chunk| {
             insert(chunk, &mut |block, bits| {
-                for (word, bit) in shared[block].iter().zip(bits) {
-                    word.fetch_or(bit, Ordering::Relaxed);
+                let pairs = [
+                    u64::from(bits[0]) | (u64::from(bits[1]) << 32),
+                    u64::from(bits[2]) | (u64::from(bits[3]) << 32),
+                    u64::from(bits[4]) | (u64::from(bits[5]) << 32),
+                    u64::from(bits[6]) | (u64::from(bits[7]) << 32),
+                ];
+                for (word, mask) in shared[block].iter().zip(pairs) {
+                    if (word.load(Ordering::Relaxed) & mask) != mask {
+                        word.fetch_or(mask, Ordering::Relaxed);
+                    }
                 }
             })
         })?;
         for (block, words) in blocks.iter_mut().zip(shared) {
-            *block = words.map(AtomicU32::into_inner);
+            let [a, b, c, d] = words.map(AtomicU64::into_inner);
+            *block = [
+                a as u32,
+                (a >> 32) as u32,
+                b as u32,
+                (b >> 32) as u32,
+                c as u32,
+                (c >> 32) as u32,
+                d as u32,
+                (d >> 32) as u32,
+            ];
         }
     }
     Ok(())
