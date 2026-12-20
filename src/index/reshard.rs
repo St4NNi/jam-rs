@@ -710,6 +710,7 @@ enum OutputTarget<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
 enum ShardDestination<'a> {
     Local {
         directory: &'a Path,
@@ -1410,6 +1411,14 @@ fn output_shard(
         pool,
         gate,
     )?;
+    shard_record(part, &name, &manifest)
+}
+
+fn shard_record(
+    part: &Part<'_>,
+    name: &str,
+    manifest: &Manifest,
+) -> Result<ShardRecord, IndexError> {
     let manifest_digest = sha256_hex(&[&manifest.to_bytes()?]);
     Ok(ShardRecord {
         file: format!("{name}.{INDEX_EXTENSION}"),
@@ -1519,25 +1528,27 @@ fn write_sequence_file_from_sources(
     }])
 }
 
-/// Writes the index file `NAME.jam` of the entries `part` directly to `dest` (local file or S3
-/// multipart upload) using a two-stage streaming merge with zero temporary files.
-#[allow(clippy::too_many_arguments)]
-fn write_shard(
+struct PreparedPart {
+    entries: Vec<super::manifest::EntryRecord>,
+    files: Vec<FileRecord>,
+    clusters: Vec<ClusterRecord>,
+}
+
+/// Resolves output entry/cluster metadata and optionally copies packed sequences for one part.
+fn prepare_part(
     shards: &[InputShard],
     part: &[EntrySource],
     dest: ShardDestination<'_>,
     name: &str,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
-    pool: &rayon::ThreadPool,
     gate: &Arc<PrefetchGate>,
-) -> Result<Manifest, IndexError> {
+) -> Result<PreparedPart, IndexError> {
     if u32::try_from(part.len()).is_err() {
         return Err(IndexError::Input(
             "a shard holds at most 2^32 - 1 entries".into(),
         ));
     }
-    let locators = shards[0].seeds.has_locators();
     let mut entries = Vec::with_capacity(part.len());
     let mut files: Vec<FileRecord> = Vec::new();
     let mut pieces = Vec::new();
@@ -1683,8 +1694,99 @@ fn write_shard(
             }
         }
     }
+    Ok(PreparedPart {
+        entries,
+        files,
+        clusters,
+    })
+}
+
+fn open_writer(
+    dest: ShardDestination<'_>,
+    name: &str,
+    shape: SeedFileShape,
+) -> Result<StreamingSeedWriter, IndexError> {
+    match dest {
+        ShardDestination::Local { directory, .. } => {
+            let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
+            StreamingSeedWriter::create_file(&path, shape)
+        }
+        ShardDestination::S3 {
+            prefix,
+            config,
+            part_bytes,
+        } => {
+            let shard_url = format!("{prefix}/{name}.{INDEX_EXTENSION}");
+            let upload = match part_bytes {
+                Some(bytes) => config.start_multipart_upload_with_part_bytes(&shard_url, bytes)?,
+                None => config.start_multipart_upload(&shard_url)?,
+            };
+            StreamingSeedWriter::create_s3(upload, shape)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_manifest(
+    writer: StreamingSeedWriter,
+    prepared: PreparedPart,
+    shards: &[InputShard],
+    part: &[EntrySource],
+    parameters: Parameters,
+    bucket_bits: u8,
+    stored_seeds: u64,
+    color_sets: u64,
+) -> Result<Manifest, IndexError> {
+    let PreparedPart {
+        entries,
+        files,
+        clusters,
+    } = prepared;
+    let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
+    let order = composed_order(shards, part);
+    let mut built_manifest: Option<Manifest> = None;
+    let _etag = writer.finish_all(|meta| {
+        let manifest = Manifest {
+            format_version: FORMAT_VERSION,
+            parameters: Parameters {
+                bucket_bits,
+                ..parameters
+            },
+            entries,
+            sequence_files: files,
+            seeds_sha256: meta.sha256,
+            sketch_part: meta.sketch_part,
+            locator_part: meta.locator_part,
+            stored_seeds,
+            color_sets,
+            seed_locations,
+            order,
+            clusters,
+        };
+        let bytes = manifest.to_bytes()?;
+        built_manifest = Some(manifest);
+        Ok(bytes)
+    })?;
+    Ok(built_manifest.expect("manifest built by finish_all"))
+}
+
+/// Writes the index file `NAME.jam` of the entries `part` directly to `dest` (local file or S3
+/// multipart upload) using a two-stage streaming merge with zero temporary files.
+#[allow(clippy::too_many_arguments)]
+fn write_shard(
+    shards: &[InputShard],
+    part: &[EntrySource],
+    dest: ShardDestination<'_>,
+    name: &str,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+    pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
+) -> Result<Manifest, IndexError> {
+    let locators = shards[0].seeds.has_locators();
+    let prepared = prepare_part(shards, part, dest, name, options, sequence_base, gate)?;
     let mut active = build_active_inputs(shards, part);
-    let entry_count = entries.len() as u64;
+    let entry_count = prepared.entries.len() as u64;
     let chunks = prefetch_chunks(active.len(), PREFETCH_MAX_CHUNKS);
     for input in &active {
         input.set_prefetch_chunks(chunks);
@@ -1709,24 +1811,7 @@ fn write_shard(
         entries: entry_count,
         locators,
     };
-    let mut writer = match dest {
-        ShardDestination::Local { directory, .. } => {
-            let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
-            StreamingSeedWriter::create_file(&path, shape)?
-        }
-        ShardDestination::S3 {
-            prefix,
-            config,
-            part_bytes,
-        } => {
-            let shard_url = format!("{prefix}/{name}.{INDEX_EXTENSION}");
-            let upload = match part_bytes {
-                Some(bytes) => config.start_multipart_upload_with_part_bytes(&shard_url, bytes)?,
-                None => config.start_multipart_upload(&shard_url)?,
-            };
-            StreamingSeedWriter::create_s3(upload, shape)?
-        }
-    };
+    let mut writer = open_writer(dest, name, shape)?;
     let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
     let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
     let two_way_ok = locators
@@ -1841,32 +1926,16 @@ fn write_shard(
         }
     }
     release_pins(shards, &mut active, ActiveInput::is_finished);
-    let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
-    let order = composed_order(shards, part);
-    let mut built_manifest: Option<Manifest> = None;
-    let _etag = writer.finish_all(|meta| {
-        let manifest = Manifest {
-            format_version: FORMAT_VERSION,
-            parameters: Parameters {
-                bucket_bits,
-                ..parameters
-            },
-            entries,
-            sequence_files: files,
-            seeds_sha256: meta.sha256,
-            sketch_part: meta.sketch_part,
-            locator_part: meta.locator_part,
-            stored_seeds: written_main + written_overflow,
-            color_sets: color_sets_total,
-            seed_locations,
-            order,
-            clusters,
-        };
-        let bytes = manifest.to_bytes()?;
-        built_manifest = Some(manifest);
-        Ok(bytes)
-    })?;
-    Ok(built_manifest.expect("manifest built by finish_all"))
+    finish_manifest(
+        writer,
+        prepared,
+        shards,
+        part,
+        parameters,
+        bucket_bits,
+        written_main + written_overflow,
+        color_sets_total,
+    )
 }
 
 /// Drops the pinned color sets of the inputs of `active` that `release` picks, also in `shards`.
@@ -1945,7 +2014,11 @@ fn choose_slice_bits(estimated_seeds: u64, max_bits: u32) -> u32 {
 }
 
 fn slice_plan(active: &[ActiveInput<'_>], threads: usize) -> (usize, usize) {
-    if active.iter().any(|input| input.is_s3) {
+    slice_plan_for(active.iter().any(|input| input.is_s3), threads)
+}
+
+fn slice_plan_for(is_s3: bool, threads: usize) -> (usize, usize) {
+    if is_s3 {
         let workers = threads.clamp(1, S3_MAX_WORKERS);
         let window = if workers == 1 {
             1
@@ -2830,18 +2903,18 @@ fn merge_two_way(
         && pool.current_num_threads() > 1
     {
         let (left, right) = pool.join(
-            || read_locator_spans(&active[0], overflow, &slice_plan.spans[0]),
-            || read_locator_spans(&active[1], overflow, &slice_plan.spans[1]),
+            || read_locator_spans(active[0].seeds, overflow, &slice_plan.spans[0]),
+            || read_locator_spans(active[1].seeds, overflow, &slice_plan.spans[1]),
         );
         [left?, right?]
     } else if slice & 1 == 0 {
         [
-            read_locator_spans(&active[0], overflow, &slice_plan.spans[0])?,
-            read_locator_spans(&active[1], overflow, &slice_plan.spans[1])?,
+            read_locator_spans(active[0].seeds, overflow, &slice_plan.spans[0])?,
+            read_locator_spans(active[1].seeds, overflow, &slice_plan.spans[1])?,
         ]
     } else {
-        let right = read_locator_spans(&active[1], overflow, &slice_plan.spans[1])?;
-        let left = read_locator_spans(&active[0], overflow, &slice_plan.spans[0])?;
+        let right = read_locator_spans(active[1].seeds, overflow, &slice_plan.spans[1])?;
+        let left = read_locator_spans(active[0].seeds, overflow, &slice_plan.spans[0])?;
         [left, right]
     };
     let mut seed_cursor = [0usize; 2];
@@ -3118,7 +3191,7 @@ fn read_locator_slice(
         if bucket_spans.is_empty() {
             return Ok(LocatorSlice::default());
         }
-        let mut decoded = read_locator_spans(input, overflow, &bucket_spans)?;
+        let mut decoded = read_locator_spans(input.seeds, overflow, &bucket_spans)?;
         decoded.keys = out.keys;
         return Ok(decoded);
     }
@@ -3260,7 +3333,7 @@ fn read_locator_slice(
 /// Decodes contiguous `(bucket, place_start, place_end)` spans directly from an input's locator
 /// buckets without touching its sketch section.
 fn read_locator_spans(
-    input: &ActiveInput<'_>,
+    seeds: &SeedFile,
     overflow: bool,
     bucket_spans: &[(u32, u32, u32)],
 ) -> Result<LocatorSlice, IndexError> {
@@ -3290,13 +3363,9 @@ fn read_locator_spans(
         )
     };
     if overflow {
-        input
-            .seeds
-            .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+        seeds.read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
     } else {
-        input
-            .seeds
-            .read_locator_buckets(&loc_buckets, &mut read_loc)?;
+        seeds.read_locator_buckets(&loc_buckets, &mut read_loc)?;
     }
     if span_idx != bucket_spans.len() {
         return Err(IndexError::format("seeds locator bucket count mismatch"));
