@@ -1511,9 +1511,20 @@ fn append_packed_bits(
             dst.extend_from_slice(&src[at..at + whole_bytes]);
         } else {
             let lshift = 8 - shift;
-            dst.reserve(whole_bytes);
-            for i in 0..whole_bytes {
-                dst.push((src[at + i] >> shift) | (src[at + i + 1] << lshift));
+            let old_len = dst.len();
+            dst.resize(old_len + whole_bytes, 0);
+            let out = &mut dst[old_len..];
+            let mut i = 0usize;
+            while i + 8 <= whole_bytes {
+                let lo = u64::from_le_bytes(src[at + i..at + i + 8].try_into().unwrap());
+                let hi = u64::from(src[at + i + 8]);
+                let shifted = (lo >> shift) | (hi << (64 - shift));
+                out[i..i + 8].copy_from_slice(&shifted.to_le_bytes());
+                i += 8;
+            }
+            while i < whole_bytes {
+                out[i] = (src[at + i] >> shift) | (src[at + i + 1] << lshift);
+                i += 1;
             }
         }
         s_pos += whole_bytes * 4;

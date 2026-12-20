@@ -7451,6 +7451,35 @@ fn scan_delta_min(codes: &[u8], k: usize, out: &mut Vec<Seed>) {
     }
 }
 
+#[inline(always)]
+fn seed_prefix(codes: &[u8], shift: usize) -> (u64, u64) {
+    let (mut fwd, mut rev) = (0u64, 0u64);
+    for &c in codes {
+        let code = u64::from(c);
+        fwd = (fwd << 2) | code;
+        rev = (rev >> 2) | ((3 ^ code) << shift);
+    }
+    (fwd, rev)
+}
+
+#[inline(always)]
+fn push_delta_seed(
+    h: u64,
+    canon: u64,
+    pos: usize,
+    rev_lt: bool,
+    hom_mask: u64,
+    di_mask: u64,
+    out: &mut Vec<Seed>,
+) {
+    if hom_mask != 0 && delta_low_complexity(canon, hom_mask, di_mask) {
+        return;
+    }
+    if let Some(seed) = Seed::from_parts(h, pos, rev_lt) {
+        out.push(seed);
+    }
+}
+
 /// Rolling canonical 2-bit FracMinHash scanner on 1-byte codes; emits anchors in ascending order.
 fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
     out.clear();
@@ -7459,7 +7488,6 @@ fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
     }
     let mask = (1u64 << (2 * k)) - 1;
     let shift = 2 * (k - 1);
-    let rev_lut = [3u64 << shift, 2u64 << shift, 1u64 << shift, 0u64];
     let hom_mask = if k >= 5 {
         (1u64 << (2 * (k - 1))) - 1
     } else {
@@ -7470,27 +7498,109 @@ fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
     } else {
         0
     };
-    let mut fwd = 0u64;
-    let mut rev = 0u64;
-    for &c in &codes[..k - 1] {
-        let code = u64::from(c);
-        fwd = (fwd << 2) | code;
-        rev = (rev >> 2) | rev_lut[(code as usize) & 3];
+    if codes.len() >= 1024 {
+        let total = codes.len() + 1 - k;
+        let step = total / 4;
+        let (mut fwd0, mut rev0) = seed_prefix(&codes[..k - 1], shift);
+        let (mut fwd1, mut rev1) = seed_prefix(&codes[step..step + k - 1], shift);
+        let (mut fwd2, mut rev2) = seed_prefix(&codes[2 * step..2 * step + k - 1], shift);
+        let (mut fwd3, mut rev3) = seed_prefix(&codes[3 * step..3 * step + k - 1], shift);
+        let c0 = &codes[k - 1..k - 1 + step];
+        let c1 = &codes[step + k - 1..step + k - 1 + step];
+        let c2 = &codes[2 * step + k - 1..2 * step + k - 1 + step];
+        let c3 = &codes[3 * step + k - 1..3 * step + k - 1 + step];
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        let mut s3 = Vec::new();
+        for j in 0..step {
+            let b0 = u64::from(c0[j]);
+            let b1 = u64::from(c1[j]);
+            let b2 = u64::from(c2[j]);
+            let b3 = u64::from(c3[j]);
+            fwd0 = ((fwd0 << 2) | b0) & mask;
+            rev0 = (rev0 >> 2) | ((3 ^ b0) << shift);
+            fwd1 = ((fwd1 << 2) | b1) & mask;
+            rev1 = (rev1 >> 2) | ((3 ^ b1) << shift);
+            fwd2 = ((fwd2 << 2) | b2) & mask;
+            rev2 = (rev2 >> 2) | ((3 ^ b2) << shift);
+            fwd3 = ((fwd3 << 2) | b3) & mask;
+            rev3 = (rev3 >> 2) | ((3 ^ b3) << shift);
+            let k0 = fwd0.min(rev0);
+            let k1 = fwd1.min(rev1);
+            let k2 = fwd2.min(rev2);
+            let k3 = fwd3.min(rev3);
+            let h0 = mix_delta(k0);
+            let h1 = mix_delta(k1);
+            let h2 = mix_delta(k2);
+            let h3 = mix_delta(k3);
+            if (h0 <= cut) | (h1 <= cut) | (h2 <= cut) | (h3 <= cut) {
+                if h0 <= cut {
+                    push_delta_seed(h0, k0, j, rev0 < fwd0, hom_mask, di_mask, out);
+                }
+                if h1 <= cut {
+                    push_delta_seed(h1, k1, step + j, rev1 < fwd1, hom_mask, di_mask, &mut s1);
+                }
+                if h2 <= cut {
+                    push_delta_seed(
+                        h2,
+                        k2,
+                        2 * step + j,
+                        rev2 < fwd2,
+                        hom_mask,
+                        di_mask,
+                        &mut s2,
+                    );
+                }
+                if h3 <= cut {
+                    push_delta_seed(
+                        h3,
+                        k3,
+                        3 * step + j,
+                        rev3 < fwd3,
+                        hom_mask,
+                        di_mask,
+                        &mut s3,
+                    );
+                }
+            }
+        }
+        out.extend_from_slice(&s1);
+        out.extend_from_slice(&s2);
+        out.extend_from_slice(&s3);
+        let tail_start = 4 * step;
+        for (off, &c) in codes[tail_start + k - 1..].iter().enumerate() {
+            let b = u64::from(c);
+            fwd3 = ((fwd3 << 2) | b) & mask;
+            rev3 = (rev3 >> 2) | ((3 ^ b) << shift);
+            let canon = fwd3.min(rev3);
+            let h = mix_delta(canon);
+            if h <= cut {
+                push_delta_seed(
+                    h,
+                    canon,
+                    tail_start + off,
+                    rev3 < fwd3,
+                    hom_mask,
+                    di_mask,
+                    out,
+                );
+            }
+        }
+        if out.is_empty() {
+            scan_delta_min(codes, k, out);
+        }
+        return;
     }
+    let (mut fwd, mut rev) = seed_prefix(&codes[..k - 1], shift);
     if codes.len() >= 256 {
         for (pos, &c) in codes[k - 1..].iter().enumerate() {
             let code = u64::from(c);
             fwd = ((fwd << 2) | code) & mask;
-            rev = (rev >> 2) | rev_lut[(code as usize) & 3];
+            rev = (rev >> 2) | ((3 ^ code) << shift);
             let canon = fwd.min(rev);
             let h = mix_delta(canon);
             if h <= cut {
-                if hom_mask != 0 && delta_low_complexity(canon, hom_mask, di_mask) {
-                    continue;
-                }
-                if let Some(seed) = Seed::from_parts(h, pos, rev < fwd) {
-                    out.push(seed);
-                }
+                push_delta_seed(h, canon, pos, rev < fwd, hom_mask, di_mask, out);
             }
         }
         if out.is_empty() {
