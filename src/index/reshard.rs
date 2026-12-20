@@ -37,7 +37,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Sliding-window depth for local inputs.
-const LOCAL_SLICE_WINDOW: usize = 32;
+const LOCAL_SLICE_WINDOW: usize = 16;
+/// Maximum queued in-flight slice bytes waiting for ordered consumption.
+const SLICE_MEMORY_CAP: usize = 128 << 20;
+/// Maximum merged seeds in a tier to record 2-bit origin masks (~64 MiB cap).
+const MASK_MAX_SEEDS: u64 = 256 << 20;
 /// Maximum concurrent slice workers for S3 inputs (balances 24-core scaling with slice RAM).
 const S3_MAX_WORKERS: usize = 24;
 /// Maximum sliding-window depth for S3 inputs (`workers + 4` hides straggler bubbles).
@@ -68,8 +72,8 @@ const MAIN_SLICE_BITS: u32 = 13;
 const OVERFLOW_SLICE_BITS: u32 = 10;
 /// Shared LRU posting-block budget across all reshard input shards (instead of `SHARED_ROOM`).
 const INPUT_POSTING_CAP: u64 = 16 << 20;
-/// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
-const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
+/// Maximum section-4 size (256 MiB) to pre-decode into `PinnedColors` for local inputs.
+const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 256 << 20;
 /// The most bytes that pinned color sets of all inputs of one reshard take together while they
 /// decode, stored offsets and sets with the decoded ones: a quarter of the free RAM up to this.
 /// Inputs past it read their sets on demand.
@@ -912,6 +916,37 @@ struct SketchSlice {
     entry_offsets: Vec<usize>,
     /// Mapped output entry ids for surviving seeds, strictly ascending per seed.
     entries: Vec<u32>,
+    /// Non-empty `(bucket, place_start, place_end)` spans when recording a [`TwoWayPlan`].
+    spans: Vec<(u32, u32, u32)>,
+}
+
+/// Per-slice locator read plan recorded in `stream_sketch` for two `keep_all` inputs.
+#[derive(Default)]
+struct SlicePlan {
+    spans: [Vec<(u32, u32, u32)>; 2],
+    buckets: Vec<(u32, u32)>,
+    /// 2-bit origin masks (4 seeds/byte: `1` = left, `2` = right, `3` = both).
+    masks: Vec<u8>,
+}
+
+impl SlicePlan {
+    fn heap_bytes(&self) -> usize {
+        (self.spans[0].capacity() + self.spans[1].capacity()) * size_of::<(u32, u32, u32)>()
+            + self.buckets.capacity() * size_of::<(u32, u32)>()
+            + self.masks.capacity()
+    }
+}
+
+struct TwoWayPlan {
+    slices: Vec<Mutex<Option<SlicePlan>>>,
+}
+
+impl TwoWayPlan {
+    fn new(slices: usize) -> Self {
+        Self {
+            slices: (0..slices).map(|_| Mutex::new(None)).collect(),
+        }
+    }
 }
 
 /// Surviving seeds and locations of one active input shard within a key-range slice for Pass 2B
@@ -1536,8 +1571,24 @@ fn write_shard(
     };
     let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
     let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
-    let written_main = stream_sketch(&active, main, &colors, &mut writer, None, pool)?;
+    let two_way_ok = locators
+        && active.len() == 2
+        && active[0].keep_all
+        && active[1].keep_all
+        && main_seeds.saturating_add(overflow_seeds) <= MASK_MAX_SEEDS;
+    let mut main_plan = two_way_ok.then(|| TwoWayPlan::new(1usize << main.slice_bits));
+    let written_main = stream_sketch(
+        &active,
+        main,
+        &colors,
+        &mut writer,
+        None,
+        main_plan.as_mut(),
+        pool,
+    )?;
     let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+    let mut ov_plan = (two_way_ok && overflow_bucket_bits > 0)
+        .then(|| TwoWayPlan::new(1usize << overflow.slice_bits));
     let written_overflow = if overflow_bucket_bits > 0 {
         stream_sketch(
             &active,
@@ -1545,6 +1596,7 @@ fn write_shard(
             &colors,
             &mut writer,
             Some(&mut overflow_filter),
+            ov_plan.as_mut(),
             pool,
         )?
     } else {
@@ -1566,16 +1618,17 @@ fn write_shard(
     // Pass 2B: count the postings of the merged seeds, write Section 9 (the posting table),
     // then stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
     if locators {
-        let tiers = std::iter::once(main).chain((overflow_bucket_bits > 0).then_some(overflow));
+        let tiers = std::iter::once((main, main_plan.as_ref()))
+            .chain((overflow_bucket_bits > 0).then_some((overflow, ov_plan.as_ref())));
         // Half the budget for the table, half for the slices that wait to merge.
         let budget = count_budget() / 2;
         let mut counter = SetCounter::with_seen(budget);
         let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
-        for tier in tiers.clone() {
+        for (tier, plan) in tiers.clone() {
             for input in &active {
                 input.set_prefetch_chunks(loc_chunks);
             }
-            count_postings(&active, tier, (&mut counter, budget), pool)?;
+            count_postings_with(&active, tier, (&mut counter, budget), plan, false, pool)?;
             for input in &active {
                 input.clear_prefetch();
             }
@@ -1585,9 +1638,11 @@ fn write_shard(
         for input in &active {
             input.set_prefetch_chunks(loc_chunks);
         }
-        for tier in tiers {
-            stream_locators(&active, tier, &postings, &mut writer, pool)?;
+        for (tier, plan) in tiers {
+            stream_locators(&active, tier, &postings, plan, &mut writer, pool)?;
         }
+        drop(main_plan);
+        drop(ov_plan);
         for input in &active {
             input.clear_prefetch();
         }
@@ -1747,6 +1802,7 @@ fn read_active_slices<S: Send>(
 struct FrontierState {
     next_slice: usize,
     floor: usize,
+    ready_bytes: usize,
     stopped: bool,
 }
 
@@ -1778,14 +1834,14 @@ impl Drop for StopGuard<'_> {
     }
 }
 
-/// Runs `0..slices` across `workers` dedicated OS threads with at most `window` slices in flight
-/// ahead of `next_consume`, calling `consume(slice, item)` in ascending `0..slices` order.
-/// Running producers directly on OS threads avoids Rayon nested work-stealing stack inversion.
+/// Runs `0..slices` across `workers` dedicated OS threads bounded by both `window` slices and
+/// `SLICE_MEMORY_CAP` queued bytes ahead of `next_consume`, calling `consume` in ascending order.
 fn run_sliding_slices<T: Send>(
     slices: usize,
     workers: usize,
     window: usize,
     produce: impl Fn(usize) -> Result<T, IndexError> + Sync,
+    size_of: impl Fn(&T) -> usize + Sync,
     mut consume: impl FnMut(usize, T) -> Result<(), IndexError> + Send,
 ) -> Result<(), IndexError> {
     if slices == 0 {
@@ -1804,31 +1860,35 @@ fn run_sliding_slices<T: Send>(
         Mutex::new(FrontierState {
             next_slice: 0,
             floor: 0,
+            ready_bytes: 0,
             stopped: false,
         }),
         Condvar::new(),
     );
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T, IndexError>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, usize, Result<T, IndexError>)>();
     std::thread::scope(|scope| {
         let frontier_ref = &frontier;
         let produce_ref = &produce;
+        let size_ref = &size_of;
         let consumer = scope.spawn(move || {
             let mut stop_guard = StopGuard::new(frontier_ref);
             let mut next_consume = 0usize;
-            let mut ready: BTreeMap<usize, T> = BTreeMap::new();
+            let mut ready: BTreeMap<usize, (T, usize)> = BTreeMap::new();
             let mut first_err: Option<IndexError> = None;
             while next_consume < slices {
-                let Ok((slice, res)) = rx.recv() else {
+                let Ok((slice, item_bytes, res)) = rx.recv() else {
                     break;
                 };
                 match res {
                     Ok(item) => {
                         if first_err.is_none() {
-                            ready.insert(slice, item);
-                            while let Some(ordered) = ready.remove(&next_consume) {
+                            ready.insert(slice, (item, item_bytes));
+                            while let Some((ordered, ordered_bytes)) = ready.remove(&next_consume) {
                                 if let Err(err) = consume(next_consume, ordered) {
                                     first_err = Some(err);
                                     let mut state = lock(&frontier_ref.0);
+                                    state.ready_bytes =
+                                        state.ready_bytes.saturating_sub(ordered_bytes);
                                     state.stopped = true;
                                     frontier_ref.1.notify_all();
                                     break;
@@ -1836,6 +1896,7 @@ fn run_sliding_slices<T: Send>(
                                 next_consume += 1;
                                 let mut state = lock(&frontier_ref.0);
                                 state.floor = next_consume;
+                                state.ready_bytes = state.ready_bytes.saturating_sub(ordered_bytes);
                                 frontier_ref.1.notify_all();
                             }
                             if first_err.is_some() {
@@ -1871,7 +1932,10 @@ fn run_sliding_slices<T: Send>(
                             if state.stopped || state.next_slice >= slices {
                                 break None;
                             }
-                            if state.next_slice < state.floor + window {
+                            if state.next_slice == state.floor
+                                || (state.next_slice < state.floor + window
+                                    && state.ready_bytes < SLICE_MEMORY_CAP)
+                            {
                                 let s = state.next_slice;
                                 state.next_slice += 1;
                                 break Some(s);
@@ -1886,12 +1950,21 @@ fn run_sliding_slices<T: Send>(
                         break;
                     };
                     let res = produce_ref(slice);
-                    if res.is_err() {
-                        let mut state = lock(&frontier_ref.0);
-                        state.stopped = true;
-                        frontier_ref.1.notify_all();
-                    }
-                    if tx.send((slice, res)).is_err() {
+                    let item_bytes = match &res {
+                        Ok(item) => {
+                            let bytes = size_ref(item);
+                            let mut state = lock(&frontier_ref.0);
+                            state.ready_bytes = state.ready_bytes.saturating_add(bytes);
+                            bytes
+                        }
+                        Err(_) => {
+                            let mut state = lock(&frontier_ref.0);
+                            state.stopped = true;
+                            frontier_ref.1.notify_all();
+                            0
+                        }
+                    };
+                    if tx.send((slice, item_bytes, res)).is_err() {
                         break;
                     }
                 }
@@ -2011,7 +2084,7 @@ fn count_tier(
         |slice| {
             let keys = tier.keys(slice);
             let inputs = read_active_slices(active, slice, single_pool, |input| {
-                read_sketch_slice(input, tier.overflow, keys.clone())
+                read_sketch_slice(input, tier.overflow, keys.clone(), false)
             })?;
             let mut local = LocalColorCounter::default();
             let mut encoded = Vec::new();
@@ -2027,29 +2100,43 @@ fn count_tier(
             counter.merge_local(local);
             Ok(())
         },
+        |_| 0,
         |_, ()| Ok(()),
     )
 }
 
-/// Stream the sketch buckets in order, inserting overflow keys into the filter.
+/// Stream the sketch buckets in order, inserting overflow keys into the filter and optionally
+/// recording per-slice 2-bit origin masks for two-input `keep_all` locator merging.
 fn stream_sketch(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     colors: &ColorTable,
     writer: &mut StreamingSeedWriter,
     mut filter: Option<&mut OverflowFilter>,
+    mut plan: Option<&mut TwoWayPlan>,
     pool: &rayon::ThreadPool,
 ) -> Result<u64, IndexError> {
     let slices = 1usize << tier.slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
+    let record_plan = plan.is_some();
     let mut total_seeds = 0u64;
     run_sliding_slices(
         slices,
         workers,
         window,
-        |slice| encode_sketch_slice(active, tier, slice, colors, single_pool),
-        |_, buckets| {
+        |slice| encode_sketch_slice(active, tier, slice, colors, record_plan, single_pool),
+        |(buckets, slice_plan)| {
+            let bucket_bytes: usize = buckets
+                .iter()
+                .map(|b| b.sketch.capacity() + b.keys.capacity() * size_of::<u64>())
+                .sum();
+            bucket_bytes + slice_plan.as_ref().map_or(0, SlicePlan::heap_bytes)
+        },
+        |slice, (buckets, slice_plan)| {
+            if let (Some(plan), Some(slice_plan)) = (plan.as_mut(), slice_plan) {
+                *lock(&plan.slices[slice]) = Some(slice_plan);
+            }
             for bucket in buckets {
                 if let Some(filter) = &mut filter {
                     for &key in &bucket.keys {
@@ -2067,13 +2154,22 @@ fn stream_sketch(
     Ok(total_seeds)
 }
 
-/// Counts the postings of the merged seeds of a tier into `counter`, slice by slice in key
-/// order, so that its budget keeps the same postings for every thread count. The slices that
-/// wait to merge take at most `budget` bytes, as no window holds more than `LOCAL_SLICE_WINDOW`.
+#[cfg(test)]
 fn count_postings(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     (counter, budget): (&mut SetCounter, usize),
+    pool: &rayon::ThreadPool,
+) -> Result<(), IndexError> {
+    count_postings_with(active, tier, (counter, budget), None, false, pool)
+}
+
+fn count_postings_with(
+    active: &[ActiveInput<'_>],
+    tier: MergeTier,
+    (counter, budget): (&mut SetCounter, usize),
+    plan: Option<&TwoWayPlan>,
+    consume_plan: bool,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << tier.slice_bits;
@@ -2086,11 +2182,25 @@ fn count_postings(
         |slice| {
             let mut counted = SetCounter::new(budget / LOCAL_SLICE_WINDOW);
             let mut scratch = (Vec::new(), Vec::new());
-            merge_locator_slice(active, tier, slice, single_pool, |_, lists| {
+            let on_bucket = |_: usize, lists: (&[u32], &[u32], &[u32])| {
                 each_posting(lists, &mut scratch, |_, posting| counted.add(posting, 1));
-            })?;
+            };
+            if let Some(plan) = plan {
+                merge_two_way(
+                    active,
+                    tier.overflow,
+                    plan,
+                    slice,
+                    consume_plan,
+                    single_pool,
+                    on_bucket,
+                )?;
+            } else {
+                merge_locator_slice(active, tier, slice, single_pool, on_bucket)?;
+            }
             Ok(counted)
         },
+        SetCounter::held_bytes,
         |_, counted| {
             counter.merge(&counted);
             Ok(())
@@ -2123,6 +2233,7 @@ fn stream_locators(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     postings: &SetTable,
+    plan: Option<&TwoWayPlan>,
     writer: &mut StreamingSeedWriter,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
@@ -2133,7 +2244,8 @@ fn stream_locators(
         slices,
         workers,
         window,
-        |slice| encode_locator_slice(active, tier, slice, postings, single_pool),
+        |slice| encode_locator_slice(active, tier, slice, postings, plan, single_pool),
+        |buckets| buckets.iter().map(|b| b.locators.capacity()).sum(),
         |_, buckets| {
             for bucket in buckets {
                 let (locators, locations) = (&bucket.locators, bucket.locations);
@@ -2153,15 +2265,19 @@ fn encode_sketch_slice(
     tier: MergeTier,
     slice: usize,
     colors: &ColorTable,
+    record_plan: bool,
     single_pool: Option<&rayon::ThreadPool>,
-) -> Result<Vec<EncodedSketchBucket>, IndexError> {
+) -> Result<(Vec<EncodedSketchBucket>, Option<SlicePlan>), IndexError> {
     let keys = tier.keys(slice);
-    let inputs = read_active_slices(active, slice, single_pool, |input| {
-        read_sketch_slice(input, tier.overflow, keys.clone())
+    let mut inputs = read_active_slices(active, slice, single_pool, |input| {
+        read_sketch_slice(input, tier.overflow, keys.clone(), record_plan)
     })?;
     let check_bits = tier.key_bits - tier.bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
     let mut encoded_buckets = Vec::new();
+    let mut plan_buckets = Vec::new();
+    let mut masks = Vec::new();
+    let mut mask_seeds = 0usize;
     let mut current_bucket: Option<usize> = None;
     let mut seeds: Vec<(u64, u32)> = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
@@ -2171,9 +2287,13 @@ fn encode_sketch_slice(
     let mut flush = |bucket: usize,
                      seeds: &mut Vec<(u64, u32)>,
                      keys: &mut Vec<u64>,
-                     out: &mut Vec<EncodedSketchBucket>| {
+                     out: &mut Vec<EncodedSketchBucket>,
+                     plan_buckets: &mut Vec<(u32, u32)>| {
         if seeds.is_empty() {
             return;
+        }
+        if record_plan {
+            plan_buckets.push((bucket as u32, seeds.len() as u32));
         }
         let mut sketch = Vec::new();
         encode_sketch_bucket(seeds, check_bits, &mut sketch, &mut widths);
@@ -2191,9 +2311,30 @@ fn encode_sketch_slice(
         if let Some(previous) = current_bucket
             && previous != bucket
         {
-            flush(previous, &mut seeds, &mut keys, &mut encoded_buckets);
+            flush(
+                previous,
+                &mut seeds,
+                &mut keys,
+                &mut encoded_buckets,
+                &mut plan_buckets,
+            );
         }
         current_bucket = Some(bucket);
+        if record_plan {
+            let bits: u8 = match members {
+                [(0, _)] => 1,
+                [(1, _)] => 2,
+                _ => 3,
+            };
+            let shift = (mask_seeds & 3) * 2;
+            if shift == 0 {
+                masks.push(bits);
+            } else {
+                let last = masks.len() - 1;
+                masks[last] |= bits << shift;
+            }
+            mask_seeds += 1;
+        }
         let members = merge_entries(&inputs, members, &mut merged_entries);
         let id = colors.id_of(members, &mut set_bytes)?;
         seeds.push((key & check_mask, id));
@@ -2203,9 +2344,26 @@ fn encode_sketch_slice(
         Ok(())
     })?;
     if let Some(previous) = current_bucket {
-        flush(previous, &mut seeds, &mut keys, &mut encoded_buckets);
+        flush(
+            previous,
+            &mut seeds,
+            &mut keys,
+            &mut encoded_buckets,
+            &mut plan_buckets,
+        );
     }
-    Ok(encoded_buckets)
+    let slice_plan = if record_plan {
+        let spans1 = std::mem::take(&mut inputs[1].spans);
+        let spans0 = std::mem::take(&mut inputs[0].spans);
+        Some(SlicePlan {
+            spans: [spans0, spans1],
+            buckets: plan_buckets,
+            masks,
+        })
+    } else {
+        None
+    };
+    Ok((encoded_buckets, slice_plan))
 }
 
 /// Counting and writing must encode the same ordered set of output entries.
@@ -2234,12 +2392,13 @@ fn encode_locator_slice(
     tier: MergeTier,
     slice: usize,
     postings: &SetTable,
+    plan: Option<&TwoWayPlan>,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
     let mut encoded = Vec::new();
     let (mut widths, mut ids) = (Vec::new(), Vec::new());
     let mut scratch = (Vec::new(), Vec::new());
-    merge_locator_slice(active, tier, slice, single_pool, |bucket, lists| {
+    let on_bucket = |bucket: usize, lists: (&[u32], &[u32], &[u32])| {
         ids.clear();
         if !postings.is_empty() {
             ids.resize(lists.0.len(), NO_POSTING);
@@ -2262,7 +2421,20 @@ fn encode_locator_slice(
             locators,
             locations: values.len() as u64,
         });
-    })?;
+    };
+    if let Some(plan) = plan {
+        merge_two_way(
+            active,
+            tier.overflow,
+            plan,
+            slice,
+            true,
+            single_pool,
+            on_bucket,
+        )?;
+    } else {
+        merge_locator_slice(active, tier, slice, single_pool, on_bucket)?;
+    }
     Ok(encoded)
 }
 
@@ -2339,12 +2511,91 @@ fn slice_keys(slice: usize, slice_bits: u32, key_bits: u32) -> RangeInclusive<u6
     start as u64..=(start + span - 1) as u64
 }
 
+/// Merges locator lists of two `keep_all` inputs using recorded 2-bit origin masks, avoiding all
+/// sketch reads and key comparisons in Pass 2B.
+fn merge_two_way(
+    active: &[ActiveInput<'_>],
+    overflow: bool,
+    plan: &TwoWayPlan,
+    slice: usize,
+    consume: bool,
+    single_pool: Option<&rayon::ThreadPool>,
+    mut visit: impl FnMut(usize, (&[u32], &[u32], &[u32])),
+) -> Result<(), IndexError> {
+    let (guard, owned);
+    let slice_plan = if consume {
+        owned = lock(&plan.slices[slice]).take();
+        owned.as_ref()
+    } else {
+        guard = lock(&plan.slices[slice]);
+        guard.as_ref()
+    };
+    let Some(slice_plan) = slice_plan.filter(|p| !p.buckets.is_empty()) else {
+        return Ok(());
+    };
+    let inputs = if let Some(pool) = single_pool
+        && pool.current_num_threads() > 1
+    {
+        let (left, right) = pool.join(
+            || read_locator_spans(&active[0], overflow, &slice_plan.spans[0]),
+            || read_locator_spans(&active[1], overflow, &slice_plan.spans[1]),
+        );
+        [left?, right?]
+    } else if slice & 1 == 0 {
+        [
+            read_locator_spans(&active[0], overflow, &slice_plan.spans[0])?,
+            read_locator_spans(&active[1], overflow, &slice_plan.spans[1])?,
+        ]
+    } else {
+        let right = read_locator_spans(&active[1], overflow, &slice_plan.spans[1])?;
+        let left = read_locator_spans(&active[0], overflow, &slice_plan.spans[0])?;
+        [left, right]
+    };
+    let mut seed_cursor = [0usize; 2];
+    let mut pair_cursor = [0usize; 2];
+    let mut mask_pos = 0usize;
+    let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
+    for &(bucket, count) in &slice_plan.buckets {
+        seed_pairs.clear();
+        pair_locations.clear();
+        values.clear();
+        for _ in 0..count {
+            let bits = (slice_plan.masks[mask_pos >> 2] >> ((mask_pos & 3) * 2)) & 3;
+            mask_pos += 1;
+            let mut pairs = 0u32;
+            for idx in 0..2 {
+                if (bits & (1 << idx)) == 0 {
+                    continue;
+                }
+                let input_slice = &inputs[idx];
+                let seed = seed_cursor[idx];
+                seed_cursor[idx] = seed + 1;
+                let n = input_slice.seed_pairs[seed] as usize;
+                let p_start = pair_cursor[idx];
+                let p_end = p_start + n;
+                pair_cursor[idx] = p_end;
+                for p in p_start..p_end {
+                    let range =
+                        input_slice.loc_pair_offsets[p]..input_slice.loc_pair_offsets[p + 1];
+                    pair_locations.push((range.end - range.start) as u32);
+                    values.extend_from_slice(&input_slice.loc_values[range]);
+                }
+                pairs += n as u32;
+            }
+            seed_pairs.push(pairs);
+        }
+        visit(bucket as usize, (&seed_pairs, &pair_locations, &values));
+    }
+    Ok(())
+}
+
 /// Reads the surviving seeds and mapped output entry ids of `input` in `key_range` (Pass 1 & 2A).
 /// Uses O(N) sketch traversal and O(1) zero-allocation `PinnedColors` decoding when available.
 fn read_sketch_slice(
     input: &ActiveInput<'_>,
     overflow: bool,
     key_range: RangeInclusive<u64>,
+    record_spans: bool,
 ) -> Result<SketchSlice, IndexError> {
     let bucket_bits = if overflow {
         input.seeds.overflow_bucket_bits()
@@ -2368,13 +2619,21 @@ fn read_sketch_slice(
         let mut visit = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
             let prefix = u64::from(bucket) << check_bits;
             let mut err: Option<IndexError> = None;
-            part.for_each_seed(|_, check, color_id| {
+            let mut span_start: Option<u32> = None;
+            let mut span_end = 0u32;
+            part.for_each_seed(|place, check, color_id| {
                 if err.is_some() {
                     return;
                 }
                 let key = prefix | check;
                 if !key_range.contains(&key) {
                     return;
+                }
+                if record_spans && input.keep_all {
+                    if span_start.is_none() {
+                        span_start = Some(place);
+                    }
+                    span_end = place + 1;
                 }
                 let start_entries = out.entries.len();
                 if u64::from(color_id) < singletons {
@@ -2417,6 +2676,9 @@ fn read_sketch_slice(
                     out.entry_offsets.push(out.entries.len());
                 }
             });
+            if let Some(start) = span_start {
+                out.spans.push((bucket, start, span_end));
+            }
             match err {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -2433,14 +2695,26 @@ fn read_sketch_slice(
     }
     // Unpinned fallback for inputs past the pin budget and large local mmap shards.
     let mut raw_seeds: Vec<(u64, ColorSetId)> = Vec::new();
+    let mut raw_spans: Vec<(u32, u32, u32)> = Vec::new();
     let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
         let prefix = u64::from(bucket) << check_bits;
-        part.for_each_seed(|_, check, color_id| {
+        let mut span_start: Option<u32> = None;
+        let mut span_end = 0u32;
+        part.for_each_seed(|place, check, color_id| {
             let key = prefix | check;
             if key_range.contains(&key) {
                 raw_seeds.push((key, ColorSetId(color_id)));
+                if record_spans && input.keep_all {
+                    if span_start.is_none() {
+                        span_start = Some(place);
+                    }
+                    span_end = place + 1;
+                }
             }
         });
+        if let Some(start) = span_start {
+            raw_spans.push((bucket, start, span_end));
+        }
         Ok(())
     };
     if overflow {
@@ -2460,6 +2734,7 @@ fn read_sketch_slice(
     let sets = input.seeds.read_color_sets(shared)?;
     let mut out = SketchSlice {
         entry_offsets: vec![0],
+        spans: raw_spans,
         ..SketchSlice::default()
     };
     for &(key, id) in &raw_seeds {
@@ -2550,37 +2825,9 @@ fn read_locator_slice(
         if bucket_spans.is_empty() {
             return Ok(LocatorSlice::default());
         }
-        let loc_buckets: Vec<u32> = bucket_spans.iter().map(|&(b, _, _)| b).collect();
-        let mut span_idx = 0usize;
-        let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
-            let &(expected_bucket, p_start, p_end) = bucket_spans
-                .get(span_idx)
-                .ok_or_else(|| IndexError::format("seeds locator bucket count mismatch"))?;
-            if expected_bucket != bucket {
-                return Err(IndexError::format("seeds locator bucket count mismatch"));
-            }
-            span_idx += 1;
-            part.decode_all_range(
-                p_start,
-                p_end,
-                &mut out.seed_pairs,
-                &mut out.loc_pair_offsets,
-                &mut out.loc_values,
-            )
-        };
-        if overflow {
-            input
-                .seeds
-                .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
-        } else {
-            input
-                .seeds
-                .read_locator_buckets(&loc_buckets, &mut read_loc)?;
-        }
-        if span_idx != bucket_spans.len() {
-            return Err(IndexError::format("seeds locator bucket count mismatch"));
-        }
-        return Ok(out);
+        let mut decoded = read_locator_spans(input, overflow, &bucket_spans)?;
+        decoded.keys = out.keys;
+        return Ok(decoded);
     }
     // Filtered path (`!input.keep_all`): identify kept ranks per surviving seed, then extract via
     // O(N) forward locator cursor.
@@ -2717,6 +2964,53 @@ fn read_locator_slice(
     Ok(out)
 }
 
+/// Decodes contiguous `(bucket, place_start, place_end)` spans directly from an input's locator
+/// buckets without touching its sketch section.
+fn read_locator_spans(
+    input: &ActiveInput<'_>,
+    overflow: bool,
+    bucket_spans: &[(u32, u32, u32)],
+) -> Result<LocatorSlice, IndexError> {
+    if bucket_spans.is_empty() {
+        return Ok(LocatorSlice::default());
+    }
+    let mut out = LocatorSlice {
+        loc_pair_offsets: vec![0],
+        ..LocatorSlice::default()
+    };
+    let loc_buckets: Vec<u32> = bucket_spans.iter().map(|&(b, _, _)| b).collect();
+    let mut span_idx = 0usize;
+    let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
+        let &(expected_bucket, p_start, p_end) = bucket_spans
+            .get(span_idx)
+            .ok_or_else(|| IndexError::format("seeds locator bucket count mismatch"))?;
+        if expected_bucket != bucket {
+            return Err(IndexError::format("seeds locator bucket count mismatch"));
+        }
+        span_idx += 1;
+        part.decode_all_range(
+            p_start,
+            p_end,
+            &mut out.seed_pairs,
+            &mut out.loc_pair_offsets,
+            &mut out.loc_values,
+        )
+    };
+    if overflow {
+        input
+            .seeds
+            .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+    } else {
+        input
+            .seeds
+            .read_locator_buckets(&loc_buckets, &mut read_loc)?;
+    }
+    if span_idx != bucket_spans.len() {
+        return Err(IndexError::format("seeds locator bucket count mismatch"));
+    }
+    Ok(out)
+}
+
 /// Equal keys visit inputs in ascending order, so the resulting color set stays sorted.
 fn merge_key_slices(
     keys: &[&[u64]],
@@ -2725,6 +3019,32 @@ fn merge_key_slices(
     if let [only] = keys {
         for (seed, &key) in only.iter().enumerate() {
             visit(key, &[(0, seed)])?;
+        }
+        return Ok(());
+    }
+    if let [left, right] = keys {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < left.len() && j < right.len() {
+            let (a, b) = (left[i], right[j]);
+            if a < b {
+                visit(a, &[(0, i)])?;
+                i += 1;
+            } else if b < a {
+                visit(b, &[(1, j)])?;
+                j += 1;
+            } else {
+                visit(a, &[(0, i), (1, j)])?;
+                i += 1;
+                j += 1;
+            }
+        }
+        while i < left.len() {
+            visit(left[i], &[(0, i)])?;
+            i += 1;
+        }
+        while j < right.len() {
+            visit(right[j], &[(1, j)])?;
+            j += 1;
         }
         return Ok(());
     }
@@ -3932,6 +4252,7 @@ mod tests {
                 }
                 Ok(slice * 3)
             },
+            |_| 8,
             |slice, val| {
                 seen.push((slice, val));
                 Ok(())
@@ -3942,6 +4263,22 @@ mod tests {
         for (slice, &(got, val)) in seen.iter().enumerate() {
             assert_eq!((got, val), (slice, slice * 3));
         }
+
+        // Oversized head-of-line slices still make progress without deadlocking under byte cap.
+        let mut big_seen = Vec::new();
+        run_sliding_slices(
+            6,
+            3,
+            6,
+            Ok,
+            |_| SLICE_MEMORY_CAP + 1,
+            |slice, val| {
+                big_seen.push((slice, val));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(big_seen, (0..6).map(|s| (s, s)).collect::<Vec<_>>());
 
         // Producer error, consumer error, and producer panic must wake blocked drivers cleanly.
         let prod_err = run_sliding_slices(
@@ -3954,18 +4291,26 @@ mod tests {
                 }
                 Ok(slice)
             },
+            |_| 8,
             |_, _| Ok(()),
         )
         .unwrap_err()
         .to_string();
         assert!(prod_err.contains("injected producer error"), "{prod_err}");
 
-        let cons_err = run_sliding_slices(32, 4, 8, Ok, |slice, _| {
-            if slice == 2 {
-                return Err(IndexError::Input("injected consumer error".into()));
-            }
-            Ok(())
-        })
+        let cons_err = run_sliding_slices(
+            32,
+            4,
+            8,
+            Ok,
+            |_| 8,
+            |slice, _| {
+                if slice == 2 {
+                    return Err(IndexError::Input("injected consumer error".into()));
+                }
+                Ok(())
+            },
+        )
         .unwrap_err()
         .to_string();
         assert!(cons_err.contains("injected consumer error"), "{cons_err}");
@@ -3981,6 +4326,7 @@ mod tests {
                     }
                     Ok(slice)
                 },
+                |_| 8,
                 |_, _| Ok(()),
             );
         }));
