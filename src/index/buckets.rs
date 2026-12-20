@@ -640,10 +640,8 @@ pub(crate) fn encode_sketch_bucket(
     if seeds.is_empty() {
         return;
     }
-    scratch.clear();
-    scratch.extend(seeds.iter().map(|&(_, id)| id));
     let count = seeds.len() as u64;
-    let spec = plan_values_with(scratch, true);
+    let spec = plan_sketch_values(seeds, scratch);
     let (high_bits, low_bits) = check_split(count, check_bits);
     let val_bits = spec.bit_len(count).expect("valid planned value spec");
     let (flag_prefix, tail_val_bits) = match spec.mode {
@@ -1149,11 +1147,60 @@ fn plan_values(values: &mut [u32]) -> ValueSpec {
     plan_values_with(values, false)
 }
 
+/// Plans a sketch bucket's value spec directly from `seeds`, avoiding scratch copy and sort
+/// whenever Mode 0 and Mode 2 cannot beat the O(32) Mode-1 split by a meaningful margin.
+fn plan_sketch_values(seeds: &[(u64, u32)], scratch: &mut Vec<u32>) -> ValueSpec {
+    let count = seeds.len();
+    let mut maximum = 0u32;
+    let mut by_bits = [0u32; 33];
+    for &(_, id) in seeds {
+        maximum = maximum.max(id);
+        by_bits[bits_needed(u64::from(id)) as usize] += 1;
+    }
+    if maximum == 0 {
+        return ValueSpec::escaped(0, 0, 0);
+    }
+    let max = u64::from(maximum);
+    let full = bits_needed(max);
+    let n = count as u64;
+    let allow_classes = count <= 65_535;
+    let extra0 = (flag_block_bytes(count as u32) * 8) as u64 - n;
+    let mut best = ValueSpec::escaped(full, 0, 0);
+    let mut best_bits = 32 + n * u64::from(full);
+    if allow_classes {
+        plan_pair(&by_bits, n, max, full, extra0, &mut best, &mut best_bits);
+    }
+    let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
+    let try_m2 = allow_classes
+        && count >= 8
+        && full >= 3
+        && triple_can_win(&by_bits, n, max, full, extra0, true, best_bits);
+    if !try_m0 && !try_m2 {
+        return best;
+    }
+    scratch.clear();
+    scratch.extend(seeds.iter().map(|&(_, id)| id));
+    finish_plan_values(
+        scratch,
+        &by_bits,
+        maximum,
+        full,
+        extra0,
+        true,
+        (try_m0, try_m2),
+        best,
+        best_bits,
+    )
+}
+
 fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
     let count = values.len();
-    let Some(&maximum) = values.iter().max() else {
-        return ValueSpec::escaped(0, 0, 0);
-    };
+    let mut maximum = 0u32;
+    let mut by_bits = [0u32; 33];
+    for &value in values.iter() {
+        maximum = maximum.max(value);
+        by_bits[bits_needed(u64::from(value)) as usize] += 1;
+    }
     if maximum == 0 {
         return ValueSpec::escaped(0, 0, 0);
     }
@@ -1167,19 +1214,47 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
     } else {
         0
     };
-
-    // Mode 0 (1-class with bit-packed delta escapes) and bit-length histogram for Mode 1.
-    let mut by_bits = [0u32; 33];
-    for &value in values.iter() {
-        by_bits[bits_needed(u64::from(value)) as usize] += 1;
-    }
-
     let mut best = ValueSpec::escaped(full, 0, 0);
     let mut best_bits = 32 + n * u64::from(full);
     if allow_classes {
         plan_pair(&by_bits, n, max, full, extra0, &mut best, &mut best_bits);
     }
+    let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
+    let try_m2 = allow_classes
+        && count >= 8
+        && full >= 3
+        && triple_can_win(&by_bits, n, max, full, extra0, is_sketch, best_bits);
+    if !try_m0 && !try_m2 {
+        return best;
+    }
+    finish_plan_values(
+        values,
+        &by_bits,
+        maximum,
+        full,
+        extra0,
+        is_sketch,
+        (try_m0, try_m2),
+        best,
+        best_bits,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finish_plan_values(
+    values: &mut [u32],
+    by_bits: &[u32; 33],
+    maximum: u32,
+    full: u32,
+    extra0: u64,
+    is_sketch: bool,
+    (try_m0, try_m2): (bool, bool),
+    mut best: ValueSpec,
+    mut best_bits: u64,
+) -> ValueSpec {
+    let count = values.len();
+    let max = u64::from(maximum);
+    let n = count as u64;
     if (maximum as usize) < HISTOGRAM_SIZE && count <= u32::MAX as usize {
         let used = maximum as usize + 1;
         let mut histogram = [MaybeUninit::uninit(); HISTOGRAM_SIZE];
@@ -1190,7 +1265,7 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
         for value in (1..used).rev() {
             suffix[value - 1] += suffix[value];
         }
-        if escaped_can_win(&by_bits, n, max, full, best_bits) {
+        if try_m0 {
             let m0 = best_width(count, maximum, |direct, _| suffix[direct as usize] as usize);
             let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
             if m0_bits < best_bits {
@@ -1198,7 +1273,7 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
                 best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
             }
         }
-        if allow_classes && count >= 8 && full >= 3 {
+        if try_m2 {
             plan_triple_hist(
                 suffix,
                 n,
@@ -1210,12 +1285,6 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
                 &mut best_bits,
             );
         }
-        return best;
-    }
-
-    let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
-    let try_m2 = allow_classes && count >= 8 && full >= 3;
-    if !try_m0 && !try_m2 {
         return best;
     }
     values.sort_unstable();
@@ -1240,7 +1309,7 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
     if try_m2 {
         plan_triple_sorted(
             values,
-            &by_bits,
+            by_bits,
             n,
             max,
             full,
@@ -1251,6 +1320,65 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
         );
     }
     best
+}
+
+/// Fast O(32x32) lower bound checking whether Mode 2 can beat `best_bits` by >= 1.5% and >= 8 B.
+fn triple_can_win(
+    by_bits: &[u32; 33],
+    n: u64,
+    max: u64,
+    full: u32,
+    extra0: u64,
+    is_sketch: bool,
+    best_bits: u64,
+) -> bool {
+    let margin = (best_bits >> 6).max(64);
+    let target = best_bits.saturating_sub(margin);
+    let mut prefix = [0u64; 34];
+    for b in 0..33 {
+        prefix[b + 1] = prefix[b] + u64::from(by_bits[b]);
+    }
+    for w0 in 0..full.min(32) {
+        let n0 = prefix[w0 as usize + 1];
+        let n_hi = n - n0;
+        if n0 == 0 || n_hi < 2 {
+            continue;
+        }
+        let extra1 = if is_sketch {
+            (flag_block_bytes(n_hi as u32) * 8) as u64 - n_hi
+        } else {
+            0
+        };
+        let base = 48 + extra0 + extra1 + n + n_hi + n0 * u64::from(w0);
+        if base >= target {
+            continue;
+        }
+        let split0 = 1u64 << w0;
+        let max_w1 = bits_needed(max - split0).min(32);
+        for w1 in 0..max_w1 {
+            let split1 = split0 + (1u64 << w1);
+            if split1 > max {
+                break;
+            }
+            let w2 = bits_needed(max - split1);
+            let w_min = w1.min(w2);
+            let (n1_def, n2_def) = if w1 >= w0 {
+                let n1 = prefix[w1 as usize + 1] - n0;
+                let n2 = n - prefix[(w1 as usize + 2).min(33)];
+                (n1, n2)
+            } else {
+                let n2 = n - prefix[(w0 as usize + 2).min(33)];
+                (0, n2)
+            };
+            let n_amb = n_hi - n1_def - n2_def;
+            let lb =
+                base + n1_def * u64::from(w1) + n2_def * u64::from(w2) + n_amb * u64::from(w_min);
+            if lb < target {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Fast O(32) lower bound checking whether any Mode-0 escaped width can beat `best_bits`.

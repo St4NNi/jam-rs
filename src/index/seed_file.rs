@@ -175,6 +175,7 @@ impl PostingStore {
         let shards = (limit / (8 << 20)).clamp(1, 8);
         let cache = foyer::CacheBuilder::new(limit.max(1))
             .with_shards(shards)
+            .with_eviction_config(foyer::SieveConfig {})
             .with_weighter(|_: &(u64, usize), item: &CachedPosting| item.weight.max(1))
             .build();
         Self { cache, shards }
@@ -980,6 +981,7 @@ pub(super) type PageCache = Arc<std::sync::Mutex<foyer::Cache<u64, Arc<[u8]>>>>;
 pub(super) fn page_cache(bytes: usize) -> foyer::Cache<u64, Arc<[u8]>> {
     foyer::CacheBuilder::new(bytes)
         .with_shards(16)
+        .with_eviction_config(foyer::SieveConfig {})
         .with_weighter(|_: &u64, page: &Arc<[u8]>| page.len() + 128)
         .build()
 }
@@ -4266,11 +4268,34 @@ const SPAN_BITMAP: u64 = 3;
 pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>) {
     let gaps = gap_list(members, &mut Sink::Measure(0));
     let bitmap = 1 + entries.div_ceil(8) as usize;
+    // For <= 3 members, `gap_list` is always at least as short as `run_list` and `span_list`.
+    if members.len() <= 3 {
+        if gaps <= bitmap {
+            gap_list(members, &mut Sink::Write(out));
+        } else {
+            let start = out.len();
+            out.resize(start + bitmap, 0);
+            for &member in members {
+                out[start + 1 + member as usize / 8] |= 1 << (member % 8);
+            }
+        }
+        return;
+    }
     let runs = run_list(members, &mut Sink::Measure(0));
-    let (spans, limit) = (SPAN_GAPS.iter())
-        .map(|&limit| (span_list(members, limit, &mut Sink::Measure(0)), limit))
-        .min_by_key(|&(length, _)| length)
-        .unwrap_or((usize::MAX, 0));
+    let (spans, limit) = if members.len() >= 6 {
+        let try_limits: &[u64] = if members.len() >= 16 {
+            &SPAN_GAPS
+        } else {
+            &[256]
+        };
+        try_limits
+            .iter()
+            .map(|&limit| (span_list(members, limit, &mut Sink::Measure(0)), limit))
+            .min_by_key(|&(length, _)| length)
+            .unwrap_or((usize::MAX, 0))
+    } else {
+        (usize::MAX, 0)
+    };
     let shortest = gaps.min(bitmap).min(runs).min(spans);
     let mut sink = Sink::Write(out);
     if gaps == shortest {
@@ -4384,9 +4409,13 @@ fn span_list(members: &[u32], limit: u64, sink: &mut Sink<'_>) -> usize {
         } else {
             let count = interior.len() as u64;
             let sparse = offset_list(offsets.clone(), count, &mut Sink::Measure(0));
-            let complement = absent_offsets(span, first);
-            let absent_bytes = offset_list(complement, absent - 1, &mut Sink::Measure(0));
             let bitmap = (length - 2).div_ceil(8) as usize;
+            let absent_bytes = if absent < count {
+                let complement = absent_offsets(span, first);
+                offset_list(complement, absent - 1, &mut Sink::Measure(0))
+            } else {
+                usize::MAX
+            };
             if sparse <= absent_bytes.min(bitmap) {
                 SPAN_SPARSE
             } else if absent_bytes <= bitmap {
