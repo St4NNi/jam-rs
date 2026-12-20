@@ -951,7 +951,7 @@ fn structure_damage_refused() {
             slice.pieces.len() >= 2
         })
         .unwrap();
-    let stored = cluster.stored(Block::Slice(t, 0));
+    let stored = cluster.stored_in(Block::Slice(t, 0), None);
     let raw = decode_block(
         &bytes[stored.start as usize..stored.end as usize],
         BLOCK_LIMIT,
@@ -1916,37 +1916,12 @@ impl Anatomy {
         let cluster = ClusterSequence::open(Arc::new(bytes.to_vec())).unwrap();
         let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
         let raw = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
-        let directory: Directory = postcard::from_bytes(&raw[1..]).unwrap();
         self.files += 1;
         self.bytes += bytes.len() as u64;
         self.padding += (bytes.len() as u64).next_multiple_of(4_096) - bytes.len() as u64;
         self.directory += (32 + stored) as u64;
         self.resident += cluster.resident_bytes() as u64;
         self.directory_raw += raw.len() as u64;
-        let lists = (
-            &directory.rep_tiles,
-            &directory.raw_rep_bits,
-            &directory.slice_counts,
-            &directory.slice_groups,
-            &directory.slice_bytes,
-            &directory.literal_tiles,
-            &directory.name_chunks,
-            &directory.markov_model,
-        );
-        self.aux_bytes += directory
-            .name_chunks
-            .iter()
-            .map(|&n| u64::from(n))
-            .sum::<u64>();
-        self.tile_lists += size(&lists);
-        self.placements += size(&(
-            &directory.row_counts,
-            &directory.tile_steps,
-            &directory.lit_counts,
-            &directory.lit_lens,
-            &directory.lit_pos,
-        ));
-        self.shapes += size(&directory.shapes);
         self.rep_tiles += cluster.rep_at.len() as u64;
         self.rep_bytes += (0..cluster.rep_at.len())
             .map(|t| {
@@ -1955,49 +1930,130 @@ impl Anatomy {
             })
             .sum::<u64>();
         self.reference += cluster.reference;
-        let dir = cluster.contigs_dir();
-        self.first += dir.lengths.at(0);
+        let first_len = cluster.slot_len(0).unwrap();
+        self.first += first_len;
         let mut events = Vec::new();
-        for t in 0..cluster.rep_at.len() {
-            let table = &dir.slices;
-            for at in table.rows[t] as usize..table.rows[t + 1] as usize {
-                let range = table.stored(at);
-                let block = &bytes[range.start as usize..range.end as usize];
-                let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
-                let slice = Slice::decode(&decoded, cluster.slot_pack()).unwrap();
-                let mut scripts = Vec::new();
-                for script in &slice.scripts {
-                    put_script(&mut scripts, script);
+        let mut slice_ranges: Vec<(usize, Range<u64>)> = Vec::new();
+        match raw[0] {
+            HEAD_CONTIGS => {
+                let directory: Directory = postcard::from_bytes(&raw[1..]).unwrap();
+                let lists = (
+                    &directory.rep_tiles,
+                    &directory.raw_rep_bits,
+                    &directory.slice_counts,
+                    &directory.slice_groups,
+                    &directory.slice_bytes,
+                    &directory.literal_tiles,
+                    &directory.name_chunks,
+                    &directory.markov_model,
+                );
+                self.aux_bytes += directory
+                    .name_chunks
+                    .iter()
+                    .map(|&n| u64::from(n))
+                    .sum::<u64>();
+                self.tile_lists += size(&lists);
+                self.placements += size(&(
+                    &directory.row_counts,
+                    &directory.tile_steps,
+                    &directory.lit_counts,
+                    &directory.lit_lens,
+                    &directory.lit_pos,
+                ));
+                self.shapes += size(&directory.shapes);
+                let dir = cluster.contigs_dir();
+                for t in 0..cluster.rep_at.len() {
+                    let table = &dir.slices;
+                    for at in table.rows[t] as usize..table.rows[t + 1] as usize {
+                        slice_ranges.push((t, table.stored(at)));
+                    }
                 }
-                self.slices += 1;
-                self.slice_bytes += block.len() as u64;
-                self.slice_raw += decoded.len() as u64;
-                self.piece_raw += (decoded.len() - scripts.len()) as u64;
-                self.script_raw += scripts.len() as u64;
-                self.scripts += slice.scripts.len() as u64;
-                for piece in &slice.pieces {
-                    let edits = match piece.script {
-                        0 => 0,
-                        id => slice.scripts[id as usize - 1].len() as u64,
-                    };
-                    let rate = edits as f64 / f64::from(piece.length);
-                    let bucket = [0.0, 0.005, 0.01, 0.02, 0.04].partition_point(|&r| rate > r);
-                    self.divergence[bucket].0 += u64::from(piece.length);
-                    self.divergence[bucket].1 += edits;
-                    self.pieces += 1;
-                    self.exact += u64::from(piece.script == 0);
-                    let start = t as u64 * cluster.tile + u64::from(piece.rep_start);
-                    events.push((start, 1i64));
-                    events.push((start + u64::from(piece.rep_length), -1));
+                for entry in 0..dir.lengths.len() {
+                    self.entries += 1;
+                    self.bases += dir.lengths.at(entry);
+                    let spans = dir.literals.spans_of(entry);
+                    self.literal_spans += spans.len() as u64;
+                    for at in 0..spans.len() {
+                        self.literal_bases += spans.at(at).1;
+                    }
                 }
-                for edit in slice.scripts.iter().flatten() {
-                    match edit {
-                        Edit::Snp { .. } => self.snps += 1,
-                        Edit::Del { .. } => self.dels += 1,
-                        Edit::Ins { length, .. } => {
-                            self.inserts += 1;
-                            self.inserted += u64::from(*length);
+            }
+            HEAD_SLOTS => {
+                let header: PackHeader = postcard::from_bytes(&raw[1..]).unwrap();
+                self.aux_bytes += header.page_sizes.iter().map(|&n| u64::from(n)).sum::<u64>();
+                self.tile_lists += size(&(
+                    &header.page_sizes,
+                    &header.rep_tiles,
+                    &header.rep_slice_bytes,
+                    &header.raw_rep_bits,
+                    &header.literal_tiles,
+                    &header.model_zstd,
+                ));
+                self.entries += 1;
+                self.bases += first_len;
+                let mut seen = std::collections::HashSet::new();
+                for p in 0..header.page_sizes.len() {
+                    let page = cluster.slot_page(p).unwrap();
+                    for i in 0..page.slices.keys.len() {
+                        let key = page.slices.keys[i];
+                        if seen.insert(key) {
+                            let start = page.slices.starts[i];
+                            slice_ranges.push((
+                                key.0 as usize,
+                                start..start + u64::from(page.slices.lengths[i]),
+                            ));
                         }
+                    }
+                    for local in 0..page.page_count {
+                        let slot = page.first_member + local;
+                        self.entries += 1;
+                        self.bases += page.slot_len(slot).unwrap();
+                        let spans = page.literals.spans_of(local);
+                        self.literal_spans += spans.len() as u64;
+                        for at in 0..spans.len() {
+                            self.literal_bases += spans.at(at).1;
+                        }
+                    }
+                }
+            }
+            other => panic!("unexpected cluster header tag {other}"),
+        }
+        for (t, range) in slice_ranges {
+            let block = &bytes[range.start as usize..range.end as usize];
+            let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
+            let slice = Slice::decode(&decoded, cluster.slot_pack()).unwrap();
+            let mut scripts = Vec::new();
+            for script in &slice.scripts {
+                put_script(&mut scripts, script);
+            }
+            self.slices += 1;
+            self.slice_bytes += block.len() as u64;
+            self.slice_raw += decoded.len() as u64;
+            self.piece_raw += (decoded.len() - scripts.len()) as u64;
+            self.script_raw += scripts.len() as u64;
+            self.scripts += slice.scripts.len() as u64;
+            for piece in &slice.pieces {
+                let edits = match piece.script {
+                    0 => 0,
+                    id => slice.scripts[id as usize - 1].len() as u64,
+                };
+                let rate = edits as f64 / f64::from(piece.length);
+                let bucket = [0.0, 0.005, 0.01, 0.02, 0.04].partition_point(|&r| rate > r);
+                self.divergence[bucket].0 += u64::from(piece.length);
+                self.divergence[bucket].1 += edits;
+                self.pieces += 1;
+                self.exact += u64::from(piece.script == 0);
+                let start = t as u64 * cluster.tile + u64::from(piece.rep_start);
+                events.push((start, 1i64));
+                events.push((start + u64::from(piece.rep_length), -1));
+            }
+            for edit in slice.scripts.iter().flatten() {
+                match edit {
+                    Edit::Snp { .. } => self.snps += 1,
+                    Edit::Del { .. } => self.dels += 1,
+                    Edit::Ins { length, .. } => {
+                        self.inserts += 1;
+                        self.inserted += u64::from(*length);
                     }
                 }
             }
@@ -2009,20 +2065,10 @@ impl Anatomy {
                 r.end - r.start
             })
             .sum::<u64>();
-        for entry in 0..dir.lengths.len() {
-            let length = dir.lengths.at(entry);
-            self.entries += 1;
-            self.bases += length;
-            let spans = dir.literals.spans_of(entry);
-            self.literal_spans += spans.len() as u64;
-            for at in 0..spans.len() {
-                self.literal_bases += spans.at(at).1;
-            }
-        }
         events.sort_unstable();
-        let (mut depth, mut at, mut lone) = (0i64, dir.lengths.at(0), false);
+        let (mut depth, mut at, mut lone) = (0i64, first_len, false);
         for (place, step) in events {
-            let from = at.max(dir.lengths.at(0));
+            let from = at.max(first_len);
             if place > from {
                 let run = place - from;
                 match depth {
@@ -2169,25 +2215,44 @@ pub(crate) fn read_times(
             std::hint::black_box(cluster.exact_slot_span(*entry, range.clone()).unwrap());
         }
         best[3] = best[3].min(started.elapsed().as_nanos() as f64 / each);
-        let blocks: Vec<Block> = (0..cluster.rep_at.len())
-            .flat_map(|t| {
-                let table = &cluster.contigs_dir().slices;
-                let rows = table.rows[t] as usize..table.rows[t + 1] as usize;
-                rows.map(move |at| Block::Slice(t, table.group_at(at) as usize))
-            })
-            .collect();
+        let blocks: Vec<(Block, Option<Arc<SlotPage>>)> = match &cluster.dir {
+            ClusterDir::Contigs(c) => (0..cluster.rep_at.len())
+                .flat_map(|t| {
+                    let table = &c.slices;
+                    let rows = table.rows[t] as usize..table.rows[t + 1] as usize;
+                    rows.map(move |at| (Block::Slice(t, table.group_at(at) as usize), None))
+                })
+                .collect(),
+            ClusterDir::Slots(s) => {
+                let mut seen = std::collections::HashSet::new();
+                let mut list = Vec::new();
+                for p in 0..s.page_at.len() {
+                    let page = cluster.slot_page(p).unwrap();
+                    for &(t, g) in &page.slices.keys {
+                        if seen.insert((t, g)) {
+                            list.push((Block::Slice(t as usize, g as usize), Some(page.clone())));
+                        }
+                    }
+                }
+                list
+            }
+        };
         for (kind, slot) in best[4..].iter_mut().enumerate() {
             let started = std::time::Instant::now();
             let mut count = 0;
-            for &block in &blocks {
-                let block = match (kind, block) {
+            for (block, page) in &blocks {
+                let block = match (kind, *block) {
                     (0, block) => block,
                     (_, Block::Slice(t, _)) => Block::Rep(t),
                     (_, block) => block,
                 };
-                let range = cluster.stored(block);
+                let range = cluster.stored_in(block, page.as_deref());
                 let stored = &bytes[range.start as usize..range.end as usize];
-                std::hint::black_box(cluster.decode_block_with(block, stored, None).unwrap());
+                std::hint::black_box(
+                    cluster
+                        .decode_block_with(block, stored, page.as_deref())
+                        .unwrap(),
+                );
                 count += 1;
             }
             *slot = slot.min(started.elapsed().as_nanos() as f64 / f64::from(count.max(1)));
@@ -3112,8 +3177,8 @@ fn compact_tables_fallback() {
     }
 }
 
-/// Real-scale 8,192-slot / ~16 Mbp strain slot pack stays well below 6x `resident_bytes/meta_bytes`
-/// and reconstructs sampled slots identically.
+/// Real-scale 8,192-slot / ~16 Mbp strain slot pack stays at or below 6 KiB `resident_bytes()`
+/// (~48x smaller than monolithic directories) and reconstructs sampled slots identically.
 #[test]
 fn slot_resident_ratio() {
     let mut random = rng(0x8192_5107);
@@ -3152,15 +3217,87 @@ fn slot_resident_ratio() {
     let ratio = resident as f64 / meta.max(1) as f64;
     eprintln!("8,192-slot pack (~16 Mbp): meta {meta} B, resident {resident} B, ratio {ratio:.2}x");
     assert!(
-        ratio < 6.0,
-        "compact 8,192-slot pack ratio must stay below 6x: {resident} / {meta} = {ratio:.2}x"
+        resident <= 6 * 1_024,
+        "chunked 8,192-slot PackHeader must stay <= 6 KiB resident: {resident} B (meta {meta} B)"
     );
+    cluster.verify_slices().unwrap();
     let mut out = Vec::new();
-    for slot in [0usize, 1, 1_000, 4_096, 8_191] {
+    for slot in [0usize, 1, 256, 257, 1_000, 4_096, 8_191] {
         let expected = if slot == 0 { &rep } else { &slots[slot - 1] };
         cluster
             .read_slot(slot, 0..expected.len() as u64, &mut out)
             .unwrap();
         assert_eq!(out, *expected, "slot {slot}");
     }
+}
+
+/// Multi-page slot packs whose slice groups straddle `SLOT_PAGE = 256` boundaries decode each
+/// page independently without cross-page loads and refuse damaged headers or pages.
+#[test]
+fn slot_pages_boundary_and_damage() {
+    let mut random = rng(0x5107_0256);
+    let rep = random_bases(&mut random, 16_000);
+    // 600 non-rep slots with group=24 puts group 10 across pages 0..1 and group 21 across 1..2.
+    let mut slots: Vec<Vec<u8>> = Vec::with_capacity(600);
+    for i in 0..600 {
+        if i % 19 == 0 {
+            slots.push(random_bases(&mut random, 500));
+        } else {
+            let start = random.random_range(0..10_000);
+            let len = random.random_range(600..2_000);
+            let mut copy = rep[start..start + len].to_vec();
+            substitute(&mut copy, 0.01, &mut random);
+            slots.push(copy);
+        }
+    }
+    let refs: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions {
+        group: 24,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_slots(&rep, refs.as_slice(), &dense_seeder(), &options).unwrap();
+    // Fresh open per boundary slot checks self-contained pages with zero cross-page fetches.
+    for slot in [0usize, 1, 241, 256, 257, 264, 512, 513, 600] {
+        let cache = DecodedCache::new(CACHE_BYTES);
+        let cluster = ClusterSequence::open_in(
+            Arc::new(encoded.bytes.clone()),
+            encoded.stats.directory_bytes,
+            ClusterSequence::next_id(),
+            cache,
+        )
+        .unwrap();
+        let expected = if slot == 0 { &rep } else { &slots[slot - 1] };
+        let mut out = Vec::new();
+        cluster
+            .read_slot(slot, 0..expected.len() as u64, &mut out)
+            .unwrap();
+        assert_eq!(out, *expected, "slot {slot}");
+        if slot > 0 {
+            let p = (slot - 1) / SLOT_PAGE;
+            assert!(cluster.cached_page(p).is_some());
+            for other in 0..3 {
+                if other != p {
+                    assert!(
+                        cluster.cached_page(other).is_none(),
+                        "cross-page load {p}->{other}"
+                    );
+                }
+            }
+        }
+    }
+    // Single-slot pack (rep only, zero SlotPages) round-trips cleanly.
+    let single = encode_slots(&rep, &[][..], &dense_seeder(), &options).unwrap();
+    let one = ClusterSequence::open(Arc::new(single.bytes)).unwrap();
+    assert_eq!(one.entry_count(), 1);
+    assert_eq!(one.slot_len(0).unwrap(), rep.len() as u64);
+    one.verify_slices().unwrap();
+    let mut out = Vec::new();
+    one.read_slot(0, 0..rep.len() as u64, &mut out).unwrap();
+    assert_eq!(out, rep);
+    // Corrupt SlotPage bytes are refused on demand.
+    let mut damaged = encoded.bytes.clone();
+    let meta = encoded.stats.directory_bytes as usize;
+    damaged[meta + 1] ^= 0xff;
+    let bad = ClusterSequence::open(Arc::new(damaged)).unwrap();
+    assert!(bad.read_slot(1, 0..10, &mut out).is_err());
 }
