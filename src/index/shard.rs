@@ -1680,7 +1680,31 @@ impl Shard {
                 ))
             }
         };
-        hints.extend(slots.into_par_iter().filter_map(plan).collect::<Vec<_>>());
+        let slot_hints: Vec<_> = slots.into_par_iter().filter_map(plan).collect();
+        if !self.is_network() && !self.is_remote() {
+            let mut local_by_file = BTreeMap::<usize, Vec<(u64, u64)>>::new();
+            for (file, ranges) in slot_hints {
+                local_by_file.entry(file).or_default().extend(ranges);
+            }
+            for (index, mut ranges) in local_by_file {
+                let Ok(file) = self.files.sequence(index) else {
+                    continue;
+                };
+                if file.read_cost() != ReadCost::Local {
+                    hints.push((index, ranges));
+                    continue;
+                }
+                ranges.sort_unstable();
+                crate::storage::hint_joined(
+                    ranges.into_iter().map(|(s, e)| s..e),
+                    ReadCost::Local.join_gap(),
+                    ReadCost::Local.join_limit(),
+                    |off, len| file.will_need(off, len),
+                );
+            }
+        } else {
+            hints.extend(slot_hints);
+        }
         hints
     }
 
