@@ -3296,7 +3296,6 @@ pub(super) fn wfa_local_fast(
         query_interval: (start_i, best.i as usize),
         contig_interval: (start_j, best.j as usize),
         runs,
-        dead_sides: 0,
     }))
 }
 

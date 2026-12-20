@@ -16,7 +16,6 @@ use super::survey::{
     query_seeds, survey,
 };
 use super::{RetainedContig, ScreenConfig, ScreenError, write_contigs, write_retained_contigs};
-use crate::align::ChainAlignCache;
 use crate::decide::Fragment;
 use crate::index::{ColorSets, Shard};
 use crate::loss::MissModel;
@@ -29,7 +28,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 /// Bound the reader's lookahead independently of the size of the worker pool.
@@ -125,10 +124,6 @@ pub struct Screener<'a> {
     screen: ScreenAdmission,
     /// Shared nonblocking budget for Pass-1 cached anchors across concurrent batches.
     anchor_budget: Arc<AnchorBudget>,
-    /// Single shared chain alignment cache across concurrent batches (keyed by unique `table_id`).
-    chain_cache: OnceLock<ChainAlignCache>,
-    /// Active multi-candidate batches sharing `chain_cache`; cleared when count drops to zero.
-    active_cache: AtomicUsize,
     /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
     scratches: Mutex<Vec<BatchScratch>>,
     /// Batch slots of each pool by address and size, so that the feeders of one pool leave the
@@ -345,8 +340,6 @@ impl<'a> Screener<'a> {
             filter,
             admission,
             anchor_budget,
-            chain_cache: OnceLock::new(),
-            active_cache: AtomicUsize::new(0),
             scratches: Mutex::default(),
             slots: Mutex::default(),
             align_pool: AlignStageWorkspace::default(),
@@ -683,8 +676,6 @@ impl<'a> Screener<'a> {
             reuse: self.screen.reuse,
             admission: &self.admission,
             anchor_budget: &self.anchor_budget,
-            chain_cache: &self.chain_cache,
-            active_cache: &self.active_cache,
             align_pool: &self.align_pool,
             control,
         };
@@ -1223,7 +1214,7 @@ mod tests {
                 .unwrap();
             assert_eq!(summary.limited_entries, 0);
             assert_eq!(reported.len(), count);
-            let usage = screen.chain_cache.get().map(ChainAlignCache::usage);
+            let usage = lock(&screen.scratches)[0].cache_usage();
             (reported, usage)
         };
         let (single, usage) = run(1);
@@ -1328,11 +1319,11 @@ mod tests {
         let spare = ((8u64 << 30) / 8 - batch_bytes) as usize;
         assert_eq!(grown.rep_cores, old.rep_cores + spare / 32);
         assert_eq!(grown.chains, old.chains + spare / 32);
-        assert_eq!(grown.anchors, (old.anchors + spare / 16 * 8).min(192 << 20));
+        assert_eq!(grown.anchors, (old.anchors + spare / 16 * 8).min(384 << 20));
         let most = ReuseCaps::new(u64::MAX, 1, 0);
         assert_eq!(
             (most.rep_cores, most.anchors, most.chains),
-            (256 << 20, 192 << 20, 64 << 20)
+            (256 << 20, 384 << 20, 64 << 20)
         );
         let mut last = old;
         for shift in 30..44 {
@@ -1351,7 +1342,7 @@ mod tests {
             screen.screen.reuse,
             ReuseCaps::new(64 << 30, 8, batch_bytes)
         );
-        assert_eq!(screen.anchor_budget.cap(), 192 << 20);
+        assert_eq!(screen.anchor_budget.cap(), 384 << 20);
         let small = ScreenConfig::default();
         let batches = small.align.memory_budget / batch_bytes;
         let default = Screener::new(&shard, small).unwrap();

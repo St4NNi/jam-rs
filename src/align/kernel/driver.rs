@@ -928,7 +928,6 @@ impl AlignmentWorkspace {
             query_interval: (query_start, best.query_index),
             contig_interval: (contig_start, best.contig_index),
             runs: crate::align::cigar::runs_of(&self.operations)?,
-            dead_sides: 0,
         })
     }
 

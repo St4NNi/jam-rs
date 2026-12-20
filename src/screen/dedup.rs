@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ const MAX_REP_BYTES: usize = 256 << 20;
 /// Pass-1 window anchors cached across concurrent batches at the least, the fixed cap of 0.11.
 /// A window without cached anchors is scanned again in stage 3.
 const MIN_ANCHOR_BYTES: usize = 64 << 20;
-const MAX_ANCHOR_BYTES: usize = 192 << 20;
+const MAX_ANCHOR_BYTES: usize = 384 << 20;
 
 /// Chain alignments cached by one batch at the least, the fixed cap of 0.11.
 const MIN_CHAIN_BYTES: usize = 8 << 20;
@@ -1572,34 +1572,6 @@ enum WindowScan {
 type CoreBucketKey = (usize, bool, bool, u8, u64);
 type ExactSpanKey = (u64, bool, u64, u64, bool, bool, bool);
 
-/// Lock-free 32 KiB 2-probe atomic bitset skipping `core_bases` clones on singleton cores.
-struct SeenCores {
-    bits: Box<[AtomicU64]>,
-}
-
-const SEEN_WORDS: usize = 4_096;
-const SEEN_BIT_MASK: usize = SEEN_WORDS * 64 - 1;
-
-impl SeenCores {
-    fn new() -> Self {
-        let bits: Vec<AtomicU64> = (0..SEEN_WORDS).map(|_| AtomicU64::new(0)).collect();
-        Self {
-            bits: bits.into_boxed_slice(),
-        }
-    }
-
-    /// Marks `hash` as seen and returns whether both probes were already set (2nd+ occurrence).
-    fn mark_seen(&self, hash: u64) -> bool {
-        let b0 = (hash as usize) & SEEN_BIT_MASK;
-        let b1 = ((hash >> 24) as usize) & SEEN_BIT_MASK;
-        let m0 = 1u64 << (b0 & 63);
-        let m1 = 1u64 << (b1 & 63);
-        let had0 = (self.bits[b0 >> 6].fetch_or(m0, Ordering::Relaxed) & m0) != 0;
-        let had1 = (self.bits[b1 >> 6].fetch_or(m1, Ordering::Relaxed) & m1) != 0;
-        had0 && had1
-    }
-}
-
 /// Pre-deduplicates windows before Pass 1: clustered pack windows sharing an `ExactSpan` group in
 /// O(1) without touching bases; non-exact pack windows skip pre-dedup; plain windows hash packed
 /// bases and verify equality.
@@ -1928,7 +1900,6 @@ fn build_plan_inner(
     // hash canonical cores.
     let mut anchor_guard = BudgetGuard::new(anchor_budget);
     let core_budget = AtomicUsize::new(0);
-    let seen_cores = SeenCores::new();
     let matches = packed_matches(located, &eligible_tasks, control)?;
     let scanned: Vec<_> = eligible_tasks
         .par_iter()
@@ -1946,7 +1917,7 @@ fn build_plan_inner(
                         &params,
                         scratch,
                         &anchor_guard,
-                        (&core_budget, max_rep_bytes, &seen_cores),
+                        (&core_budget, max_rep_bytes),
                         control,
                     )
                 })
@@ -2326,7 +2297,7 @@ fn scan_window(
     params: &DedupParams,
     scratch: &mut ScanScratch,
     anchor_guard: &BudgetGuard<'_>,
-    (core_budget, core_limit, seen_cores): (&AtomicUsize, usize, &SeenCores),
+    (core_budget, core_limit): (&AtomicUsize, usize),
     control: SearchControl<'_>,
 ) -> Result<WindowScan, ScreenError> {
     control.check()?;
@@ -2659,9 +2630,8 @@ fn scan_window(
     stride_phase.hash(&mut hasher);
 
     let core_hash = hasher.finish();
-    let core_bases = (seen_cores.mark_seen(core_hash)
-        && try_reserve_bytes(core_budget, core.len(), core_limit))
-    .then(|| core.to_vec());
+    let core_bases =
+        try_reserve_bytes(core_budget, core.len(), core_limit).then(|| core.to_vec());
 
     Ok(WindowScan::HasHits {
         win_ref,
@@ -3251,27 +3221,6 @@ mod tests {
             work.redundant_chains,
         );
         assert!(needed.is_some_and(|margin| plan.params.core_margin >= margin));
-    }
-
-    #[test]
-    fn seen_cores_skips_singletons() {
-        let seen = SeenCores::new();
-        let mut false_hits = 0usize;
-        for h in 1..=2_000u64 {
-            let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            if seen.mark_seen(mixed) {
-                false_hits += 1;
-            }
-        }
-        assert!(
-            false_hits < 16,
-            "unexpectedly high singleton FP: {false_hits}"
-        );
-        // Every repeated hash must report seen on its 2nd occurrence.
-        for h in 1..=2_000u64 {
-            let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            assert!(seen.mark_seen(mixed));
-        }
     }
 
     #[test]

@@ -180,17 +180,11 @@ pub(in crate::align) struct RawAlignment {
     query_interval: (usize, usize),
     contig_interval: (usize, usize),
     runs: Vec<EditRun>,
-    /// Bit 0: left side certified dead across >= 64-N spacer; bit 1: right side.
-    dead_sides: u8,
 }
 
 impl RawAlignment {
     pub(in crate::align) fn runs_capacity(&self) -> usize {
         self.runs.capacity()
-    }
-
-    pub(in crate::align) fn dead_sides(&self) -> u8 {
-        self.dead_sides
     }
 
     // Fragment limits charge the original run capacity. Vec::clone drops spare capacity.
@@ -202,7 +196,6 @@ impl RawAlignment {
             query_interval: self.query_interval,
             contig_interval: self.contig_interval,
             runs,
-            dead_sides: self.dead_sides,
         }
     }
 
@@ -348,22 +341,22 @@ impl AlignmentWorkspace {
             && config.max_cells > (config.band_width as usize).saturating_add(1);
 
         if can_trim {
-            let (q0, prefix_best, left_dead) = self
-                .trim_spacer_dead(query, contig, config, probe.left, false)
+            let (q0, prefix_best) = self
+                .trim_spacer(query, contig, config, probe.left, false)
                 .unwrap_or_else(|| {
                     let lead = query.iter().take_while(|&&b| !is_known_base(b)).count();
-                    (lead, 0, false)
+                    (lead, 0)
                 });
-            let (q1, suffix_best, right_dead) = self
-                .trim_spacer_dead(query, contig, config, probe.right, true)
-                .filter(|&(start, _, _)| start > q0)
+            let (q1, suffix_best) = self
+                .trim_spacer(query, contig, config, probe.right, true)
+                .filter(|&(start, _)| start > q0)
                 .unwrap_or_else(|| {
                     let tail = query[q0..]
                         .iter()
                         .rev()
                         .take_while(|&&b| !is_known_base(b))
                         .count();
-                    (query.len() - tail, 0, false)
+                    (query.len() - tail, 0)
                 });
 
             if (q0 > 0 || q1 < query.len())
@@ -436,7 +429,6 @@ impl AlignmentWorkspace {
                     raw.query_interval = (raw.query_interval.0 + q0, raw.query_interval.1 + q0);
                     raw.contig_interval =
                         (raw.contig_interval.0 + c_lo, raw.contig_interval.1 + c_lo);
-                    raw.dead_sides = u8::from(left_dead) | (u8::from(right_dead) << 1);
                     return Ok(raw);
                 }
                 return self.align_narrow(
@@ -608,21 +600,7 @@ impl AlignmentWorkspace {
         reach: usize,
         right: bool,
     ) -> Option<(usize, i32)> {
-        self.trim_spacer_dead(query, contig, config, reach, right)
-            .map(|(cut, best, _)| (cut, best))
-    }
-
-    /// As `trim_spacer`, also returning whether the certified spacer spans at least 64 bases.
-    fn trim_spacer_dead(
-        &mut self,
-        query: &[u8],
-        contig: &[u8],
-        config: AlignmentConfig,
-        reach: usize,
-        right: bool,
-    ) -> Option<(usize, i32, bool)> {
         const MIN_DEAD_FLANK: usize = 512;
-        const FULL_SPACER: usize = 64;
         let (start, end) = inner_spacer(query, reach.max(MIN_DEAD_FLANK), right)?;
         let (lo, hi, cut) = if right {
             (end, query.len(), start)
@@ -633,14 +611,13 @@ impl AlignmentWorkspace {
         if len > 8_192 || len >= query.len() {
             return None;
         }
-        let full = end - start >= FULL_SPACER;
         let deltas = crossing_deltas(end - start, config);
         if len <= 512 {
             let (best, exit) = self.flank_crossing(query, contig, lo, hi, config, right, deltas)?;
-            return (exit < 0).then_some((cut, best, full));
+            return (exit < 0).then_some((cut, best));
         }
         self.trim_pieces(query, contig, (lo, hi), config, right, deltas)
-            .map(|best| (cut, best, full))
+            .map(|best| (cut, best))
     }
 
     /// Proves a flank dead piece-by-piece across internal spacers, from outer edge inward.
@@ -848,7 +825,6 @@ fn exact_trimmed_match(
             query_interval: (0, m),
             contig_interval: (d, d + m),
             runs,
-            dead_sides: 0,
         });
     }
     let d_min = config
@@ -875,7 +851,6 @@ fn exact_trimmed_match(
         query_interval: (r, r + n),
         contig_interval: (0, n),
         runs,
-        dead_sides: 0,
     })
 }
 

@@ -568,28 +568,12 @@ fn align_chain_kernel_with_buf(
                 Err(error) => return Err(error),
             }
         };
-        let dead_sides = raw.dead_sides();
         let alignment = finish(raw, input, chain.strand)?;
         let (aligned_start, aligned_end) = (
             alignment.query_interval.start - query_start,
             alignment.query_interval.end - query_start,
         );
-        let (mut left_done, mut right_done) = geometry.exhausted_sides(&stretch, &widest);
-        // A side certified dead across a 64-N spacer cannot extend further unless the band clipped.
-        if (dead_sides & 1) != 0
-            && (contig_low == 0
-                || aligned_start as i64 + scores.diagonal_offset - i64::from(scores.band_width)
-                    >= 0)
-        {
-            left_done = true;
-        }
-        if (dead_sides & 2) != 0
-            && (contig_high == window.len() as u64
-                || aligned_end as i64 + scores.diagonal_offset + i64::from(scores.band_width)
-                    <= input.contig.len() as i64)
-        {
-            right_done = true;
-        }
+        let (left_done, right_done) = geometry.exhausted_sides(&stretch, &widest);
         // Keep widening when the full query would trigger endpoint completion.
         let needs_complete = !table.circular()
             && query_span < length
