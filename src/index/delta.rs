@@ -1629,6 +1629,7 @@ impl ClusterSequence {
 
     /// The packed bases of a small entry in the blocks of a packed sequence, each with its
     /// CRC-32, from the decoded cache or rebuilt once; `None` for a large entry.
+    #[cfg(test)]
     pub(crate) fn whole_blocks(&self, entry: usize) -> Result<Option<WholeBlocks>, IndexError> {
         let bases = self.slot_len(entry)?;
         if bases > WHOLE_BASES {
@@ -1645,6 +1646,16 @@ impl ClusterSequence {
         let blocks: WholeBlocks = packed_blocks(&bases_read).into();
         self.decoded.insert(key, Decoded::Whole(blocks.clone()));
         Ok(Some(blocks))
+    }
+
+    /// Returns cached whole-entry packed blocks if already resident in `DecodedCache`, never
+    /// rebuilding a cold entry.
+    pub(crate) fn cached_whole(&self, entry: usize) -> Option<WholeBlocks> {
+        let found = self.decoded.get().get(&(self.id, Block::Whole(entry)))?;
+        match found.value() {
+            Decoded::Whole(blocks) => Some(blocks.clone()),
+            _ => None,
+        }
     }
 
     /// Appends bases `range` of an entry, rebuilt from its stored blocks, with the bytes of its
@@ -2690,6 +2701,8 @@ enum Part {
 
 /// Shards of a decoded block cache; inserts past one shard cap are skipped.
 const DECODED_SHARDS: usize = 16;
+/// 64-bit words in the lazy 2-touch sketch (`65,536` bits = 8 KiB) gating compressed sub-chunk admission.
+const TOUCH_WORDS: usize = 1_024;
 
 /// Decoded cluster blocks within one reader budget, built on first cluster read.
 pub(crate) struct DecodedCache {
@@ -2697,6 +2710,8 @@ pub(crate) struct DecodedCache {
     bytes: Mutex<usize>,
     /// True logical byte cap (may be zero; `bytes` holds at least 1 for foyer construction).
     limit: AtomicUsize,
+    /// Lazy 1-bit-per-bucket sketch marking sub-chunks seen at least once so 1-touch scans skip foyer.
+    touched: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl DecodedCache {
@@ -2705,6 +2720,7 @@ impl DecodedCache {
             cache: OnceLock::new(),
             bytes: Mutex::new(bytes.max(1)),
             limit: AtomicUsize::new(bytes),
+            touched: OnceLock::new(),
         })
     }
 
@@ -2734,6 +2750,30 @@ impl DecodedCache {
             Decoded::Tile(packed) => Some(packed.clone()),
             _ => None,
         }
+    }
+
+    /// Records a sub-chunk touch in the lock-free sketch and returns `true` on 2nd+ touch.
+    pub(super) fn touch_super(&self, shard: u64, entry: u32, sub: usize) -> bool {
+        let bits = self.touched.get_or_init(|| {
+            (0..TOUCH_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let mut h = shard
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(entry).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .wrapping_add((sub as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let idx = ((h >> 32) as usize) & (TOUCH_WORDS * 64 - 1);
+        let mask = 1u64 << (idx & 63);
+        (bits[idx / 64].fetch_or(mask, Ordering::Relaxed) & mask) != 0
+    }
+
+    /// Whether the cache has a non-zero budget and holds no entries yet.
+    pub(super) fn is_cold_empty(&self) -> bool {
+        self.limit.load(Ordering::Relaxed) > 0 && self.cache.get().is_none_or(|c| c.usage() == 0)
     }
 
     /// Inserts a decoded superblock of `entry` on `shard` into the cache if it fits.

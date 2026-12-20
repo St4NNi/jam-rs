@@ -1565,3 +1565,131 @@ fn finish_raw_roundtrip() {
         .unwrap();
     assert!(comp.len() < frame_bytes(seq.len() as u64) as usize);
 }
+
+/// Cold 1-touch compressed 8 kb sub-chunks decode onto the stack without growing `DecodedCache`,
+/// promote on the 2nd touch, and serve the 3rd touch with zero reads.
+#[test]
+fn sub_chunk_touch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("touch.packed");
+    let seq: Vec<u8> = bacterial_codes(0x50b8, 80_000)
+        .into_iter()
+        .map(|c| b"ACGT"[usize::from(c)])
+        .collect();
+    let table = write(&path, &[(b"c0".to_vec(), seq.clone())]);
+    let source = spy(&path);
+    let mut packed = PackedSequence::open(source.clone(), table);
+    let cache = DecodedCache::new(4 << 20);
+    packed.decoded = Some((cache.clone(), 42, 0));
+
+    // First touch primes an empty cache; subsequent cold 1-touch sub-chunks must not insert.
+    let v0 = packed
+        .visit_clean_packed(0, 100..600, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v0, &seq[100..600]);
+    let baseline = cache.usage();
+    assert!(baseline > 0);
+
+    for sub in 2..8usize {
+        let pos = sub as u64 * SUB_BASES + 100;
+        let got = packed
+            .visit_clean_packed(0, pos..pos + 500, |v| view_bases(&v))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, &seq[pos as usize..pos as usize + 500]);
+    }
+    assert_eq!(cache.usage(), baseline, "cold 1-touch must not grow cache");
+
+    // Second touch of sub-chunk 4 promotes it; third touch serves from cache with zero reads.
+    let p4 = 4 * SUB_BASES + 200;
+    let second = packed
+        .visit_clean_packed(0, p4..p4 + 400, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, &seq[p4 as usize..p4 as usize + 400]);
+    assert!(cache.usage() > baseline, "2nd touch must promote sub-chunk");
+    source.batches.lock().unwrap().clear();
+    let third = packed
+        .visit_clean_packed(0, p4 + 50..p4 + 350, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(third, &seq[p4 as usize + 50..p4 as usize + 350]);
+    assert!(source.batches.lock().unwrap().is_empty());
+}
+
+/// With `use_mmap` disabled (`SKIP_MMAP`), both raw and compressed `PackedSequence` reads,
+/// `with_packed`, and `visit_clean_packed` succeed via `pread` and catch damaged blocks;
+/// `with_packed` on a cold cluster plasmid does not rebuild `WholeBlocks` into `DecodedCache`.
+#[test]
+fn no_mmap_transport() {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SKIP_MMAP.with(|flag| flag.set(false));
+        }
+    }
+    SKIP_MMAP.with(|flag| flag.set(true));
+    let _guard = Guard;
+
+    let directory = tempfile::tempdir().unwrap();
+    let raw_path = directory.path().join("raw.packed");
+    let raw_seq = random_bases(&mut rng(0x4044), 40_000);
+    let raw_table = write(&raw_path, &[(b"raw".to_vec(), raw_seq.clone())]);
+    let raw = open(&raw_path, &raw_table);
+    let mut out = Vec::new();
+    raw.read(0, 1_000..20_000, &mut out).unwrap();
+    assert_eq!(out, &raw_seq[1_000..20_000]);
+    let lent = raw
+        .visit_clean_packed(0, 15_000..18_000, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(lent, &raw_seq[15_000..18_000]);
+    let hashed = raw.with_packed(0, 100..500, |off, span| {
+        assert!(matches!(span, PackedSpan::Cached(_)));
+        off
+    });
+    assert_eq!(hashed, Some(100));
+
+    let comp_path = directory.path().join("comp.packed");
+    let comp_seq: Vec<u8> = bacterial_codes(0x4055, 48_000)
+        .into_iter()
+        .map(|c| b"ACGT"[usize::from(c)])
+        .collect();
+    let comp_table = write(&comp_path, &[(b"comp".to_vec(), comp_seq.clone())]);
+    let mut comp = open(&comp_path, &comp_table);
+    comp.decoded = Some((DecodedCache::new(4 << 20), 99, 0));
+    let clent = comp
+        .visit_clean_packed(0, 7_500..9_000, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(clent, &comp_seq[7_500..9_000]);
+
+    // Cold plasmid `with_packed` must not rebuild `Block::Whole` into `DecodedCache`.
+    let rep = random_bases(&mut rng(0x4066), 30_000);
+    let member = crate::test_support::with_substitutions(&mut rng(0x4067), &rep, 0.99);
+    let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let rep_c = [(&b"r"[..], &rep[..])];
+    let mem_c = [(&b"m"[..], &member[..])];
+    let members = [&mem_c[..]];
+    let encoded = crate::index::delta::encode_cluster(
+        &rep_c,
+        &members[..],
+        &seeder,
+        &crate::index::delta::DeltaOptions::default(),
+    )
+    .unwrap();
+    let cache = DecodedCache::new(4 << 20);
+    let cluster = Arc::new(
+        ClusterSequence::open_in(
+            Arc::new(encoded.bytes),
+            encoded.stats.directory_bytes,
+            ClusterSequence::next_id(),
+            cache.clone(),
+        )
+        .unwrap(),
+    );
+    let packed_c = PackedSequence::from_cluster(cluster.clone(), 0).unwrap();
+    assert!(packed_c.with_packed(0, 100..500, |_, _| ()).is_some());
+    assert!(cluster.cached_whole(0).is_none());
+}

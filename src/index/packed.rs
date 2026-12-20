@@ -31,10 +31,30 @@ const NAME_BLOCK: u64 = 256;
 const INLINE_NAMES_MAX: u64 = 64 << 10;
 /// Flag in header[52..56] marking Markov-rANS compressed superblocks with trailing `base_bytes`.
 const COMP_FLAG: u32 = 1 << 31;
-/// Bases per compressed superblock in a packed sequence (`8 KiB` raw 2-bit).
-const SUPER_BASES: u64 = 32_768;
-/// Cache key bit distinguishing decoded compressed superblocks from raw 4 KiB frame offsets.
+/// Bases per compressed rANS sub-chunk inside a 32,768-base superblock (`2 KiB` raw 2-bit).
+const SUB_BASES: u64 = 8_192;
+/// Packed 2-bit bytes of one full 8,192-base sub-chunk.
+const SUB_PACKED: usize = (SUB_BASES / 4) as usize;
+/// Cache key bit distinguishing decoded compressed sub-chunks from raw 4 KiB frame offsets.
 const SUPER_KEY: u64 = 1 << 63;
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_MMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
+fn use_mmap(_source: &dyn ReadAt) -> bool {
+    #[cfg(test)]
+    if SKIP_MMAP.with(std::cell::Cell::get) {
+        return false;
+    }
+    true /* W5A wires _source.is_memory_backed() */
+}
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
 /// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
@@ -265,8 +285,8 @@ impl PackedWriter {
             return Ok(None);
         }
         let order = if self.bases >= 262_144 { 5 } else { 4 };
-        let blocks = self.bases.div_ceil(SUPER_BASES) as usize;
-        let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
+        let chunks = self.bases.div_ceil(SUB_BASES) as usize;
+        let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 40 * chunks;
         let Some(model) =
             MarkovModel::train_packed(&self.packed, self.bases as usize, order, overhead)
         else {
@@ -325,21 +345,20 @@ impl PackedFile {
     }
 }
 
-/// Encodes `bases` packed 2-bit bases into Markov-rANS superblocks with `model`, returning
-/// `None` if total size fails the `1/16` saving gate against raw 4 KiB frames.
+/// Encodes `bases` packed 2-bit bases into 8,192-base Markov-rANS sub-chunks sharing `model`,
+/// returning `None` if total size fails the `1/16` saving gate against raw 4 KiB frames.
 pub(crate) fn encode_superblocks(
     packed: &[u8],
     bases: u64,
     model: &MarkovModel,
 ) -> Result<Option<Vec<u8>>, IndexError> {
-    let blocks = bases.div_ceil(SUPER_BASES) as usize;
-    let super_packed = (SUPER_BASES / 4) as usize;
+    let blocks = bases.div_ceil(SUB_BASES) as usize;
     let encoded: Vec<Vec<u8>> = (0..blocks)
         .into_par_iter()
         .map(|sb| {
-            let first = sb as u64 * SUPER_BASES;
-            let sb_bases = (bases - first).min(SUPER_BASES) as usize;
-            let byte_start = sb * super_packed;
+            let first = sb as u64 * SUB_BASES;
+            let sb_bases = (bases - first).min(SUB_BASES) as usize;
+            let byte_start = sb * SUB_PACKED;
             let byte_end = (byte_start + sb_bases.div_ceil(4)).min(packed.len());
             let mut codes = Vec::with_capacity(sb_bases);
             unpack_codes_into(&packed[byte_start..byte_end], sb_bases, &mut codes);
@@ -383,8 +402,8 @@ pub(crate) fn train_raw_frames(
         return Ok(None);
     }
     let order = if bases >= 262_144 { 5 } else { 4 };
-    let blocks = bases.div_ceil(SUPER_BASES) as usize;
-    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
+    let chunks = bases.div_ceil(SUB_BASES) as usize;
+    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 40 * chunks;
     if bases <= TRAIN_SAMPLE as u64 {
         let packed = unpack_raw_frames(source, frames_at, bases)?;
         return Ok(MarkovModel::train_packed(
@@ -1589,6 +1608,46 @@ pub(crate) fn decode_tile_model<'a>(
     decode_tile_models(stored, bases, model.map_or(&[], std::slice::from_ref))
 }
 
+/// Decodes a stored tile directly into caller-provided `out` without heap allocation on raw or
+/// shared-model rANS tiles, returning the packed byte count written.
+fn decode_tile_into(
+    stored: &[u8],
+    bases: usize,
+    model: Option<&MarkovModel>,
+    out: &mut [u8],
+) -> Result<usize, IndexError> {
+    let damaged = || IndexError::Checksum("stored block".into());
+    let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
+    if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
+        return Err(damaged());
+    }
+    let wrong = || IndexError::format("stored block");
+    let (&tag, payload) = body.split_last().ok_or_else(wrong)?;
+    let limit = bases.div_ceil(4);
+    if out.len() < limit {
+        return Err(wrong());
+    }
+    match tag {
+        BLOCK_RAW if payload.len() == limit => {
+            out[..limit].copy_from_slice(payload);
+            Ok(limit)
+        }
+        BLOCK_MODEL => {
+            let shared = model.ok_or_else(wrong)?;
+            shared.decode_into(payload, bases, &mut out[..limit])?;
+            Ok(limit)
+        }
+        _ => {
+            let decoded = decode_tile_model(stored, bases, model)?;
+            if decoded.len() != limit {
+                return Err(wrong());
+            }
+            out[..limit].copy_from_slice(&decoded);
+            Ok(limit)
+        }
+    }
+}
+
 /// As `decode_tile`, supplying the enclosing pack's shared `models` slice for bank tiles.
 pub(crate) fn decode_tile_models<'a>(
     stored: &'a [u8],
@@ -1859,7 +1918,7 @@ impl PackedSequence {
 
     /// Opens a packed sequence with the contig table of its entry, and hints its header.
     pub fn open(source: Arc<dyn ReadAt>, table: impl Into<Arc<ContigTable>>) -> Self {
-        if !source.with_mapped(0, HEADER_BYTES, &mut |_| {}) {
+        if !use_mmap(source.as_ref()) || !source.with_mapped(0, HEADER_BYTES, &mut |_| {}) {
             source.will_need(0, HEADER_BYTES);
         }
         Self {
@@ -2229,8 +2288,8 @@ impl PackedSequence {
                 if let Some(base) = base
                     && r.start < r.end
                 {
-                    let first = ((base + r.start) / SUPER_BASES) as usize;
-                    let last = ((base + r.end - 1) / SUPER_BASES) as usize;
+                    let first = ((base + r.start) / SUB_BASES) as usize;
+                    let last = ((base + r.end - 1) / SUB_BASES) as usize;
                     sbs.extend(first..=last);
                 }
             }
@@ -2394,8 +2453,8 @@ impl PackedSequence {
             }
         };
         if let Some(member) = &self.cluster {
-            // A small entry lends the cached blocks of its whole bases, unpacked once.
-            if let Some(whole) = member.cluster.whole_blocks(member.local).ok()? {
+            // Only lend already-cached whole blocks; never rebuild a cold entry for one hash.
+            if let Some(whole) = member.cluster.cached_whole(member.local) {
                 let frame = 4 * BLOCK_DATA;
                 let (first, last) = (absolute.start / frame, (absolute.end - 1) / frame);
                 let blocks = whole.get(first as usize..=last as usize)?.to_vec();
@@ -2424,12 +2483,23 @@ impl PackedSequence {
             }
             return Some(visit(offset, PackedSpan::Cached(blocks)));
         }
-        let mut result = None;
-        self.source
-            .with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
-                result = Some(visit(offset, PackedSpan::Mapped(bytes)));
-            });
-        result
+        if use_mmap(self.source.as_ref()) {
+            let mut result = None;
+            self.source
+                .with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
+                    result = Some(visit(offset, PackedSpan::Mapped(bytes)));
+                });
+            return result;
+        }
+        let len = usize::try_from(stored.end - stored.start).ok()?;
+        let mut buf = vec![0u8; len];
+        self.source.read_exact_at(stored.start, &mut buf).ok()?;
+        self.verify_stored(stored.start, &buf).ok()?;
+        let blocks: Vec<Arc<[u8]>> = buf
+            .chunks(BLOCK_BYTES as usize)
+            .map(Arc::<[u8]>::from)
+            .collect();
+        Some(visit(offset, PackedSpan::Cached(blocks)))
     }
 
     /// Lends the clean 2-bit bases `range` (contig coordinates) to `visit` from checked frames
@@ -2456,27 +2526,42 @@ impl PackedSequence {
         };
         self.check_header()?;
         if self.is_compressed() {
-            let first_sb = (absolute.start / SUPER_BASES) as usize;
-            let last_sb = ((absolute.end - 1) / SUPER_BASES) as usize;
+            let first_sb = (absolute.start / SUB_BASES) as usize;
+            let last_sb = ((absolute.end - 1) / SUB_BASES) as usize;
             let count = last_sb - first_sb + 1;
             let can_decode = self.decoded.is_some()
                 && count <= 4
                 && self.source.read_cost_at(0, self.source.size()) == ReadCost::Local;
             if count <= 4 {
                 let mut held: [Option<Arc<[u8]>>; 4] = Default::default();
-                for (slot, sb) in held[..count].iter_mut().zip(first_sb..=last_sb) {
-                    *slot = match self.cached_super(sb) {
-                        Some(data) => Some(data),
-                        None if can_decode => Some(self.decode_super_one(sb)?),
-                        None => return Ok(None),
-                    };
+                let mut stack = [[0u8; SUB_PACKED]; 4];
+                let mut stack_lens = [0usize; 4];
+                for i in 0..count {
+                    let sb = first_sb + i;
+                    if let Some(data) = self.cached_super(sb) {
+                        held[i] = Some(data);
+                    } else if can_decode {
+                        let used = self.decode_super_into(sb, &mut stack[i])?;
+                        stack_lens[i] = used;
+                        if let Some((decoded, shard, entry)) = &self.decoded
+                            && (decoded.touch_super(*shard, *entry, sb) || decoded.is_cold_empty())
+                        {
+                            let data: Arc<[u8]> = Arc::from(&stack[i][..used]);
+                            self.keep_super(sb, &data);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
                 }
                 let mut chunks: [&[u8]; 4] = [&[]; 4];
                 for i in 0..count {
-                    chunks[i] = held[i].as_deref().unwrap_or_default();
+                    chunks[i] = match &held[i] {
+                        Some(data) => &data[..],
+                        None => &stack[i][..stack_lens[i]],
+                    };
                 }
                 return Ok(Some(visit(CleanPackedView {
-                    first_base_offset: (absolute.start % SUPER_BASES) as usize,
+                    first_base_offset: (absolute.start % SUB_BASES) as usize,
                     len: (absolute.end - absolute.start) as usize,
                     chunks: &chunks[..count],
                 })));
@@ -2489,7 +2574,7 @@ impl PackedSequence {
             };
             let chunks: Vec<&[u8]> = held.iter().map(|b| &b[..]).collect();
             return Ok(Some(visit(CleanPackedView {
-                first_base_offset: (absolute.start % SUPER_BASES) as usize,
+                first_base_offset: (absolute.start % SUB_BASES) as usize,
                 len: (absolute.end - absolute.start) as usize,
                 chunks: &chunks,
             })));
@@ -2526,23 +2611,37 @@ impl PackedSequence {
             let blocks = held.iter().map(|block| &block[..]);
             return Ok(Some(lend_frames(blocks, (first, length), visit)));
         }
-        let mut lent = None;
         let length_bytes = stored.end - stored.start;
-        self.source
-            .with_mapped(stored.start, length_bytes, &mut |bytes| {
-                let checked = self.verify_stored(stored.start, bytes);
-                lent = Some(checked.map(|()| {
-                    let visit = visit.take()?;
-                    let blocks = bytes.chunks(BLOCK_BYTES as usize);
-                    Some(lend_frames(blocks, (first, length), visit))
-                }));
-            });
-        lent.transpose().map(Option::flatten)
+        if use_mmap(self.source.as_ref()) {
+            let mut lent = None;
+            self.source
+                .with_mapped(stored.start, length_bytes, &mut |bytes| {
+                    let checked = self.verify_stored(stored.start, bytes);
+                    lent = Some(checked.map(|()| {
+                        let visit = visit.take()?;
+                        let blocks = bytes.chunks(BLOCK_BYTES as usize);
+                        Some(lend_frames(blocks, (first, length), visit))
+                    }));
+                });
+            return lent.transpose().map(Option::flatten);
+        }
+        if self.source.read_cost_at(stored.start, length_bytes) != ReadCost::Local {
+            return Ok(None);
+        }
+        with_bytes(self.source.as_ref(), stored.clone(), &[], |bytes| {
+            self.verify_stored(stored.start, bytes)?;
+            let Some(visit) = visit.take() else {
+                return Ok(None);
+            };
+            let blocks = bytes.chunks(BLOCK_BYTES as usize);
+            Ok(Some(lend_frames(blocks, (first, length), visit)))
+        })
     }
 
     /// Lends the clean 2-bit bases `range` (contig coordinates) of a contig in a cluster or an
     /// open slot pack when they copy contiguous reference tiles forward without a change; `None`
     /// else, also on any failure there, which the read of the window then reports as before.
+    #[cfg(test)]
     pub(crate) fn visit_copied<T>(
         &self,
         contig: usize,
@@ -2891,7 +2990,7 @@ impl PackedSequence {
                 }
                 let blocks = u32_at(body, 4).ok_or_else(wrong)? as usize;
                 let model_len = u32_at(body, 8).ok_or_else(wrong)? as usize;
-                let expected = self.frame_bases().div_ceil(SUPER_BASES) as usize;
+                let expected = self.frame_bases().div_ceil(SUB_BASES) as usize;
                 let lengths_at = 12usize.checked_add(model_len).ok_or_else(wrong)?;
                 let lengths_end = lengths_at
                     .checked_add(blocks.checked_mul(4).ok_or_else(wrong)?)
@@ -2925,8 +3024,8 @@ impl PackedSequence {
     }
 
     fn super_bases(&self, sb: usize) -> usize {
-        let first = sb as u64 * SUPER_BASES;
-        (self.frame_bases() - first).min(SUPER_BASES) as usize
+        let first = sb as u64 * SUB_BASES;
+        (self.frame_bases() - first).min(SUB_BASES) as usize
     }
 
     fn cached_super(&self, sb: usize) -> Option<Arc<[u8]>> {
@@ -2955,15 +3054,20 @@ impl PackedSequence {
         }
     }
 
-    fn decode_super_one(&self, sb: usize) -> Result<Arc<[u8]>, IndexError> {
+    fn decode_super_into(&self, sb: usize, out: &mut [u8]) -> Result<usize, IndexError> {
         let index = self.load_super()?;
         let bases_at = self.bases_at();
         let span = bases_at + index.offsets[sb]..bases_at + index.offsets[sb + 1];
         let sb_bases = self.super_bases(sb);
-        let data: Arc<[u8]> = with_bytes(self.source.as_ref(), span, &[], |bytes| {
-            let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
-            Ok(Arc::from(decoded.as_ref()))
-        })?;
+        with_bytes(self.source.as_ref(), span, &[], |bytes| {
+            decode_tile_into(bytes, sb_bases, Some(&index.model), out)
+        })
+    }
+
+    fn decode_super_one(&self, sb: usize) -> Result<Arc<[u8]>, IndexError> {
+        let mut buf = [0u8; SUB_PACKED];
+        let used = self.decode_super_into(sb, &mut buf)?;
+        let data: Arc<[u8]> = Arc::from(&buf[..used]);
         self.keep_super(sb, &data);
         Ok(data)
     }
@@ -3002,11 +3106,11 @@ impl PackedSequence {
     }
 
     fn read_super_range(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
-        let first = (range.start / SUPER_BASES) as usize;
-        let last = ((range.end - 1) / SUPER_BASES) as usize;
+        let first = (range.start / SUB_BASES) as usize;
+        let last = ((range.end - 1) / SUB_BASES) as usize;
         out.reserve((range.end - range.start) as usize);
         if first == last {
-            let sb_start = first as u64 * SUPER_BASES;
+            let sb_start = first as u64 * SUB_BASES;
             if let Some(packed) = self.cached_super(first) {
                 unpack_2bit_slice(
                     &packed,
@@ -3017,20 +3121,15 @@ impl PackedSequence {
                 return Ok(());
             }
             if self.windows.is_empty() && self.cache.is_none() && self.decoded.is_none() {
-                let index = self.load_super()?;
-                let bases_at = self.bases_at();
-                let span = bases_at + index.offsets[first]..bases_at + index.offsets[first + 1];
-                let sb_bases = self.super_bases(first);
-                return with_bytes(self.source.as_ref(), span, &[], |bytes| {
-                    let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
-                    unpack_2bit_slice(
-                        &decoded,
-                        0,
-                        range.start - sb_start..range.end - sb_start,
-                        out,
-                    );
-                    Ok(())
-                });
+                let mut buf = [0u8; SUB_PACKED];
+                let used = self.decode_super_into(first, &mut buf)?;
+                unpack_2bit_slice(
+                    &buf[..used],
+                    0,
+                    range.start - sb_start..range.end - sb_start,
+                    out,
+                );
+                return Ok(());
             }
             let packed = self.decode_super_one(first)?;
             unpack_2bit_slice(
@@ -3047,7 +3146,7 @@ impl PackedSequence {
             let packed = blocks
                 .get(&key_off)
                 .ok_or_else(|| IndexError::format("packed bases"))?;
-            let sb_start = sb as u64 * SUPER_BASES;
+            let sb_start = sb as u64 * SUB_BASES;
             let sub_start = range.start.max(sb_start) - sb_start;
             let sub_end = range.end.min(sb_start + self.super_bases(sb) as u64) - sb_start;
             unpack_2bit_slice(packed, 0, sub_start..sub_end, out);
@@ -3128,8 +3227,8 @@ impl PackedSequence {
                 return None;
             }
             let index = self.super_slot().get()?;
-            let first = (range.start / SUPER_BASES) as usize;
-            let last = ((range.end - 1) / SUPER_BASES) as usize;
+            let first = (range.start / SUB_BASES) as usize;
+            let last = ((range.end - 1) / SUB_BASES) as usize;
             let start = self.bases_at().checked_add(*index.offsets.get(first)?)?;
             let end = self.bases_at().checked_add(*index.offsets.get(last + 1)?)?;
             return (start < end).then_some(start..end);
@@ -3474,31 +3573,52 @@ fn with_bytes<T>(
     mut visit: impl FnMut(&[u8]) -> Result<T, IndexError>,
 ) -> Result<T, IndexError> {
     let length = range.end - range.start;
-    let mut mapped = None;
-    if source.with_mapped(range.start, length, &mut |bytes| {
-        mapped = Some(visit(bytes))
-    }) && let Some(result) = mapped
-    {
-        return result;
+    if use_mmap(source) {
+        let mut mapped = None;
+        if source.with_mapped(range.start, length, &mut |bytes| {
+            mapped = Some(visit(bytes))
+        }) && let Some(result) = mapped
+        {
+            return result;
+        }
     }
     let damaged = || IndexError::format("packed sequence bytes");
     let length = usize::try_from(length).map_err(|_| damaged())?;
-    let mut page;
-    let mut buffer = Vec::new();
-    let bytes = if length <= 4 * BLOCK_BYTES as usize {
-        page = [0; 4 * BLOCK_BYTES as usize];
-        &mut page[..length]
-    } else {
+    if length <= 4 * BLOCK_BYTES as usize {
+        let mut page = [0u8; 4 * BLOCK_BYTES as usize];
+        let bytes = &mut page[..length];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        source.read_exact_at(
+            range.start + prefix.len() as u64,
+            &mut bytes[prefix.len()..],
+        )?;
+        return visit(bytes);
+    }
+    IO_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            if scratch.len() < length {
+                let extra = length - scratch.len();
+                scratch.try_reserve_exact(extra).map_err(|_| damaged())?;
+                scratch.resize(length, 0);
+            }
+            let bytes = &mut scratch[..length];
+            bytes[..prefix.len()].copy_from_slice(prefix);
+            source.read_exact_at(
+                range.start + prefix.len() as u64,
+                &mut bytes[prefix.len()..],
+            )?;
+            return visit(bytes);
+        }
+        let mut buffer = Vec::new();
         buffer.try_reserve_exact(length).map_err(|_| damaged())?;
         buffer.resize(length, 0);
-        &mut buffer[..]
-    };
-    bytes[..prefix.len()].copy_from_slice(prefix);
-    source.read_exact_at(
-        range.start + prefix.len() as u64,
-        &mut bytes[prefix.len()..],
-    )?;
-    visit(bytes)
+        buffer[..prefix.len()].copy_from_slice(prefix);
+        source.read_exact_at(
+            range.start + prefix.len() as u64,
+            &mut buffer[prefix.len()..],
+        )?;
+        visit(&buffer)
+    })
 }
 
 pub(super) fn table_from_bytes(
