@@ -1641,7 +1641,13 @@ impl SeqCopyJob {
                 PieceOrigin::S3 { .. } => unreachable!(),
             })
             .collect();
-        write_sequence_files(&[self.path], &[self.name], &local_pieces, &self.places, false)
+        write_sequence_files(
+            &[self.path],
+            &[self.name],
+            &local_pieces,
+            &self.places,
+            false,
+        )
     }
 }
 

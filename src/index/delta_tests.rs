@@ -958,10 +958,7 @@ fn structure_damage_refused() {
     )
     .unwrap();
     let slice = Slice::decode(&raw).unwrap();
-    assert!(
-        slice.encode() == *raw,
-        "a slice stores the bytes it read"
-    );
+    assert!(slice.encode() == *raw, "a slice stores the bytes it read");
     let restored = |encoded: &[u8]| {
         let mut block = Vec::new();
         encode_block(encoded, &mut block).unwrap();
@@ -981,7 +978,10 @@ fn structure_damage_refused() {
     assert!(!decodes(&|_| {}, &[0]));
     assert!(!restored(&raw[..raw.len() - 1]), "a cut slice is refused");
     assert!(!decodes(&|s| s.pieces[0].length += 50_000, &[]));
-    assert!(!decodes(&|s| s.pieces[0].member += cluster.group as u32, &[]));
+    assert!(!decodes(
+        &|s| s.pieces[0].member += cluster.group as u32,
+        &[]
+    ));
     // A piece that names a script no piece before it stored.
     let mut ahead = Vec::new();
     for value in [1, 2, 0, 100, 0, 0, (TAG_INLINE + 2) << TAG_SHIFT] {

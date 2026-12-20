@@ -1925,8 +1925,8 @@ fn encode_locator_with(
     let mut id_spec = ValueSpec::default();
 
     // Evaluate Plain and Layered only when Named cannot already dominate uncompressed.
-    let need_plain =
-        (!can_layer && !can_name) || (simple_count * 2 <= work.other_pairs.len() + 64 && named_count < 4);
+    let need_plain = (!can_layer && !can_name)
+        || (simple_count * 2 <= work.other_pairs.len() + 64 && named_count < 4);
     if need_plain {
         let plan = plan_plain(
             seed_pairs,

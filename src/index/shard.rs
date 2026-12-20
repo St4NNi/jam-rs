@@ -696,7 +696,11 @@ impl SlotPacks {
             self.open_batch(&to_open);
         }
         self.warm_pages(slots);
-        type SliceJob = (u64, usize, (Arc<ClusterSequence>, usize, usize, Option<usize>));
+        type SliceJob = (
+            u64,
+            usize,
+            (Arc<ClusterSequence>, usize, usize, Option<usize>),
+        );
         let mut by_file = BTreeMap::<usize, Vec<SliceJob>>::new();
         let mut slice_est = 0usize;
         let slice_cap = budget / 4;
@@ -852,15 +856,14 @@ fn read_coalesced<T: Sync>(
         if source.read_ranges_at(&mut reads).is_err() {
             continue;
         }
-        joined
-            .par_iter()
-            .zip(span_starts.par_iter())
-            .for_each(|(&(j_start, _, lo, hi), &buf_at)| {
+        joined.par_iter().zip(span_starts.par_iter()).for_each(
+            |(&(j_start, _, lo, hi), &buf_at)| {
                 for (off, len, item) in &items[lo..hi] {
                     let rel = (*off - j_start) as usize;
                     visit(item, &raw[buf_at + rel..buf_at + rel + *len]);
                 }
-            });
+            },
+        );
     }
 }
 

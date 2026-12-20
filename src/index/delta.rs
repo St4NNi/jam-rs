@@ -310,8 +310,7 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
-    encode(rep, members, seeder, options, Form::Contigs, None, 0, None)?
-        .ok_or_else(layout_wrong)
+    encode(rep, members, seeder, options, Form::Contigs, None, 0, None)?.ok_or_else(layout_wrong)
 }
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
@@ -3922,8 +3921,8 @@ impl ClusterSequence {
                         continue;
                     };
                     let range = range.start..range.end.min(bases);
-                    let whole = bases <= WHOLE_BASES
-                        && self.decoded.contains(self.id, Block::Whole(entry));
+                    let whole =
+                        bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
                     if !range.is_empty() && !whole {
                         if entry == 0 {
                             let (first, last) =
@@ -3977,8 +3976,8 @@ impl ClusterSequence {
                         continue;
                     };
                     let range = range.start..range.end.min(bases);
-                    let whole = bases <= WHOLE_BASES
-                        && self.decoded.contains(self.id, Block::Whole(entry));
+                    let whole =
+                        bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
                     if !range.is_empty() && !whole {
                         let local = entry - page.first_member;
                         for block in
@@ -4421,7 +4420,9 @@ impl ClusterSequence {
         self.read_each_with(&claim.blocks, page, |block, data| {
             if let Some((slot, flight)) = own.next() {
                 let keep = match block {
-                    Block::Literal(tile) if !self.local => self.decoded.touch_super(self.id, 1, tile),
+                    Block::Literal(tile) if !self.local => {
+                        self.decoded.touch_super(self.id, 1, tile)
+                    }
                     _ => true,
                 };
                 if keep {
