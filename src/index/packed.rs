@@ -3703,10 +3703,12 @@ impl Blocks {
         Self {
             bases: foyer::CacheBuilder::new(bytes - names)
                 .with_shards(if bytes - names >= 1 << 20 { 16 } else { 1 })
+                .with_eviction_config(foyer::SieveConfig {})
                 .with_weighter(|_: &BlockKey, data: &Arc<[u8]>| data.len() + 64)
                 .build(),
             names: foyer::CacheBuilder::new(names)
                 .with_shards(name_shards)
+                .with_eviction_config(foyer::SieveConfig {})
                 .with_weighter(|_: &BlockKey, data: &Arc<[Vec<u8>]>| name_weight(data))
                 .build(),
             name_shards,

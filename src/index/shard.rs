@@ -334,6 +334,7 @@ impl OpenPacks {
     fn new(bytes: usize) -> Self {
         let cache = foyer::CacheBuilder::new(bytes.max(1))
             .with_shards(1)
+            .with_eviction_config(foyer::SieveConfig {})
             .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
             .build();
         Self { cache, bytes }
@@ -814,7 +815,11 @@ fn read_coalesced<T: Sync>(
             let end = off.saturating_add(*len as u64);
             let extended = if let Some(last) = joined.last() {
                 let next_end = last.1.max(end);
-                *off <= last.1.saturating_add(gap) && next_end.saturating_sub(last.0) <= join_limit
+                let gap_len = off.saturating_sub(last.1);
+                let max_gap = gap
+                    .min(16 << 10)
+                    .min((*len as u64).saturating_mul(2).max(4096));
+                gap_len <= max_gap && next_end.saturating_sub(last.0) <= join_limit
             } else {
                 false
             };
@@ -916,6 +921,7 @@ fn table_shards(bytes: usize) -> usize {
 fn table_cache(bytes: usize) -> TableCache {
     let entries = foyer::CacheBuilder::new(bytes.max(1))
         .with_shards(table_shards(bytes))
+        .with_eviction_config(foyer::SieveConfig {})
         .with_weighter(|_: &(u64, u32), table: &KeptTable| table_weight(table))
         .build();
     TableCache {
@@ -1625,6 +1631,11 @@ impl Shard {
         }
         // Open all touched slot pack headers within the pack pool; two-level headers are tiny
         // (~1.2 KiB each), and warming their needed SlotPages enables full data read-ahead.
+        if self.is_network() {
+            let cap = (self.decoded.limit_bytes() / 4).min(32 << 20);
+            let _ = packs.warm_pack_blocks(&slots, cap);
+            return hints;
+        }
         let to_open: Vec<u32> = slots
             .keys()
             .copied()

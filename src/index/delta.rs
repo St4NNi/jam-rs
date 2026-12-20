@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
 const VERSION: u32 = 1;
@@ -130,8 +130,8 @@ impl Default for DeltaOptions {
     fn default() -> Self {
         Self {
             tile_bases: 32_768,
-            group: 64,
-            slice_cap: 64 << 10,
+            group: 32,
+            slice_cap: 32 << 10,
             min_novel: 256,
             repeat_rescue: false,
         }
@@ -3980,11 +3980,45 @@ impl ClusterSequence {
                         bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
                     if !range.is_empty() && !whole {
                         let local = entry - page.first_member;
-                        for block in
-                            self.blocks_in(&page.index, &page.literals, local, entry, &range)
-                        {
-                            if !self.decoded.contains(self.id, block) {
-                                stored.push(self.stored_in(block, Some(&page)));
+                        if self.local {
+                            let slices = self.slice_blocks_in(
+                                &page.index,
+                                &page.literals,
+                                local,
+                                entry,
+                                &range,
+                            );
+                            let single = slices.len() == 1;
+                            for &block in &slices {
+                                if let Block::Slice(t, _) = block {
+                                    if let Some(slice) = self.cached_slice(block) {
+                                        if slice.pieces_of(entry, &range).next().is_some()
+                                            && !self.decoded.contains(self.id, Block::Rep(t))
+                                        {
+                                            stored.push(self.rep_at.get(t));
+                                        }
+                                    } else {
+                                        stored.push(self.stored_in(block, Some(&page)));
+                                        if single && !self.decoded.contains(self.id, Block::Rep(t))
+                                        {
+                                            stored.push(self.rep_at.get(t));
+                                        }
+                                    }
+                                }
+                            }
+                            for t in self.literal_tiles_in(&page.literals, local, &range) {
+                                let block = Block::Literal(t);
+                                if !self.decoded.contains(self.id, block) {
+                                    stored.push(self.stored_in(block, Some(&page)));
+                                }
+                            }
+                        } else {
+                            for block in
+                                self.blocks_in(&page.index, &page.literals, local, entry, &range)
+                            {
+                                if !self.decoded.contains(self.id, block) {
+                                    stored.push(self.stored_in(block, Some(&page)));
+                                }
                             }
                         }
                     }
@@ -4202,7 +4236,7 @@ impl ClusterSequence {
             return None;
         }
         let arc: Arc<[u8]> = packed.into();
-        if !is_lit || self.decoded.touch_super(self.id, 1, tile) {
+        if !is_lit || !self.local || self.decoded.touch_super(self.id, 1, tile) {
             self.decoded
                 .insert((self.id, block), Decoded::Tile(Arc::clone(&arc)));
         }
@@ -4419,15 +4453,7 @@ impl ClusterSequence {
         let mut own = own.into_iter();
         self.read_each_with(&claim.blocks, page, |block, data| {
             if let Some((slot, flight)) = own.next() {
-                let keep = match block {
-                    Block::Literal(tile) if !self.local => {
-                        self.decoded.touch_super(self.id, 1, tile)
-                    }
-                    _ => true,
-                };
-                if keep {
-                    self.decoded.insert((self.id, block), data.clone());
-                }
+                self.decoded.insert((self.id, block), data.clone());
                 let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
@@ -4688,10 +4714,73 @@ enum Part {
 const DECODED_SHARDS: usize = 16;
 /// 64-bit words in the lazy 2-touch sketch (`65,536` bits = 8 KiB) gating compressed sub-chunk admission.
 const TOUCH_WORDS: usize = 1_024;
+const L0_SLOTS: usize = 64;
+
+/// Weak reference mirror of `Decoded` for the lock-free thread-local L0 cache; never pins memory.
+enum WeakDecoded {
+    Page(Weak<SlotPage>),
+    Tile(Weak<[u8]>),
+    Slice(Weak<SliceIndex>),
+    Whole(Weak<[Arc<[u8]>]>),
+}
+
+impl WeakDecoded {
+    fn from_decoded(data: &Decoded) -> Self {
+        match data {
+            Decoded::Page(p) => Self::Page(Arc::downgrade(p)),
+            Decoded::Tile(t) => Self::Tile(Arc::downgrade(t)),
+            Decoded::Slice(s) => Self::Slice(Arc::downgrade(s)),
+            Decoded::Whole(w) => Self::Whole(Arc::downgrade(w)),
+        }
+    }
+
+    fn upgrade(&self) -> Option<Decoded> {
+        match self {
+            Self::Page(p) => p.upgrade().map(Decoded::Page),
+            Self::Tile(t) => t.upgrade().map(Decoded::Tile),
+            Self::Slice(s) => s.upgrade().map(Decoded::Slice),
+            Self::Whole(w) => w.upgrade().map(Decoded::Whole),
+        }
+    }
+
+    fn alive(&self) -> bool {
+        match self {
+            Self::Page(p) => p.strong_count() > 0,
+            Self::Tile(t) => t.strong_count() > 0,
+            Self::Slice(s) => s.strong_count() > 0,
+            Self::Whole(w) => w.strong_count() > 0,
+        }
+    }
+}
+
+type L0Entry = Option<(u64, u64, Block, WeakDecoded)>;
+
+thread_local! {
+    static L0_CACHE: RefCell<Box<[L0Entry]>> =
+        RefCell::new((0..L0_SLOTS).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
+}
+
+#[inline]
+fn l0_slot(cache_id: u64, id: u64, block: Block) -> usize {
+    let tag = match block {
+        Block::Page(p) => (p as u64) << 3,
+        Block::Rep(t) => ((t as u64) << 3) | 1,
+        Block::Slice(t, g) => (((t as u64) ^ ((g as u64).rotate_left(23))) << 3) | 2,
+        Block::Literal(t) => ((t as u64) << 3) | 3,
+        Block::Whole(e) => ((e as u64) << 3) | 4,
+        Block::Super(e, s) => (((u64::from(e) << 24) ^ (s as u64)) << 3) | 5,
+    };
+    let h = cache_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(id.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        .wrapping_add(tag.wrapping_mul(0x94d0_49bb_1331_11eb));
+    ((h ^ (h >> 32)) as usize) & (L0_SLOTS - 1)
+}
 
 /// Decoded cluster blocks partitioned between metadata (`Page`/`Slice`) and sequence tiles so
 /// hot tile traffic cannot evict `SlotPage` or `SliceIndex` tables within one shared budget.
 pub(crate) struct DecodedCache {
+    cache_id: u64,
     meta: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
     tiles: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
     bytes: Mutex<usize>,
@@ -4703,7 +4792,9 @@ pub(crate) struct DecodedCache {
 
 impl DecodedCache {
     pub(crate) fn new(bytes: usize) -> Arc<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
+            cache_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             meta: OnceLock::new(),
             tiles: OnceLock::new(),
             bytes: Mutex::new(bytes),
@@ -4759,11 +4850,59 @@ impl DecodedCache {
     }
 
     fn get_block(&self, id: u64, block: Block) -> Option<Decoded> {
+        if self.limit.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let slot = l0_slot(self.cache_id, id, block);
+        let hit = L0_CACHE.with(|cell| {
+            let mut table = cell.borrow_mut();
+            if let Some((cid, bid, blk, weak)) = &table[slot]
+                && *cid == self.cache_id
+                && *bid == id
+                && *blk == block
+            {
+                if let Some(decoded) = weak.upgrade() {
+                    return Some(decoded);
+                }
+                table[slot] = None;
+            }
+            None
+        });
+        if hit.is_some() {
+            return hit;
+        }
         let found = self.pool_get(Self::is_meta(block))?.get(&(id, block))?;
-        Some(found.value().clone())
+        let decoded = found.value().clone();
+        L0_CACHE.with(|cell| {
+            cell.borrow_mut()[slot] = Some((
+                self.cache_id,
+                id,
+                block,
+                WeakDecoded::from_decoded(&decoded),
+            ));
+        });
+        Some(decoded)
     }
 
     fn contains(&self, id: u64, block: Block) -> bool {
+        if self.limit.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let slot = l0_slot(self.cache_id, id, block);
+        let alive = L0_CACHE.with(|cell| {
+            let table = cell.borrow();
+            if let Some((cid, bid, blk, weak)) = &table[slot]
+                && *cid == self.cache_id
+                && *bid == id
+                && *blk == block
+            {
+                return weak.alive();
+            }
+            false
+        });
+        if alive {
+            return true;
+        }
         self.pool_get(Self::is_meta(block))
             .is_some_and(|cache| cache.contains(&(id, block)))
     }
@@ -4846,6 +4985,7 @@ fn decoded_weight(data: &Decoded) -> usize {
 fn decoded_with(bytes: usize) -> foyer::Cache<(u64, Block), Decoded> {
     foyer::CacheBuilder::new(bytes)
         .with_shards(DECODED_SHARDS)
+        .with_eviction_config(foyer::SieveConfig {})
         .with_weighter(|_: &(u64, Block), data: &Decoded| decoded_weight(data))
         .build()
 }
