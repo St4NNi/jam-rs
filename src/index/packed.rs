@@ -1384,28 +1384,28 @@ fn has_repeats(codes: &[u8]) -> bool {
     if codes.len() < 64 {
         return false;
     }
-    let mut table = [u32::MAX; 2048];
+    let mut table = [u32::MAX; 1024];
     let mut kmer = 0u32;
+    for &code in &codes[..15] {
+        kmer = (kmer << 2) | u32::from(code & 3);
+    }
     let mut hits = 0usize;
     let mut probes = 0usize;
-    for (pos, &code) in codes.iter().enumerate() {
+    for &code in &codes[15..] {
         kmer = (kmer << 2) | u32::from(code & 3);
-        if pos < 15 {
-            continue;
-        }
         let h = kmer.wrapping_mul(0x9e37_79b1);
-        if (h & 15) != 0 && (pos & 31) != 0 {
+        if (h & 31) != 0 {
             continue;
         }
         probes += 1;
-        let slot = ((h >> 4) as usize) & 2047;
+        let slot = ((h >> 5) as usize) & 1023;
         if table[slot] == kmer {
             hits += 1;
         } else {
             table[slot] = kmer;
         }
     }
-    hits >= 4 && hits * 32 >= probes
+    hits >= 16 && hits * 8 >= probes
 }
 
 /// One to four shared Markov models for delta tiles: either a single narrow-GC model or a
@@ -1815,6 +1815,21 @@ static UNPACKED: [[u8; 4]; 256] = {
         let mut base = 0;
         while base < 4 {
             table[byte][base] = b"ACGT"[(byte >> (2 * base)) & 3];
+            base += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// The four 0..=3 base codes of each packed byte, the lowest two bits first.
+static UNPACKED_CODES: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut base = 0;
+        while base < 4 {
+            table[byte][base] = ((byte >> (2 * base)) & 3) as u8;
             base += 1;
         }
         byte += 1;
@@ -4230,11 +4245,11 @@ unsafe fn pack_clean_avx2(src: &[u8], out: &mut Vec<u8>) -> usize {
     pos
 }
 
-/// Unpacks a slice of whole packed 2-bit bytes into ASCII `A`, `C`, `G`, `T` using AVX2
-/// (8 packed bytes -> 32 ASCII bytes per iteration via `_mm256_shuffle_epi8`).
+/// Unpacks whole packed 2-bit bytes into ASCII bases (`CODES = false`) or 0..=3 codes
+/// (`CODES = true`) via AVX2 (8 packed bytes -> 32 output bytes per iteration).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_full_bytes_avx2(packed: &[u8], out: &mut Vec<u8>) {
+unsafe fn unpack_bytes_avx2<const CODES: bool>(packed: &[u8], out: &mut Vec<u8>) {
     use std::arch::x86_64::*;
 
     let dup_shuf = _mm256_setr_epi8(
@@ -4244,12 +4259,20 @@ unsafe fn unpack_full_bytes_avx2(packed: &[u8], out: &mut Vec<u8>) {
     let even_mask = _mm256_set1_epi32(0x0000_0C03);
     let odd_mask = _mm256_set1_epi32(0x0C03_0000);
     // Low 2-bit codes use indices {0, 1, 2, 3}; bits 3:2 codes use indices {0, 4, 8, 12}.
-    // They overlap only at 0, which maps to 'A' for both positions.
-    let acgt_lut = _mm256_setr_epi8(
-        b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0, 0, 0, b'G' as i8, 0, 0, 0,
-        b'T' as i8, 0, 0, 0, b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0, 0, 0,
-        b'G' as i8, 0, 0, 0, b'T' as i8, 0, 0, 0,
-    );
+    // They overlap only at 0, which maps to A / 0 for both positions.
+    let lut = if CODES {
+        _mm256_setr_epi8(
+            0, 1, 2, 3, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 1, 2, 3, 1, 0, 0, 0, 2, 0, 0, 0, 3,
+            0, 0, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0, 0, 0, b'G' as i8, 0, 0,
+            0, b'T' as i8, 0, 0, 0, b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0,
+            0, 0, b'G' as i8, 0, 0, 0, b'T' as i8, 0, 0, 0,
+        )
+    };
+    let table = if CODES { &UNPACKED_CODES } else { &UNPACKED };
 
     let full_chunks = packed.len() / 8;
     out.reserve(packed.len() * 4);
@@ -4265,34 +4288,38 @@ unsafe fn unpack_full_bytes_avx2(packed: &[u8], out: &mut Vec<u8>) {
         let even_half = _mm256_and_si256(dup, even_mask);
         let odd_half = _mm256_and_si256(shr4, odd_mask);
         let idx = _mm256_or_si256(even_half, odd_half);
-        let ascii = _mm256_shuffle_epi8(acgt_lut, idx);
+        let mapped = _mm256_shuffle_epi8(lut, idx);
         // SAFETY: `i * 32 + 32 <= full_chunks * 32 <= out.capacity() - start_len`.
-        unsafe { _mm256_storeu_si256(dst.add(i * 32).cast(), ascii) };
+        unsafe { _mm256_storeu_si256(dst.add(i * 32).cast(), mapped) };
     }
     // SAFETY: all `full_chunks * 32` bytes after `start_len` were initialized above.
     unsafe { out.set_len(start_len + full_chunks * 32) };
     for &byte in tail {
-        out.extend_from_slice(&UNPACKED[usize::from(byte)]);
+        out.extend_from_slice(&table[usize::from(byte)]);
     }
 }
 
-/// Scalar reference 2-bit unpacker for `range` within `packed` starting at packed byte `first_byte`.
-fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+/// Scalar 2-bit unpacker for `range` within `packed` starting at packed byte `first_byte`.
+fn unpack_slice_scalar<const CODES: bool>(
+    packed: &[u8],
+    first_byte: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) {
     if range.is_empty() {
         return;
     }
+    let table = if CODES { &UNPACKED_CODES } else { &UNPACKED };
     let (first, last) = (range.start / 4, range.end.div_ceil(4));
     for at in first..last {
-        let bases = &UNPACKED[usize::from(packed[(at - first_byte) as usize])];
+        let bases = &table[usize::from(packed[(at - first_byte) as usize])];
         let from = (range.start.max(4 * at) - 4 * at) as usize;
         let to = (range.end.min(4 * at + 4) - 4 * at) as usize;
         out.extend_from_slice(&bases[from..to]);
     }
 }
 
-/// Unpacks 2-bit bases for `range` from `packed` (which starts at packed byte `first_byte`) into
-/// `out`, dispatching the byte-aligned middle to AVX2 on x86_64 when available.
-pub(super) fn unpack_2bit_slice(
+fn unpack_2bit_with<const CODES: bool>(
     packed: &[u8],
     first_byte: u64,
     range: Range<u64>,
@@ -4303,11 +4330,12 @@ pub(super) fn unpack_2bit_slice(
     }
     #[cfg(target_arch = "x86_64")]
     if range.end - range.start >= 32 && has_avx2() {
+        let table = if CODES { &UNPACKED_CODES } else { &UNPACKED };
         let mut pos = range.start;
         let head_rem = (pos & 3) as usize;
         if head_rem != 0 {
             let byte_idx = (pos / 4 - first_byte) as usize;
-            let bases = &UNPACKED[usize::from(packed[byte_idx])];
+            let bases = &table[usize::from(packed[byte_idx])];
             let take = (4 - head_rem).min((range.end - pos) as usize);
             out.extend_from_slice(&bases[head_rem..head_rem + take]);
             pos += take as u64;
@@ -4317,18 +4345,44 @@ pub(super) fn unpack_2bit_slice(
             let start_byte = (pos / 4 - first_byte) as usize;
             let end_byte = (aligned_end / 4 - first_byte) as usize;
             // SAFETY: `has_avx2()` was verified above.
-            unsafe { unpack_full_bytes_avx2(&packed[start_byte..end_byte], out) };
+            unsafe { unpack_bytes_avx2::<CODES>(&packed[start_byte..end_byte], out) };
             pos = aligned_end;
         }
         if pos < range.end {
             let byte_idx = (pos / 4 - first_byte) as usize;
-            let bases = &UNPACKED[usize::from(packed[byte_idx])];
+            let bases = &table[usize::from(packed[byte_idx])];
             let take = (range.end - pos) as usize;
             out.extend_from_slice(&bases[..take]);
         }
         return;
     }
-    unpack_2bit_slice_scalar(packed, first_byte, range, out);
+    unpack_slice_scalar::<CODES>(packed, first_byte, range, out);
+}
+
+/// Unpacks 2-bit bases for `range` from `packed` (which starts at packed byte `first_byte`) into
+/// `out` as ASCII `A`/`C`/`G`/`T`, dispatching the byte-aligned middle to AVX2 when available.
+pub(super) fn unpack_2bit_slice(
+    packed: &[u8],
+    first_byte: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) {
+    unpack_2bit_with::<false>(packed, first_byte, range, out);
+}
+
+/// Unpacks 2-bit bases for `range` directly into 0..=3 codes without an ASCII round-trip.
+pub(super) fn unpack_2bit_codes(
+    packed: &[u8],
+    first_byte: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) {
+    unpack_2bit_with::<true>(packed, first_byte, range, out);
+}
+
+#[cfg(test)]
+fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+    unpack_slice_scalar::<false>(packed, first_byte, range, out);
 }
 
 pub(crate) fn frame_bytes(bases: u64) -> u64 {
