@@ -53,6 +53,7 @@ impl PackedSequence {
 
     pub(crate) fn with_source(mut self, source: Arc<dyn ReadAt>) -> Self {
         self.source = source;
+        self.decoded = None;
         self
     }
 

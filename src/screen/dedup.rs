@@ -2630,8 +2630,7 @@ fn scan_window(
     stride_phase.hash(&mut hasher);
 
     let core_hash = hasher.finish();
-    let core_bases =
-        try_reserve_bytes(core_budget, core.len(), core_limit).then(|| core.to_vec());
+    let core_bases = try_reserve_bytes(core_budget, core.len(), core_limit).then(|| core.to_vec());
 
     Ok(WindowScan::HasHits {
         win_ref,

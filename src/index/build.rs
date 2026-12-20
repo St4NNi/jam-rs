@@ -1374,7 +1374,7 @@ fn write_mixed(
         let mut packed = Vec::with_capacity(own_bases.div_ceil(4) as usize);
         let mut copied = 0u64;
         if own_bases > 0 {
-            let mut reader = RawFrameReader::open(input, record.meta_bytes, table.bases(), false)?;
+            let mut reader = RawFrameReader::open(input, record.meta_bytes, table.bases())?;
             for range in own_ranges {
                 reader.visit_span(range, |data, off, len| {
                     append_packed_bits(&mut packed, &mut copied, data, off, len);
@@ -1476,7 +1476,20 @@ struct RawFrameReader {
 }
 
 impl RawFrameReader {
-    fn open(path: &Path, frames_at: u64, bases: u64, sparse: bool) -> Result<Self, IndexError> {
+    fn open(path: &Path, frames_at: u64, bases: u64) -> Result<Self, IndexError> {
+        Self::open_mode(path, frames_at, bases, false)
+    }
+
+    fn open_sparse(path: &Path, frames_at: u64, bases: u64) -> Result<Self, IndexError> {
+        Self::open_mode(path, frames_at, bases, true)
+    }
+
+    fn open_mode(
+        path: &Path,
+        frames_at: u64,
+        bases: u64,
+        sparse: bool,
+    ) -> Result<Self, IndexError> {
         let mut file = std::fs::File::open(path).at(path)?;
         let total_frames = bases.div_ceil(FRAME_BASES);
         if total_frames > 0 && !sparse {
@@ -1641,10 +1654,12 @@ impl<'a> Pieces<'a> {
     ) -> Result<(), IndexError> {
         let (table, frames_at, compressed) = self.table_info(sample)?;
         if !compressed {
-            let sparse =
-                wanted.is_some_and(|w| w.len().saturating_mul(16) < table.contig_count());
-            let mut reader =
-                RawFrameReader::open(&self.paths[sample], frames_at, table.bases(), sparse)?;
+            let sparse = wanted.is_some_and(|w| w.len().saturating_mul(16) < table.contig_count());
+            let mut reader = if sparse {
+                RawFrameReader::open_sparse(&self.paths[sample], frames_at, table.bases())?
+            } else {
+                RawFrameReader::open(&self.paths[sample], frames_at, table.bases())?
+            };
             let blocks = table.contig_count().div_ceil(CONTIG_BLOCK);
             let (mut ranges, mut bases) = (Vec::with_capacity(CONTIG_BLOCK), Vec::new());
             let (mut block, mut next) = (0, 0);

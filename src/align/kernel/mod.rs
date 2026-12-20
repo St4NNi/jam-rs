@@ -591,7 +591,6 @@ impl AlignmentWorkspace {
     }
 
     /// Only the innermost complete spacer can discard all adjacent contigs in one pass.
-    #[cfg(test)]
     fn trim_spacer(
         &mut self,
         query: &[u8],

@@ -286,9 +286,8 @@ pub(super) fn prepare_window(
                 ));
             }
             Ok(PackedProbe::Unpacked) => {
-                let prepared = prepare_preread(
-                    range, &scratch, query, config, buffers, None, work, control, false,
-                );
+                let prepared =
+                    prepare_preread(range, &scratch, query, config, buffers, None, work, control);
                 buffers.bases = scratch;
                 return prepared;
             }
@@ -307,7 +306,6 @@ pub(super) fn prepare_window(
             precomputed_anchors,
             work,
             control,
-            true,
         );
     }
     if precomputed_anchors.is_none() && !proofs_disabled() {
@@ -327,9 +325,8 @@ pub(super) fn prepare_window(
                 packed, contig, range, query, config, anchors, work,
             ));
         }
-        let prepared = prepare_preread(
-            range, &scratch, query, config, buffers, None, work, control, false,
-        );
+        let prepared =
+            prepare_preread(range, &scratch, query, config, buffers, None, work, control);
         buffers.bases = scratch;
         return prepared;
     }
@@ -360,18 +357,7 @@ fn prepare_preread(
     precomputed_anchors: Option<&[Anchor]>,
     work: &mut AlignWork,
     control: SearchControl<'_>,
-    try_prove: bool,
 ) -> Result<RoundWindow, AlignStageError> {
-    if try_prove
-        && precomputed_anchors.is_none()
-        && let Some(anchors) = prove_bases(read, query, config)
-    {
-        buffers.anchors.clear();
-        work.windows += 1;
-        work.bases_read += read.len() as u64;
-        work.anchors += anchors as u64;
-        return Ok(RoundWindow::Empty(range));
-    }
     work.windows += 1;
     work.bases_read += read.len() as u64;
     let stopped = || control.check().is_err();

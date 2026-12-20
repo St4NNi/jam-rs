@@ -2600,11 +2600,18 @@ impl PackedSequence {
         let length = (absolute.end - absolute.start) as usize;
         let frames = (stored.start..stored.end).step_by(BLOCK_BYTES as usize);
         let count = (stored.end - stored.start).div_ceil(BLOCK_BYTES) as usize;
+        let bases_at = self.bases_at();
         let resident = |at: u64| {
-            (self.windows.get(&at).cloned()).or_else(|| {
-                let (cache, key) = self.cached(at)?;
-                cache.bases.get(&key).map(|data| data.value().clone())
-            })
+            (self.windows.get(&at).cloned())
+                .or_else(|| {
+                    let (cache, key) = self.cached(at)?;
+                    cache.bases.get(&key).map(|data| data.value().clone())
+                })
+                .or_else(|| {
+                    let (decoded, shard, entry) = self.decoded.as_ref()?;
+                    let frame = usize::try_from((at - bases_at) / BLOCK_BYTES).ok()?;
+                    decoded.get_super(*shard, *entry, frame)
+                })
         };
         let mut visit = Some(visit);
         if count <= VIEW_FRAMES {
@@ -2644,6 +2651,17 @@ impl PackedSequence {
         }
         with_bytes(self.source.as_ref(), stored.clone(), &[], |bytes| {
             self.verify_stored(stored.start, bytes)?;
+            if let Some((decoded, shard, entry)) = &self.decoded
+                && count <= VIEW_FRAMES
+            {
+                let first_frame = ((stored.start - bases_at) / BLOCK_BYTES) as usize;
+                for (i, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
+                    let frame = first_frame + i;
+                    if decoded.touch_super(*shard, *entry, frame) {
+                        decoded.put_super(*shard, *entry, frame, Arc::from(block));
+                    }
+                }
+            }
             let Some(visit) = visit.take() else {
                 return Ok(None);
             };
@@ -3799,8 +3817,51 @@ fn unpack_stored(
     range: Range<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
+    let count = (stored.end - stored.start).div_ceil(BLOCK_BYTES) as usize;
+    if !use_mmap(packed.source.as_ref())
+        && count <= VIEW_FRAMES
+        && let Some((decoded, shard, entry)) = &packed.decoded
+    {
+        let first_frame = ((stored.start - bases_at) / BLOCK_BYTES) as usize;
+        let mut held: [Option<Arc<[u8]>>; VIEW_FRAMES] = Default::default();
+        let mut all = true;
+        for (i, slot) in held[..count].iter_mut().enumerate() {
+            if let Some(block) = decoded.get_super(*shard, *entry, first_frame + i) {
+                *slot = Some(block);
+            } else {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            out.reserve((range.end - range.start) as usize);
+            for (i, slot) in held[..count].iter().enumerate() {
+                let at = stored.start + i as u64 * BLOCK_BYTES;
+                unpack_stored_bytes(
+                    slot.as_deref().unwrap_or_default(),
+                    at,
+                    bases_at,
+                    &range,
+                    out,
+                );
+            }
+            return Ok(());
+        }
+    }
     with_bytes(packed.source.as_ref(), stored.clone(), &[], |bytes| {
         packed.verify_stored(stored.start, bytes)?;
+        if !use_mmap(packed.source.as_ref())
+            && count <= VIEW_FRAMES
+            && let Some((decoded, shard, entry)) = &packed.decoded
+        {
+            let first_frame = ((stored.start - bases_at) / BLOCK_BYTES) as usize;
+            for (i, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
+                let frame = first_frame + i;
+                if decoded.touch_super(*shard, *entry, frame) {
+                    decoded.put_super(*shard, *entry, frame, Arc::from(block));
+                }
+            }
+        }
         out.reserve((range.end - range.start) as usize);
         unpack_stored_bytes(bytes, stored.start, bases_at, &range, out);
         Ok(())
