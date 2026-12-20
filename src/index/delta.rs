@@ -2140,9 +2140,8 @@ impl ClusterSequence {
     }
 
     fn cached_page(&self, page: usize) -> Option<Arc<SlotPage>> {
-        let entry = self.decoded.get().get(&(self.id, Block::Page(page)))?;
-        match entry.value() {
-            Decoded::Page(p) => Some(p.clone()),
+        match self.decoded.get_block(self.id, Block::Page(page))? {
+            Decoded::Page(p) => Some(p),
             _ => None,
         }
     }
@@ -2519,12 +2518,10 @@ impl ClusterSequence {
         }
         // Only entries up to `WHOLE_BASES` are ever cached whole.
         let whole = (bases <= WHOLE_BASES)
-            .then(|| self.decoded.get().get(&(self.id, Block::Whole(slot))))
+            .then(|| self.decoded.get_block(self.id, Block::Whole(slot)))
             .flatten();
-        if let Some(whole) = whole
-            && let Decoded::Whole(blocks) = whole.value()
-        {
-            unpack_blocks(blocks, range.clone(), out);
+        if let Some(Decoded::Whole(blocks)) = whole {
+            unpack_blocks(&blocks, range.clone(), out);
         } else {
             self.rebuild(slot, page.as_deref(), &range, out)?;
         }
@@ -2546,11 +2543,9 @@ impl ClusterSequence {
         if bases > WHOLE_BASES {
             return Ok(None);
         }
-        let (cache, key) = (self.decoded.get(), (self.id, Block::Whole(entry)));
-        if let Some(whole) = cache.get(&key)
-            && let Decoded::Whole(blocks) = whole.value()
-        {
-            return Ok(Some(blocks.clone()));
+        let key = (self.id, Block::Whole(entry));
+        if let Some(Decoded::Whole(blocks)) = self.decoded.get_block(key.0, key.1) {
+            return Ok(Some(blocks));
         }
         let mut bases_read = Vec::with_capacity(bases as usize);
         self.rebuild(entry, page.as_deref(), &(0..bases), &mut bases_read)?;
@@ -2562,9 +2557,8 @@ impl ClusterSequence {
     /// Returns cached whole-entry packed blocks if already resident in `DecodedCache`, never
     /// rebuilding a cold entry.
     pub(crate) fn cached_whole(&self, entry: usize) -> Option<WholeBlocks> {
-        let found = self.decoded.get().get(&(self.id, Block::Whole(entry)))?;
-        match found.value() {
-            Decoded::Whole(blocks) => Some(blocks.clone()),
+        match self.decoded.get_block(self.id, Block::Whole(entry))? {
+            Decoded::Whole(blocks) => Some(blocks),
             _ => None,
         }
     }
@@ -2581,8 +2575,8 @@ impl ClusterSequence {
         if bases > WHOLE_BASES {
             return false;
         }
-        let (cache, key) = (self.decoded.get(), (self.id, Block::Whole(entry)));
-        if cache.contains(&key) {
+        let key = (self.id, Block::Whole(entry));
+        if self.decoded.contains(key.0, key.1) {
             return true;
         }
         if !self.decoded.touch_super(self.id, 0, entry) {
@@ -2594,7 +2588,7 @@ impl ClusterSequence {
         }
         let blocks: WholeBlocks = packed_blocks(&full).into();
         self.decoded.insert(key, Decoded::Whole(blocks));
-        self.decoded.get().contains(&key)
+        self.decoded.contains(key.0, key.1)
     }
 
     /// Appends bases `range` of an entry, rebuilt from its stored blocks, with the bytes of its
@@ -2750,10 +2744,10 @@ impl ClusterSequence {
                     && *cached == tile
                 {
                     unpack_2bit_slice(bytes, 0, offset..offset + count, out);
-                } else if let Some(entry) = self.decoded.get().get(&(self.id, Block::Literal(tile)))
-                    && let Decoded::Tile(packed) = entry.value()
+                } else if let Some(Decoded::Tile(packed)) =
+                    self.decoded.get_block(self.id, Block::Literal(tile))
                 {
-                    unpack_2bit_slice(packed, 0, offset..offset + count, out);
+                    unpack_2bit_slice(&packed, 0, offset..offset + count, out);
                 } else {
                     let bytes = self.decode_lit_direct(tile, tile_bases)?;
                     if self.decoded.touch_super(self.id, 1, tile) {
@@ -2818,10 +2812,8 @@ impl ClusterSequence {
     /// Decodes reference tile `t` through `DecodedCache` (used for compressed or unmapped tiles).
     fn rep_tile_decoded(&self, t: usize) -> Result<Arc<[u8]>, IndexError> {
         let block = Block::Rep(t);
-        if let Some(entry) = self.decoded.get().get(&(self.id, block))
-            && let Decoded::Tile(packed) = entry.value()
-        {
-            return Ok(packed.clone());
+        if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, block) {
+            return Ok(packed);
         }
         let decoded = self.decode_with(&[block], None)?;
         match decoded.into_iter().next() {
@@ -2836,10 +2828,8 @@ impl ClusterSequence {
             return Ok(false);
         }
         if !use_mmap(self.source.as_ref()) {
-            if let Some(entry) = self.decoded.get().get(&(self.id, Block::Rep(tile)))
-                && let Decoded::Tile(packed) = entry.value()
-            {
-                visit(packed);
+            if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, Block::Rep(tile)) {
+                visit(&packed);
                 return Ok(true);
             }
             let range = self.rep_at.get(tile);
@@ -2957,7 +2947,7 @@ impl ClusterSequence {
 
     /// Whether reference tile `t` can be lent without decompressing: raw in mmap or cached.
     fn tile_lendable(&self, t: usize) -> bool {
-        self.is_raw_rep(t) || self.decoded.get().contains(&(self.id, Block::Rep(t)))
+        self.is_raw_rep(t) || self.decoded.contains(self.id, Block::Rep(t))
     }
 
     /// The blocks of a member read with their data, in block order, from one lookup in the
@@ -3299,8 +3289,8 @@ impl ClusterSequence {
             if lent {
                 return Ok(out);
             }
-            let cached = self.decoded.get().get(&(self.id, Block::Rep(first_tile)));
-            let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
+            let Some(Decoded::Tile(tile)) = self.decoded.get_block(self.id, Block::Rep(first_tile))
+            else {
                 return Ok(None);
             };
             if (first + len).div_ceil(4) > tile.len() {
@@ -3341,11 +3331,11 @@ impl ClusterSequence {
                         continue;
                     }
                 }
-                let cached = self.decoded.get().get(&(self.id, Block::Rep(t)));
-                let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
+                let Some(Decoded::Tile(tile)) = self.decoded.get_block(self.id, Block::Rep(t))
+                else {
                     return Ok(None);
                 };
-                held[i] = Some(tile.clone());
+                held[i] = Some(tile);
             }
             let tile_bytes = (self.tile / 4) as usize;
             let mut chunks: [&[u8]; LEND_TILES] = [&[]; LEND_TILES];
@@ -3410,10 +3400,8 @@ impl ClusterSequence {
         let mut total_bytes = 0usize;
         for (i, slot) in held.iter_mut().enumerate().take(count) {
             let t = first_tile + i;
-            if let Some(entry) = self.decoded.get().get(&(self.id, Block::Rep(t)))
-                && let Decoded::Tile(tile) = entry.value()
-            {
-                *slot = Some(tile.clone());
+            if let Some(Decoded::Tile(tile)) = self.decoded.get_block(self.id, Block::Rep(t)) {
+                *slot = Some(tile);
                 continue;
             }
             if !self.is_raw_rep(t) {
@@ -3521,7 +3509,6 @@ impl ClusterSequence {
     /// in file order with adjacent blocks joined: members of one group share slices, and one
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
-        let cache = self.decoded.get();
         match &self.dir {
             ClusterDir::Contigs(c) => {
                 let mut blocks = Vec::new();
@@ -3530,8 +3517,8 @@ impl ClusterSequence {
                         continue;
                     };
                     let range = range.start..range.end.min(bases);
-                    let whole =
-                        bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
+                    let whole = bases <= WHOLE_BASES
+                        && self.decoded.contains(self.id, Block::Whole(entry));
                     if !range.is_empty() && !whole {
                         if entry == 0 {
                             let (first, last) =
@@ -3551,7 +3538,7 @@ impl ClusterSequence {
                 blocks.sort_unstable();
                 blocks.dedup();
                 let stored = (blocks.into_iter())
-                    .filter(|block| !cache.contains(&(self.id, *block)))
+                    .filter(|block| !self.decoded.contains(self.id, *block))
                     .map(|block| self.stored_in(block, None));
                 join_ranges(stored.collect())
             }
@@ -3564,10 +3551,10 @@ impl ClusterSequence {
                     if entry == 0 {
                         let range = range.start..range.end.min(s.rep_bases);
                         let whole = s.rep_bases <= WHOLE_BASES
-                            && cache.contains(&(self.id, Block::Whole(0)));
+                            && self.decoded.contains(self.id, Block::Whole(0));
                         if !range.is_empty() && !whole {
                             for t in range.start / self.tile..=(range.end - 1) / self.tile {
-                                if !cache.contains(&(self.id, Block::Rep(t as usize))) {
+                                if !self.decoded.contains(self.id, Block::Rep(t as usize)) {
                                     stored.push(self.rep_at.get(t as usize));
                                 }
                             }
@@ -3585,14 +3572,14 @@ impl ClusterSequence {
                         continue;
                     };
                     let range = range.start..range.end.min(bases);
-                    let whole =
-                        bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
+                    let whole = bases <= WHOLE_BASES
+                        && self.decoded.contains(self.id, Block::Whole(entry));
                     if !range.is_empty() && !whole {
                         let local = entry - page.first_member;
                         for block in
                             self.blocks_in(&page.index, &page.literals, local, entry, &range)
                         {
-                            if !cache.contains(&(self.id, block)) {
+                            if !self.decoded.contains(self.id, block) {
                                 stored.push(self.stored_in(block, Some(&page)));
                             }
                         }
@@ -3783,9 +3770,8 @@ impl ClusterSequence {
 
     /// Looks up one decoded slice directly without allocating.
     fn cached_slice(&self, block: Block) -> Option<Arc<SliceIndex>> {
-        let entry = self.decoded.get().get(&(self.id, block))?;
-        match entry.value() {
-            Decoded::Slice(slice) => Some(slice.clone()),
+        match self.decoded.get_block(self.id, block)? {
+            Decoded::Slice(slice) => Some(slice),
             _ => None,
         }
     }
@@ -3824,9 +3810,8 @@ impl ClusterSequence {
 
     /// The decoded blocks that the cache holds, `None` for the others.
     fn cached(&self, blocks: &[Block]) -> Vec<Option<Decoded>> {
-        let cache = self.decoded.get();
         (blocks.iter())
-            .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
+            .map(|&block| self.decoded.get_block(self.id, block))
             .collect()
     }
 
@@ -3846,7 +3831,6 @@ impl ClusterSequence {
         if missing.is_empty() {
             return Ok(());
         }
-        let cache = self.decoded.get();
         let mut claim = Claim {
             cluster: self,
             blocks: Vec::new(),
@@ -3857,8 +3841,8 @@ impl ClusterSequence {
             match flights.entry(block) {
                 Entry::Occupied(flight) => waits.push((slot, block, flight.get().clone())),
                 // A flight ends only once the cache got its block.
-                Entry::Vacant(free) => match cache.get(&(self.id, block)) {
-                    Some(done) => *slot = Some(done.value().clone()),
+                Entry::Vacant(free) => match self.decoded.get_block(self.id, block) {
+                    Some(done) => *slot = Some(done),
                     None => {
                         claim.blocks.push(block);
                         own.push((slot, free.insert(Flight::default()).clone()));
@@ -3870,7 +3854,13 @@ impl ClusterSequence {
         let mut own = own.into_iter();
         self.read_each_with(&claim.blocks, page, |block, data| {
             if let Some((slot, flight)) = own.next() {
-                self.decoded.insert((self.id, block), data.clone());
+                let keep = match block {
+                    Block::Literal(tile) if !self.local => self.decoded.touch_super(self.id, 1, tile),
+                    _ => true,
+                };
+                if keep {
+                    self.decoded.insert((self.id, block), data.clone());
+                }
                 let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
@@ -4132,11 +4122,13 @@ const DECODED_SHARDS: usize = 16;
 /// 64-bit words in the lazy 2-touch sketch (`65,536` bits = 8 KiB) gating compressed sub-chunk admission.
 const TOUCH_WORDS: usize = 1_024;
 
-/// Decoded cluster blocks within one reader budget, built on first cluster read.
+/// Decoded cluster blocks partitioned between metadata (`Page`/`Slice`) and sequence tiles so
+/// hot tile traffic cannot evict `SlotPage` or `SliceIndex` tables within one shared budget.
 pub(crate) struct DecodedCache {
-    cache: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
+    meta: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
+    tiles: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
     bytes: Mutex<usize>,
-    /// True logical byte cap (may be zero; `bytes` holds at least 1 for foyer construction).
+    /// True logical byte cap (may be zero; each pool takes half, at least 1 for foyer).
     limit: AtomicUsize,
     /// Lazy 1-bit-per-bucket sketch marking sub-chunks seen at least once so 1-touch scans skip foyer.
     touched: OnceLock<Box<[AtomicU64]>>,
@@ -4145,8 +4137,9 @@ pub(crate) struct DecodedCache {
 impl DecodedCache {
     pub(crate) fn new(bytes: usize) -> Arc<Self> {
         Arc::new(Self {
-            cache: OnceLock::new(),
-            bytes: Mutex::new(bytes.max(1)),
+            meta: OnceLock::new(),
+            tiles: OnceLock::new(),
+            bytes: Mutex::new(bytes),
             limit: AtomicUsize::new(bytes),
             touched: OnceLock::new(),
         })
@@ -4160,20 +4153,57 @@ impl DecodedCache {
     /// Sets the byte cap of this cache; a search that reads no cluster builds none.
     pub(crate) fn set_bytes(&self, bytes: usize) {
         self.limit.store(bytes, Ordering::Relaxed);
-        // A capacity of zero cannot be built; resizing a built cache only fails without shards.
-        let built = bytes.max(1);
         let mut held = lock(&self.bytes);
-        if *held != built {
-            *held = built;
-            if let Some(cache) = self.cache.get() {
-                let _ = cache.resize(built);
+        if *held != bytes {
+            *held = bytes;
+            let (meta_cap, tile_cap) = Self::pool_caps(bytes);
+            if let Some(cache) = self.meta.get() {
+                let _ = cache.resize(meta_cap.max(1));
+            }
+            if let Some(cache) = self.tiles.get() {
+                let _ = cache.resize(tile_cap.max(1));
             }
         }
     }
 
+    fn pool_caps(bytes: usize) -> (usize, usize) {
+        let meta = bytes / 2;
+        (meta, bytes - meta)
+    }
+
+    fn is_meta(block: Block) -> bool {
+        matches!(block, Block::Page(_) | Block::Slice(_, _))
+    }
+
+    fn pool_get(&self, meta: bool) -> Option<&foyer::Cache<(u64, Block), Decoded>> {
+        if meta {
+            self.meta.get()
+        } else {
+            self.tiles.get()
+        }
+    }
+
+    fn pool_init(&self, meta: bool) -> &foyer::Cache<(u64, Block), Decoded> {
+        let slot = if meta { &self.meta } else { &self.tiles };
+        slot.get_or_init(|| {
+            let (meta_cap, tile_cap) = Self::pool_caps(*lock(&self.bytes));
+            decoded_with((if meta { meta_cap } else { tile_cap }).max(1))
+        })
+    }
+
+    fn get_block(&self, id: u64, block: Block) -> Option<Decoded> {
+        let found = self.pool_get(Self::is_meta(block))?.get(&(id, block))?;
+        Some(found.value().clone())
+    }
+
+    fn contains(&self, id: u64, block: Block) -> bool {
+        self.pool_get(Self::is_meta(block))
+            .is_some_and(|cache| cache.contains(&(id, block)))
+    }
+
     /// Returns a cached decoded superblock of `entry` on `shard`, if resident.
     pub(super) fn get_super(&self, shard: u64, entry: u32, sb: usize) -> Option<Arc<[u8]>> {
-        let found = self.cache.get()?.get(&(shard, Block::Super(entry, sb)))?;
+        let found = self.tiles.get()?.get(&(shard, Block::Super(entry, sb)))?;
         match found.value() {
             Decoded::Tile(packed) => Some(packed.clone()),
             _ => None,
@@ -4199,9 +4229,9 @@ impl DecodedCache {
         (bits[idx / 64].fetch_or(mask, Ordering::Relaxed) & mask) != 0
     }
 
-    /// Whether the cache has a non-zero budget and holds no entries yet.
+    /// Whether the tile cache has a non-zero budget and holds no entries yet.
     pub(super) fn is_cold_empty(&self) -> bool {
-        self.limit.load(Ordering::Relaxed) > 0 && self.cache.get().is_none_or(|c| c.usage() == 0)
+        self.limit.load(Ordering::Relaxed) > 0 && self.tiles.get().is_none_or(|c| c.usage() == 0)
     }
 
     /// Inserts a decoded superblock of `entry` on `shard` into the cache if it fits.
@@ -4211,10 +4241,13 @@ impl DecodedCache {
 
     fn insert(&self, key: (u64, Block), data: Decoded) {
         let limit = self.limit.load(Ordering::Relaxed);
-        if limit == 0 || decoded_weight(&data) > limit / DECODED_SHARDS {
+        let meta = Self::is_meta(key.1);
+        let (meta_cap, tile_cap) = Self::pool_caps(limit);
+        let cap = if meta { meta_cap } else { tile_cap };
+        if cap == 0 || decoded_weight(&data) > cap / DECODED_SHARDS {
             return;
         }
-        self.get().insert(key, data);
+        self.pool_init(meta).insert(key, data);
     }
 
     pub(crate) fn limit_bytes(&self) -> usize {
@@ -4228,11 +4261,8 @@ impl DecodedCache {
 
     #[cfg(test)]
     pub(crate) fn usage(&self) -> usize {
-        self.cache.get().map_or(0, foyer::Cache::usage)
-    }
-
-    fn get(&self) -> &foyer::Cache<(u64, Block), Decoded> {
-        self.cache.get_or_init(|| decoded_with(*lock(&self.bytes)))
+        self.meta.get().map_or(0, foyer::Cache::usage)
+            + self.tiles.get().map_or(0, foyer::Cache::usage)
     }
 }
 
