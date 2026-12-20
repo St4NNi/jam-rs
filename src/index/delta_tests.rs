@@ -706,7 +706,7 @@ fn total(stats: &ClusterStats) -> u64 {
 
 /// The nonempty slices of an open cluster in file order: tile, group and stored bytes.
 fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
-    let table = &cluster.slices;
+    let table = &cluster.contigs_dir().slices;
     let mut slices = Vec::new();
     for t in 0..table.rows.len() - 1 {
         for at in table.rows[t] as usize..table.rows[t + 1] as usize {
@@ -811,7 +811,7 @@ fn sparse_slices_checked() {
     // The lists round trip through the directory, and clones fill every group of tile 0.
     let same = rewrite(&bytes, relist(slices.clone(), groups), 0..0);
     assert_eq!(same, bytes);
-    assert_eq!(cluster.slices.rows[1] as usize, groups);
+    assert_eq!(cluster.contigs_dir().slices.rows[1] as usize, groups);
     let open = |bytes: Vec<u8>| {
         ClusterSequence::open(Arc::new(bytes))
             .and_then(|c| c.verify_slices().map(|()| c))
@@ -822,10 +822,10 @@ fn sparse_slices_checked() {
     let partial = (slices.iter().position(|s| s.1 + 1 < groups && s.0 > 1)).unwrap();
     let (t, g, _) = slices[partial];
     // A missing slice that a member's tiles need is damage, with or without its body bytes.
-    let at = cluster.slices.find(t, g).unwrap();
+    let at = cluster.contigs_dir().slices.find(t, g).unwrap();
     let mut missing = slices.clone();
     missing.retain(|&(tile, group, _)| (tile, group) != (t, g));
-    let cut = cluster.slices.stored(at);
+    let cut = cluster.contigs_dir().slices.stored(at);
     let error = open(rewrite(
         &bytes,
         relist(missing.clone(), groups),
@@ -924,8 +924,9 @@ fn structure_damage_refused() {
     let replace_chunk = |lines: &'static [u8]| {
         let mut stored = Vec::new();
         encode_block(lines, &mut stored).unwrap();
-        let chunk_idx = cluster.name_firsts.at(1) as usize;
-        let old = cluster.name_at.get(chunk_idx);
+        let dir = cluster.contigs_dir();
+        let chunk_idx = dir.name_firsts.at(1) as usize;
+        let old = dir.name_at.get(chunk_idx);
         let mut out = rewrite(
             &bytes,
             |d| d.name_chunks[chunk_idx] = stored.len() as u32,
@@ -1029,12 +1030,13 @@ fn resident_directory_bytes() {
     for count in [8, 32] {
         let (cluster, meta) = open(count);
         assert_eq!(cluster.meta_bytes(), meta);
-        let tables: usize = cluster.tables.iter().map(|t| t.memory_bytes()).sum();
+        let dir = cluster.contigs_dir();
+        let tables: usize = dir.tables.iter().map(|t| t.memory_bytes()).sum();
         let floor = size_of::<ClusterSequence>()
             + tables
-            + 4 * cluster.lengths.len()
-            + 2 * (cluster.index.tiles.len() + cluster.index.bounds.len())
-            + 8 * (cluster.rep_at.len() + cluster.literals.spans.len());
+            + 4 * dir.lengths.len()
+            + 2 * (dir.index.tiles.len() + dir.index.bounds.len())
+            + 8 * (cluster.rep_at.len() + dir.literals.spans.len());
         let bytes = cluster.resident_bytes();
         eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
         assert!(
@@ -1061,7 +1063,7 @@ fn pack_directory_sparse() {
     let stats = encoded.stats;
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let (tiles, groups) = (stats.tiles, 1_023u64.div_ceil(16));
-    let table = &cluster.slices;
+    let table = &cluster.contigs_dir().slices;
     let resident = table.resident_bytes();
     eprintln!(
         "1,024 plasmids: {} tiles, {} of {} pairs stored, slice table {resident} B, \
@@ -1443,8 +1445,11 @@ fn threads_share_blocks() {
                     scope.spawn(move || {
                         source.asked.fetch_add(1, Ordering::SeqCst);
                         let mut out = Vec::new();
-                        let read =
-                            cluster.read_bases(entry, 0..cluster.lengths.at(entry), &mut out);
+                        let read = cluster.read_bases(
+                            entry,
+                            0..cluster.slot_len(entry).unwrap(),
+                            &mut out,
+                        );
                         (entry, read.map(|()| out))
                     })
                 })
@@ -1667,7 +1672,7 @@ fn open_reads_once() {
     assert_eq!(cluster.meta_bytes(), meta);
     let mut out = Vec::new();
     cluster
-        .read_bases(2, 0..cluster.lengths.at(2), &mut out)
+        .read_bases(2, 0..cluster.slot_len(2).unwrap(), &mut out)
         .unwrap();
     assert!(
         out == members[1]
@@ -1950,10 +1955,11 @@ impl Anatomy {
             })
             .sum::<u64>();
         self.reference += cluster.reference;
-        self.first += cluster.lengths.at(0);
+        let dir = cluster.contigs_dir();
+        self.first += dir.lengths.at(0);
         let mut events = Vec::new();
         for t in 0..cluster.rep_at.len() {
-            let table = &cluster.slices;
+            let table = &dir.slices;
             for at in table.rows[t] as usize..table.rows[t + 1] as usize {
                 let range = table.stored(at);
                 let block = &bytes[range.start as usize..range.end as usize];
@@ -2003,20 +2009,20 @@ impl Anatomy {
                 r.end - r.start
             })
             .sum::<u64>();
-        for entry in 0..cluster.lengths.len() {
-            let length = cluster.lengths.at(entry);
+        for entry in 0..dir.lengths.len() {
+            let length = dir.lengths.at(entry);
             self.entries += 1;
             self.bases += length;
-            let spans = cluster.literals.spans_of(entry);
+            let spans = dir.literals.spans_of(entry);
             self.literal_spans += spans.len() as u64;
             for at in 0..spans.len() {
                 self.literal_bases += spans.at(at).1;
             }
         }
         events.sort_unstable();
-        let (mut depth, mut at, mut lone) = (0i64, cluster.lengths.at(0), false);
+        let (mut depth, mut at, mut lone) = (0i64, dir.lengths.at(0), false);
         for (place, step) in events {
-            let from = at.max(cluster.lengths.at(0));
+            let from = at.max(dir.lengths.at(0));
             if place > from {
                 let run = place - from;
                 match depth {
@@ -2165,7 +2171,7 @@ pub(crate) fn read_times(
         best[3] = best[3].min(started.elapsed().as_nanos() as f64 / each);
         let blocks: Vec<Block> = (0..cluster.rep_at.len())
             .flat_map(|t| {
-                let table = &cluster.slices;
+                let table = &cluster.contigs_dir().slices;
                 let rows = table.rows[t] as usize..table.rows[t + 1] as usize;
                 rows.map(move |at| Block::Slice(t, table.group_at(at) as usize))
             })
@@ -2734,7 +2740,10 @@ fn chunked_names_selective() {
     )
     .unwrap();
     assert!(cluster.has_order(1) && cluster.contig_order(1) == perm);
-    assert!(matches!(cluster.order_vals, CompactU32::Small(_)));
+    assert!(matches!(
+        cluster.contigs_dir().order_vals,
+        CompactU32::Small(_)
+    ));
     reads.reads.lock().unwrap().clear();
     // Asking for contigs in chunk 2 only reads chunk 2 (1 range read, not all 4 chunks).
     let picked = cluster.contig_names_of(1, &[191, 130, 191]).unwrap();
@@ -2753,7 +2762,8 @@ fn chunked_names_selective() {
         .iter()
         .map(|r| r.end - r.start)
         .sum();
-    let ch2 = cluster.name_at.get(cluster.name_firsts.at(1) as usize + 2);
+    let dir = cluster.contigs_dir();
+    let ch2 = dir.name_at.get(dir.name_firsts.at(1) as usize + 2);
     assert_eq!(read_bytes, ch2.end - ch2.start);
 }
 

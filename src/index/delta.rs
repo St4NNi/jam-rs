@@ -634,6 +634,44 @@ fn slice_drafts(
     Ok(slices)
 }
 
+/// Whole-entry cluster resident tables (tables, trailing name ranges, compact orders, tile index,
+/// slice table, and literal spans). Boxed inside `ClusterDir` so slot packs pay zero overhead.
+struct ContigsDir {
+    lengths: Lengths,
+    tables: Vec<Arc<ContigTable>>,
+    name_firsts: CompactU32,
+    name_at: TileRanges,
+    order_firsts: CompactU32,
+    order_vals: CompactU32,
+    index: TileIndex,
+    slices: SliceTable,
+    literals: LiteralTable,
+}
+
+impl ContigsDir {
+    fn resident_bytes(&self) -> usize {
+        // An `Arc` keeps two counts before its value.
+        let tables =
+            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
+        size_of::<Self>()
+            + self.lengths.resident_bytes()
+            + capacity_bytes(&self.tables)
+            + tables.sum::<usize>()
+            + self.name_firsts.resident_bytes()
+            + self.name_at.resident_bytes()
+            + self.order_firsts.resident_bytes()
+            + self.order_vals.resident_bytes()
+            + self.index.resident_bytes()
+            + self.slices.resident_bytes()
+            + self.literals.resident_bytes()
+    }
+}
+
+/// Directory backing an open cluster or slot pack.
+enum ClusterDir {
+    Contigs(Box<ContigsDir>),
+}
+
 /// An open cluster file: the directory and the place of every stored block. A read asks for the
 /// blocks it lacks at once and keeps them decoded in a cache that all clusters share.
 pub(crate) struct ClusterSequence {
@@ -645,22 +683,12 @@ pub(crate) struct ClusterSequence {
     group: usize,
     /// Bases of the shared reference.
     reference: u64,
-    /// Bases of each entry, or of each slot of a slot pack.
-    lengths: Lengths,
-    /// Contig tables, trailing name-chunk ranges, and compact input contig orders; none in slot packs.
-    tables: Vec<Arc<ContigTable>>,
-    name_firsts: CompactU32,
-    name_at: TileRanges,
-    order_firsts: CompactU32,
-    order_vals: CompactU32,
-    /// The reference tiles that each `INDEX_BASES` of each member need.
-    index: TileIndex,
-    /// Stored ranges of the reference tiles, nonempty slices, and pooled literal tiles.
+    /// Entries of the cluster (representative first), or slots of a slot pack.
+    entry_count: usize,
+    /// Stored ranges of the reference tiles and pooled literal tiles.
     rep_at: RepRanges,
     /// Bitset (1 bit/rep tile) recording `BLOCK_RAW` rep tiles without probing mmap.
     raw_rep: Box<[u64]>,
-    slices: SliceTable,
-    literals: LiteralTable,
     lit_tiles: TileRanges,
     lit_total: u64,
     /// Serialized `ModelBank` (raw or zstd) parsed lazily on first compressed tile decode.
@@ -670,6 +698,7 @@ pub(crate) struct ClusterSequence {
     /// Per-tile CRC verification bitsets for raw mapped reference and literal tiles.
     verified_rep: Box<[AtomicU64]>,
     verified_lit: Box<[AtomicU64]>,
+    dir: ClusterDir,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
@@ -1495,13 +1524,7 @@ impl ClusterSequence {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Ok(Self {
-            source,
-            local,
-            meta_bytes: body_at,
-            tile,
-            group,
-            reference,
+        let dir = ClusterDir::Contigs(Box::new(ContigsDir {
             lengths,
             tables,
             name_firsts,
@@ -1509,10 +1532,19 @@ impl ClusterSequence {
             order_firsts,
             order_vals,
             index,
-            rep_at,
-            raw_rep,
             slices,
             literals,
+        }));
+        Ok(Self {
+            source,
+            local,
+            meta_bytes: body_at,
+            tile,
+            group,
+            reference,
+            entry_count: entries,
+            rep_at,
+            raw_rep,
             lit_tiles,
             lit_total,
             model_bytes: Box::default(),
@@ -1520,6 +1552,7 @@ impl ClusterSequence {
             models,
             verified_rep,
             verified_lit,
+            dir,
             id,
             decoded,
             flights: Mutex::default(),
@@ -1542,7 +1575,8 @@ impl ClusterSequence {
     /// Verifies that every slice referenced by member tile lists exists and no orphan slices exist.
     #[cfg(test)]
     pub(crate) fn verify_slices(&self) -> Result<(), IndexError> {
-        self.slices.check_required(&self.index, self.group)
+        let ClusterDir::Contigs(c) = &self.dir;
+        c.slices.check_required(&c.index, self.group)
     }
 
     /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
@@ -1553,46 +1587,44 @@ impl ClusterSequence {
     /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
     /// directory, contig tables included. Decoded blocks live in the shared cache instead.
     pub(crate) fn resident_bytes(&self) -> usize {
-        // An `Arc` keeps two counts before its value.
-        let tables =
-            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
+        let ClusterDir::Contigs(c) = &self.dir;
+        let models = self.models.get().map_or(0, |m| {
+            capacity_bytes(m) + m.iter().map(MarkovModel::memory_bytes).sum::<usize>()
+        });
         size_of::<Self>()
-            + self.lengths.resident_bytes()
-            + capacity_bytes(&self.tables)
-            + tables.sum::<usize>()
-            + self.name_firsts.resident_bytes()
-            + self.name_at.resident_bytes()
-            + self.order_firsts.resident_bytes()
-            + self.order_vals.resident_bytes()
-            + self.index.resident_bytes()
+            + c.resident_bytes()
             + self.rep_at.resident_bytes()
             + self.raw_rep.len() * size_of::<u64>()
-            + self.slices.resident_bytes()
-            + self.literals.resident_bytes()
             + self.lit_tiles.resident_bytes()
             + self.model_bytes.len()
-            + self.models.get().map_or(0, |m| {
-                capacity_bytes(m) + m.iter().map(MarkovModel::memory_bytes).sum::<usize>()
-            })
+            + models
             + self.verified_rep.len() * size_of::<AtomicU64>()
             + self.verified_lit.len() * size_of::<AtomicU64>()
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
     pub(crate) fn entry_count(&self) -> usize {
-        self.lengths.len()
+        self.entry_count
     }
 
     /// Whether the cluster is a slot pack of clean sequences, without contig tables or names.
     pub(crate) fn slot_pack(&self) -> bool {
-        self.tables.is_empty()
+        let ClusterDir::Contigs(c) = &self.dir;
+        c.tables.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contigs_dir(&self) -> &ContigsDir {
+        let ClusterDir::Contigs(c) = &self.dir;
+        c
     }
 
     /// The contig table of an entry; a slot pack has none.
     pub(crate) fn table(&self, entry: usize) -> Result<&Arc<ContigTable>, IndexError> {
-        match self.tables.get(entry) {
+        let ClusterDir::Contigs(c) = &self.dir;
+        match c.tables.get(entry) {
             Some(table) => Ok(table),
-            None if entry < self.lengths.len() => Err(IndexError::Input(
+            None if entry < self.entry_count => Err(IndexError::Input(
                 "a slot pack keeps no contig tables".into(),
             )),
             None => Err(IndexError::NoEntry(entry as u32)),
@@ -1601,10 +1633,8 @@ impl ClusterSequence {
 
     /// Whether `entry` stores a non-empty input contig permutation.
     pub(crate) fn has_order(&self, entry: usize) -> bool {
-        let (Some(a), Some(b)) = (
-            self.order_firsts.get(entry),
-            self.order_firsts.get(entry + 1),
-        ) else {
+        let ClusterDir::Contigs(c) = &self.dir;
+        let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
             return false;
         };
         a < b
@@ -1612,16 +1642,11 @@ impl ClusterSequence {
 
     /// Input contig index of each stored contig of `entry` when reordered; empty otherwise.
     pub(crate) fn contig_order(&self, entry: usize) -> Vec<u32> {
-        let (Some(a), Some(b)) = (
-            self.order_firsts.get(entry),
-            self.order_firsts.get(entry + 1),
-        ) else {
+        let ClusterDir::Contigs(c) = &self.dir;
+        let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
             return Vec::new();
         };
-        self.order_vals
-            .slice(a as usize..b as usize)
-            .iter()
-            .collect()
+        c.order_vals.slice(a as usize..b as usize).iter().collect()
     }
 
     /// The source of the cluster file, which its stored ranges are offsets into.
@@ -1649,6 +1674,7 @@ impl ClusterSequence {
         wanted: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>, IndexError> {
         let count = self.table(entry)?.contig_count();
+        let ClusterDir::Contigs(c) = &self.dir;
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
@@ -1662,7 +1688,7 @@ impl ClusterSequence {
                 )));
             }
         }
-        let first_chunk = self.name_firsts.at(entry) as usize;
+        let first_chunk = c.name_firsts.at(entry) as usize;
         let mut chunks: Vec<usize> = order
             .iter()
             .map(|&at| wanted[at] as usize / NAME_CHUNK)
@@ -1690,7 +1716,7 @@ impl ClusterSequence {
         if use_mmap(self.source.as_ref()) {
             let mut done = 0usize;
             for &ch in &chunks {
-                let range = self.name_at.get(first_chunk + ch);
+                let range = c.name_at.get(first_chunk + ch);
                 let mut res = None;
                 let mapped =
                     self.source
@@ -1710,7 +1736,7 @@ impl ClusterSequence {
         }
         let ranges: Vec<Range<u64>> = chunks
             .iter()
-            .map(|&ch| self.name_at.get(first_chunk + ch))
+            .map(|&ch| c.name_at.get(first_chunk + ch))
             .collect();
         let joined = join_ranges(ranges.clone());
         let mut buffers: Vec<Vec<u8>> = joined
@@ -1768,7 +1794,8 @@ impl ClusterSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         self.read_slot(entry, range.clone(), out)?;
-        if let Some(table) = self.tables.get(entry) {
+        let ClusterDir::Contigs(c) = &self.dir;
+        if let Some(table) = c.tables.get(entry) {
             for run in table.runs_in(range.clone()) {
                 let from = run.start.max(range.start) - range.start;
                 let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
@@ -1780,9 +1807,8 @@ impl ClusterSequence {
 
     /// Bases of a slot of a slot pack, or of an entry.
     pub(crate) fn slot_len(&self, slot: usize) -> Result<u64, IndexError> {
-        self.lengths
-            .get(slot)
-            .ok_or(IndexError::NoEntry(slot as u32))
+        let ClusterDir::Contigs(c) = &self.dir;
+        c.lengths.get(slot).ok_or(IndexError::NoEntry(slot as u32))
     }
 
     /// Replaces `out` with the clean bases `range` of a slot (from zero in the slot) as upper
@@ -1867,8 +1893,9 @@ impl ClusterSequence {
         if self.local {
             return self.rebuild_local(entry, range, out);
         }
-        let blocks = self.blocks(entry, range);
         if entry == 0 {
+            let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
+            let blocks: Vec<Block> = (first..=last).map(|t| Block::Rep(t as usize)).collect();
             let decoded = self.decode(&blocks)?;
             for (block, data) in blocks.iter().zip(&decoded) {
                 if let (Block::Rep(t), Decoded::Tile(packed)) = (block, data) {
@@ -1880,8 +1907,10 @@ impl ClusterSequence {
             }
             return Ok(());
         }
+        let ClusterDir::Contigs(c) = &self.dir;
+        let blocks = self.blocks_in(&c.index, &c.literals, entry, entry, range);
         let (blocks, decoded) = self.decode_member(entry, range, blocks)?;
-        self.copy_parts(entry, range, &blocks, &decoded, out)
+        self.copy_parts(&c.literals, entry, entry, range, &blocks, &decoded, out)
     }
 
     /// Local rebuild fast path: borrows `BLOCK_RAW` tiles directly from mmap without caching or
@@ -1909,20 +1938,22 @@ impl ClusterSequence {
             }
             return Ok(());
         }
-        let slices = self.slice_blocks(entry, range);
+        let ClusterDir::Contigs(c) = &self.dir;
+        let (index, literals, local) = (&c.index, &c.literals, entry);
+        let slices = self.slice_blocks_in(index, literals, local, entry, range);
         let decoded = if slices.is_empty() {
             Vec::new()
         } else {
             self.decode(&slices)?
         };
         let mut parts = Vec::new();
-        for (index, data) in decoded.iter().enumerate() {
+        for (idx, data) in decoded.iter().enumerate() {
             if let Decoded::Slice(slice) = data {
                 let pieces = slice.pieces_of(entry, range);
-                parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(index, *p))));
+                parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(idx, *p))));
             }
         }
-        let spans = self.literals.spans_of(entry);
+        let spans = literals.spans_of(local);
         let first = spans.first_after(range.start);
         for at in first..spans.len() {
             let (start, _) = spans.at(at);
@@ -1939,9 +1970,8 @@ impl ClusterSequence {
                 return Err(coverage_wrong());
             }
             match part {
-                Part::Piece(index, piece) => {
-                    let (Block::Slice(t, _), Decoded::Slice(slice)) =
-                        (slices[index], &decoded[index])
+                Part::Piece(idx, piece) => {
+                    let (Block::Slice(t, _), Decoded::Slice(slice)) = (slices[idx], &decoded[idx])
                     else {
                         return Err(layout_wrong());
                     };
@@ -1963,7 +1993,7 @@ impl ClusterSequence {
                     }
                 }
                 Part::Literal(at) => {
-                    self.append_local_lit(entry, at, range, &mut last_lit, out)?;
+                    self.append_local_lit(literals, local, at, range, &mut last_lit, out)?;
                 }
             }
         }
@@ -1974,15 +2004,16 @@ impl ClusterSequence {
     /// temporary decode buffer so literals never pollute `DecodedCache`.
     fn append_local_lit(
         &self,
-        entry: usize,
+        literals: &LiteralTable,
+        local: usize,
         at: usize,
         range: &Range<u64>,
         last_lit: &mut Option<(usize, Vec<u8>)>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        let (start, length) = self.literals.spans_of(entry).at(at);
+        let (start, length) = literals.spans_of(local).at(at);
         let (mut base, to) = (range.start.max(start), range.end.min(start + length));
-        let mut position = self.literals.pool_start(entry, at) + base - start;
+        let mut position = literals.pool_start(local, at) + base - start;
         while base < to {
             let tile = (position / self.tile) as usize;
             let offset = position % self.tile;
@@ -2220,7 +2251,8 @@ impl ClusterSequence {
         entry: usize,
         range: Range<u64>,
     ) -> Result<Option<ExactSpan>, IndexError> {
-        let ambiguous = (self.tables.get(entry))
+        let ClusterDir::Contigs(c) = &self.dir;
+        let ambiguous = (c.tables.get(entry))
             .is_some_and(|table| table.runs_in(range.clone()).next().is_some());
         match ambiguous {
             true => Ok(None),
@@ -2265,9 +2297,11 @@ impl ClusterSequence {
                 end,
             }));
         }
-        let literals = self.literals.spans_of(slot);
-        let first = literals.first_after(range.start);
-        if literals
+        let ClusterDir::Contigs(c) = &self.dir;
+        let (index, literals, local) = (&c.index, &c.literals, slot);
+        let lit_spans = literals.spans_of(local);
+        let first = lit_spans.first_after(range.start);
+        if lit_spans
             .get(first)
             .is_some_and(|(start, _)| start < range.end)
         {
@@ -2276,7 +2310,7 @@ impl ClusterSequence {
         let mut single: Option<u32> = None;
         let mut multi = false;
         'scan: for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
-            for t in self.index.list(slot, k).iter() {
+            for t in index.list(local, k).iter() {
                 match single {
                     None => single = Some(t),
                     Some(prev) if prev == t => {}
@@ -2301,7 +2335,7 @@ impl ClusterSequence {
             let pieces = slice.pieces_of(slot, &range);
             return Ok(exact_tile_span(pieces, t as u64 * self.tile, &range));
         }
-        let blocks = self.slice_blocks(slot, &range);
+        let blocks = self.slice_blocks_in(index, literals, local, slot, &range);
         let decoded = match read {
             true => self.decode(&blocks)?,
             false => match self.cached(&blocks).into_iter().collect() {
@@ -2366,11 +2400,13 @@ impl ClusterSequence {
             None => {
                 let can_lend = match slot {
                     0 => self.tile_lendable((range.start / self.tile) as usize),
-                    _ => self
-                        .index
-                        .list(slot, range.start / INDEX_BASES)
-                        .iter()
-                        .any(|t| self.tile_lendable(t as usize)),
+                    _ => {
+                        let ClusterDir::Contigs(c) = &self.dir;
+                        c.index
+                            .list(slot, range.start / INDEX_BASES)
+                            .iter()
+                            .any(|t| self.tile_lendable(t as usize))
+                    }
                 };
                 if !can_lend {
                     return Ok(None);
@@ -2636,16 +2672,22 @@ impl ClusterSequence {
     /// in file order with adjacent blocks joined: members of one group share slices, and one
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
+        let ClusterDir::Contigs(c) = &self.dir;
         let mut blocks = Vec::new();
         let cache = self.decoded.get();
-        for (entry, range) in requests {
-            let Some(bases) = self.lengths.get(*entry) else {
+        for &(entry, ref range) in requests {
+            let Some(bases) = c.lengths.get(entry) else {
                 continue;
             };
             let range = range.start..range.end.min(bases);
-            let whole = bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(*entry)));
+            let whole = bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
             if !range.is_empty() && !whole {
-                blocks.extend(self.blocks(*entry, &range));
+                if entry == 0 {
+                    let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
+                    blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
+                } else {
+                    blocks.extend(self.blocks_in(&c.index, &c.literals, entry, entry, &range));
+                }
             }
         }
         blocks.sort_unstable();
@@ -2661,41 +2703,60 @@ impl ClusterSequence {
         self.plan_reads(requests)
     }
 
-    /// The blocks of one entry range, sorted, found in the resident directory alone. Parts of
-    /// the range that literal spans hold read no reference tile or slice.
+    /// The blocks of one entry range, sorted, found in the resident directory alone.
+    #[cfg(test)]
     fn blocks(&self, entry: usize, range: &Range<u64>) -> Vec<Block> {
-        let mut blocks = Vec::new();
         if entry == 0 {
             let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
-            blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
-            return blocks;
+            return (first..=last).map(|t| Block::Rep(t as usize)).collect();
         }
-        let group = (entry - 1) / self.group;
+        let dir = self.contigs_dir();
+        self.blocks_in(&dir.index, &dir.literals, entry, entry, range)
+    }
+
+    /// The blocks of one member range, sorted, found in its tile index and literal table alone.
+    fn blocks_in(
+        &self,
+        index: &TileIndex,
+        literals: &LiteralTable,
+        local: usize,
+        member: usize,
+        range: &Range<u64>,
+    ) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let group = (member - 1) / self.group;
         for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
             let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
-            if self.literal_holds(entry, &part) {
+            if literal_holds_in(literals, local, &part) {
                 continue;
             }
-            for t in self.index.list(entry, k).iter() {
+            for t in index.list(local, k).iter() {
                 blocks.push(Block::Rep(t as usize));
                 blocks.push(Block::Slice(t as usize, group));
             }
         }
-        let literals = self.literal_tiles(entry, range);
-        blocks.extend(literals.into_iter().map(Block::Literal));
+        let lit_tiles = self.literal_tiles_in(literals, local, range);
+        blocks.extend(lit_tiles.into_iter().map(Block::Literal));
         blocks.sort_unstable();
         blocks.dedup();
         blocks
     }
 
-    /// The slices of the pieces of a member within `range`, sorted, as `blocks` lists them.
-    fn slice_blocks(&self, entry: usize, range: &Range<u64>) -> Vec<Block> {
-        let group = (entry - 1) / self.group;
+    /// The slices of the pieces of a member within `range`, sorted, as `blocks_in` lists them.
+    fn slice_blocks_in(
+        &self,
+        index: &TileIndex,
+        literals: &LiteralTable,
+        local: usize,
+        member: usize,
+        range: &Range<u64>,
+    ) -> Vec<Block> {
+        let group = (member - 1) / self.group;
         let mut blocks = Vec::new();
         for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
             let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
-            if !self.literal_holds(entry, &part) {
-                let tiles = self.index.list(entry, k).iter();
+            if !literal_holds_in(literals, local, &part) {
+                let tiles = index.list(local, k).iter();
                 blocks.extend(tiles.map(|t| Block::Slice(t as usize, group)));
             }
         }
@@ -2704,24 +2765,20 @@ impl ClusterSequence {
         blocks
     }
 
-    /// Whether one literal span of an entry holds all of `range`.
-    fn literal_holds(&self, entry: usize, range: &Range<u64>) -> bool {
-        let spans = self.literals.spans_of(entry);
-        let at = spans.first_after(range.start);
-        spans
-            .get(at)
-            .is_some_and(|(start, length)| start <= range.start && range.end <= start + length)
-    }
-
     /// Literal tiles of the literal spans of an entry that overlap `range`.
-    fn literal_tiles(&self, entry: usize, range: &Range<u64>) -> Vec<usize> {
-        let spans = self.literals.spans_of(entry);
+    fn literal_tiles_in(
+        &self,
+        literals: &LiteralTable,
+        local: usize,
+        range: &Range<u64>,
+    ) -> Vec<usize> {
+        let spans = literals.spans_of(local);
         let first = spans.first_after(range.start);
         let mut tiles = Vec::new();
         if first >= spans.len() {
             return tiles;
         }
-        let mut pool_pos = self.literals.pool_start(entry, first);
+        let mut pool_pos = literals.pool_start(local, first);
         for at in first..spans.len() {
             let (start, length) = spans.at(at);
             if start >= range.end {
@@ -2745,7 +2802,8 @@ impl ClusterSequence {
         match block {
             Block::Rep(t) => self.rep_at.get(t),
             Block::Slice(t, group) => {
-                (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
+                let ClusterDir::Contigs(c) = &self.dir;
+                (c.slices.find(t, group)).map_or(0..0, |at| c.slices.stored(at))
             }
             Block::Literal(at) => self.lit_tiles.get(at),
             Block::Whole(_) | Block::Super(_, _) => 0..0,
@@ -2759,9 +2817,10 @@ impl ClusterSequence {
 
     /// Entry coordinates of a contig of an entry; a slot is one contig.
     fn contig_span(&self, entry: usize, contig: usize) -> Result<Range<u64>, IndexError> {
-        match self.tables.get(entry) {
+        let ClusterDir::Contigs(c) = &self.dir;
+        match c.tables.get(entry) {
             Some(table) => table.contig_range(contig),
-            None if contig == 0 => Ok(0..self.lengths.at(entry)),
+            None if contig == 0 => Ok(0..c.lengths.at(entry)),
             None => Err(layout_wrong()),
         }
     }
@@ -2930,8 +2989,11 @@ impl ClusterSequence {
 
     /// Appends the pieces and literal spans of `entry` within `range` in entry order; each must
     /// start where the one before ends.
+    #[allow(clippy::too_many_arguments)]
     fn copy_parts(
         &self,
+        literals: &LiteralTable,
+        local: usize,
         entry: usize,
         range: &Range<u64>,
         blocks: &[Block],
@@ -2945,7 +3007,7 @@ impl ClusterSequence {
                 parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(index, *p))));
             }
         }
-        let spans = self.literals.spans_of(entry);
+        let spans = literals.spans_of(local);
         let first = spans.first_after(range.start);
         for at in first..spans.len() {
             let (start, _) = spans.at(at);
@@ -2975,25 +3037,29 @@ impl ClusterSequence {
                     let script = (slice.script(&piece), &slice.inserted[..]);
                     append_piece(tile, &piece, script, window, out);
                 }
-                Part::Literal(at) => self.append_literal(entry, at, range, blocks, decoded, out)?,
+                Part::Literal(at) => {
+                    self.append_literal(literals, local, at, range, blocks, decoded, out)?;
+                }
             }
         }
         Ok(())
     }
 
     /// Appends the bases of literal span `at` of `entry` within `range`.
+    #[allow(clippy::too_many_arguments)]
     fn append_literal(
         &self,
-        entry: usize,
+        literals: &LiteralTable,
+        local: usize,
         at: usize,
         range: &Range<u64>,
         blocks: &[Block],
         decoded: &[Decoded],
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        let (start, length) = self.literals.spans_of(entry).at(at);
+        let (start, length) = literals.spans_of(local).at(at);
         let (mut base, to) = (range.start.max(start), range.end.min(start + length));
-        let mut position = self.literals.pool_start(entry, at) + base - start;
+        let mut position = literals.pool_start(local, at) + base - start;
         while base < to {
             let tile = (position / self.tile) as usize;
             let found = blocks.binary_search(&Block::Literal(tile));
@@ -3011,6 +3077,15 @@ impl ClusterSequence {
         }
         Ok(())
     }
+}
+
+/// Whether one literal span of `local` in `literals` holds all of `range`.
+fn literal_holds_in(literals: &LiteralTable, local: usize, range: &Range<u64>) -> bool {
+    let spans = literals.spans_of(local);
+    let at = spans.first_after(range.start);
+    spans
+        .get(at)
+        .is_some_and(|(start, length)| start <= range.start && range.end <= start + length)
 }
 
 /// Decodes a raw or zstd-compressed serialized `ModelBank` into its tile models.
@@ -4317,9 +4392,7 @@ impl SliceIndex {
         let mut spans = BlockSpans::default();
         let place = |piece: &Piece, count: usize| {
             let member = piece.member as usize;
-            if member == 0
-                || member >= cluster.lengths.len()
-                || (member - 1) / cluster.group != group
+            if member == 0 || member >= cluster.entry_count || (member - 1) / cluster.group != group
             {
                 return Err(layout_wrong());
             }
@@ -4470,7 +4543,8 @@ impl BlockSpans {
         member: usize,
         contig: usize,
     ) -> Result<Range<u64>, IndexError> {
-        let Some(table) = cluster.tables.get(member) else {
+        let ClusterDir::Contigs(c) = &cluster.dir;
+        let Some(table) = c.tables.get(member) else {
             return cluster.contig_span(member, contig);
         };
         if contig >= table.contig_count() {
