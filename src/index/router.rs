@@ -27,11 +27,8 @@ pub(crate) const MAX_CONTIG: u64 = 4_000_000;
 const KEY_BASES: u32 = 21;
 /// Mixed values below this, one in 128, are the FracMinHash keys of a contig.
 const KEY_LIMIT: u64 = 1 << 57;
-/// Window of consecutive k-mers whose minimum bridges dry gaps with no key below `KEY_LIMIT`,
-/// ensuring any clean contig >= 256 bp shares a key with every longer contig containing it.
-const DRY_WINDOW: usize = 224;
 /// Contigs shorter than this keep three keys at least, longer ones eight, topped up with their
-/// smallest values past `KEY_LIMIT` when a contig is shorter than `DRY_WINDOW` due to N runs.
+/// smallest values past `KEY_LIMIT` when fewer than `floor` FracMinHash keys occur.
 const SHORT_CONTIG: u64 = 1_024;
 const SHORT_FLOOR: usize = 3;
 const LONG_FLOOR: usize = 8;
@@ -615,11 +612,10 @@ fn sketch_samples(
                 (
                     std::array::from_fn::<Vec<[u64; 2]>, BUCKETS, _>(|_| Vec::new()),
                     Vec::new(),
-                    KeyScratch::new(),
                     Vec::new(),
                 )
             },
-            |(local, keys, scratch, sort_scratch), sample| {
+            |(local, keys, sort_scratch), sample| {
                 let start = starts[sample - first];
                 let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
                 let used_packed = samples.with_packed(sample, &mut |contig, length, feed| {
@@ -631,7 +627,7 @@ fn sketch_samples(
                         } else {
                             LONG_FLOOR
                         };
-                        let mut hasher = ContigHasher::new(k, floor, keys, scratch);
+                        let mut hasher = ContigHasher::new(k, floor, keys);
                         feed(&mut hasher)?;
                         hasher.finish();
                         let ordinal = start + contig as u64;
@@ -657,7 +653,7 @@ fn sketch_samples(
                             } else {
                                 LONG_FLOOR
                             };
-                            fill_keys(sequence, k, floor, keys, scratch);
+                            fill_keys(sequence, k, floor, keys);
                             let ordinal = start + contig as u64;
                             for &key in keys.iter() {
                                 let b = (key as usize) & (BUCKETS - 1);
@@ -700,67 +696,6 @@ fn sketch_samples(
     Ok((postings, lengths))
 }
 
-/// Ring capacity for dry-window minimizers; power of two strictly above `DRY_WINDOW`.
-const RING_CAP: usize = 256;
-const RING_MASK: usize = RING_CAP - 1;
-
-/// Fixed-size stack scratch for `fill_keys` dry-window minimizers, avoiding `VecDeque` work.
-struct KeyScratch {
-    dry: [u64; DRY_WINDOW],
-    ring_pos: [usize; RING_CAP],
-    ring_key: [u64; RING_CAP],
-}
-
-impl KeyScratch {
-    fn new() -> Self {
-        Self {
-            dry: [0; DRY_WINDOW],
-            ring_pos: [0; RING_CAP],
-            ring_key: [0; RING_CAP],
-        }
-    }
-
-    /// Initializes the monotonic ring from the first `DRY_WINDOW` consecutive dry keys.
-    #[cold]
-    fn seed_ring(&mut self, key: u64, head: &mut usize, tail: &mut usize) -> u64 {
-        let (h, mut t) = (0usize, 0usize);
-        for pos in 0..DRY_WINDOW - 1 {
-            let val = self.dry[pos];
-            while t != h && self.ring_key[(t - 1) & RING_MASK] >= val {
-                t -= 1;
-            }
-            self.ring_pos[t & RING_MASK] = pos;
-            self.ring_key[t & RING_MASK] = val;
-            t += 1;
-        }
-        while t != h && self.ring_key[(t - 1) & RING_MASK] >= key {
-            t -= 1;
-        }
-        self.ring_pos[t & RING_MASK] = DRY_WINDOW - 1;
-        self.ring_key[t & RING_MASK] = key;
-        t += 1;
-        (*head, *tail) = (h, t);
-        self.ring_key[h & RING_MASK]
-    }
-
-    /// Advances the monotonic ring by one dry k-mer at `pos >= DRY_WINDOW` and returns its min.
-    #[inline]
-    fn step_ring(&mut self, pos: usize, key: u64, head: &mut usize, tail: &mut usize) -> u64 {
-        let (mut h, mut t) = (*head, *tail);
-        while t != h && self.ring_key[(t - 1) & RING_MASK] >= key {
-            t -= 1;
-        }
-        self.ring_pos[t & RING_MASK] = pos;
-        self.ring_key[t & RING_MASK] = key;
-        t += 1;
-        if self.ring_pos[h & RING_MASK] + DRY_WINDOW <= pos {
-            h += 1;
-        }
-        (*head, *tail) = (h, t);
-        self.ring_key[h & RING_MASK]
-    }
-}
-
 /// Inserts `key` into the sorted smallest-`floor` fallback buffer and returns the new threshold.
 #[cold]
 fn insert_spare(spare: &mut [u64; LONG_FLOOR], floor: usize, key: u64) -> u64 {
@@ -784,16 +719,11 @@ pub(crate) struct ContigHasher<'a> {
     forward: u64,
     reverse: u64,
     valid: u32,
-    dry_len: usize,
-    last_dry: u64,
-    head: usize,
-    tail: usize,
     keys: &'a mut Vec<u64>,
-    scratch: &'a mut KeyScratch,
 }
 
 impl<'a> ContigHasher<'a> {
-    fn new(k: u32, floor: usize, keys: &'a mut Vec<u64>, scratch: &'a mut KeyScratch) -> Self {
+    fn new(k: u32, floor: usize, keys: &'a mut Vec<u64>) -> Self {
         keys.clear();
         Self {
             k,
@@ -805,21 +735,14 @@ impl<'a> ContigHasher<'a> {
             forward: 0,
             reverse: 0,
             valid: 0,
-            dry_len: 0,
-            last_dry: u64::MAX,
-            head: 0,
-            tail: 0,
             keys,
-            scratch,
         }
     }
 
-    /// Resets k-mer and dry-window state across an ambiguity run, matching `base_code == None`.
+    /// Resets k-mer state across an ambiguity run, matching `base_code == None`.
     #[inline]
     pub(crate) fn reset(&mut self) {
         self.valid = 0;
-        self.dry_len = 0;
-        self.last_dry = u64::MAX;
     }
 
     #[inline(always)]
@@ -829,27 +752,8 @@ impl<'a> ContigHasher<'a> {
         let key = mix(self.forward.min(self.reverse));
         if key < KEY_LIMIT {
             self.keys.push(key);
-            self.dry_len = 0;
-            return;
-        }
-        if key < self.spare_max {
+        } else if key < self.spare_max {
             self.spare_max = insert_spare(&mut self.spare, self.floor, key);
-        }
-        if self.dry_len < DRY_WINDOW - 1 {
-            self.scratch.dry[self.dry_len] = key;
-            self.dry_len += 1;
-        } else {
-            let min_h = if self.dry_len == DRY_WINDOW - 1 {
-                self.scratch.seed_ring(key, &mut self.head, &mut self.tail)
-            } else {
-                self.scratch
-                    .step_ring(self.dry_len, key, &mut self.head, &mut self.tail)
-            };
-            self.dry_len += 1;
-            if min_h != self.last_dry {
-                self.keys.push(min_h);
-                self.last_dry = min_h;
-            }
         }
     }
 
@@ -919,15 +823,14 @@ impl<'a> ContigHasher<'a> {
     }
 }
 
-/// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT` plus dry
-/// `DRY_WINDOW`-minimizers, sorted, topping up to `floor` only for shorter N-fragmented contigs.
+/// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT`,
+/// sorted, topping up to `floor` with the smallest hashes when fewer occur.
 #[cfg(test)]
 fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
-    let mut scratch = KeyScratch::new();
-    fill_keys(bases, k, floor, keys, &mut scratch);
+    fill_keys(bases, k, floor, keys);
 }
 
-fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>, scratch: &mut KeyScratch) {
+fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
     keys.clear();
     let mask = (1u64 << (2 * k)) - 1;
     let rev_shift = 2 * (k - 1);
@@ -935,13 +838,9 @@ fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>, scratch: &
     let floor = floor.clamp(1, LONG_FLOOR);
     let mut spare_max = u64::MAX;
     let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
-    let (mut dry_len, mut last_dry) = (0usize, u64::MAX);
-    let (mut head, mut tail) = (0usize, 0usize);
     for &byte in bases {
         let Some(code) = base_code(byte) else {
             valid = 0;
-            dry_len = 0;
-            last_dry = u64::MAX;
             continue;
         };
         let code = u64::from(code);
@@ -956,26 +855,8 @@ fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>, scratch: &
         let key = mix(forward.min(reverse));
         if key < KEY_LIMIT {
             keys.push(key);
-            dry_len = 0;
-            continue;
-        }
-        if key < spare_max {
+        } else if key < spare_max {
             spare_max = insert_spare(&mut spare, floor, key);
-        }
-        if dry_len < DRY_WINDOW - 1 {
-            scratch.dry[dry_len] = key;
-            dry_len += 1;
-        } else {
-            let min_h = if dry_len == DRY_WINDOW - 1 {
-                scratch.seed_ring(key, &mut head, &mut tail)
-            } else {
-                scratch.step_ring(dry_len, key, &mut head, &mut tail)
-            };
-            dry_len += 1;
-            if min_h != last_dry {
-                keys.push(min_h);
-                last_dry = min_h;
-            }
         }
     }
     keys.sort_unstable();
@@ -1228,44 +1109,100 @@ fn flattened_groups(
     length: &impl Fn(u32) -> u32,
     counts: &mut RouteCounts,
 ) -> (Vec<u32>, Vec<usize>) {
-    let find = |leaders: &[u64], ordinal: u32| {
-        let at = leaders.partition_point(|&pair| (pair >> 32) < u64::from(ordinal));
-        (at < leaders.len() && (leaders[at] >> 32) as u32 == ordinal).then_some(at)
-    };
-    for at in 0..leaders.len() {
-        let mut root = leaders[at] as u32;
-        for _ in 0..MAX_HOPS {
-            match find(&leaders, root) {
-                Some(next) => root = leaders[next] as u32,
-                None => break,
+    let max_ord = leaders
+        .iter()
+        .map(|&p| (p >> 32).max(p & u64::from(u32::MAX)) as usize)
+        .chain(
+            links
+                .iter()
+                .map(|&l| (l >> 32).max(l & u64::from(u32::MAX)) as usize),
+        )
+        .max()
+        .map_or(0, |m| m + 1);
+    const FLAT_CAP: usize = 256_000_000;
+    let mut deep_count = 0u64;
+    if max_ord <= FLAT_CAP && !leaders.is_empty() {
+        let mut parent = vec![u32::MAX; max_ord];
+        for &pair in &leaders {
+            parent[(pair >> 32) as usize] = pair as u32;
+        }
+        let mut resolved = vec![u32::MAX; max_ord];
+        let mut write = 0usize;
+        for read in 0..leaders.len() {
+            let pair = leaders[read];
+            let follower = (pair >> 32) as usize;
+            let mut root = pair as u32;
+            for _ in 0..MAX_HOPS {
+                let next = parent[root as usize];
+                if next == u32::MAX {
+                    break;
+                }
+                root = next;
+            }
+            resolved[follower] = root;
+            if parent[root as usize] != u32::MAX {
+                deep_count += 1;
+            } else {
+                leaders[write] = (u64::from(root) << 32) | (follower as u64);
+                write += 1;
             }
         }
-        leaders[at] = (leaders[at] & !u64::from(u32::MAX)) | u64::from(root);
+        leaders.truncate(write);
+        for link in &mut links {
+            let a = (*link >> 32) as usize;
+            let b = (*link & u64::from(u32::MAX)) as usize;
+            let from = if resolved[a] != u32::MAX {
+                resolved[a]
+            } else {
+                a as u32
+            };
+            let to = if resolved[b] != u32::MAX {
+                resolved[b]
+            } else {
+                b as u32
+            };
+            *link = u64::from(from) << 32 | u64::from(to);
+        }
+    } else {
+        let find = |leaders: &[u64], ordinal: u32| {
+            let at = leaders.partition_point(|&pair| (pair >> 32) < u64::from(ordinal));
+            (at < leaders.len() && (leaders[at] >> 32) as u32 == ordinal).then_some(at)
+        };
+        for at in 0..leaders.len() {
+            let mut root = leaders[at] as u32;
+            for _ in 0..MAX_HOPS {
+                match find(&leaders, root) {
+                    Some(next) => root = leaders[next] as u32,
+                    None => break,
+                }
+            }
+            leaders[at] = (leaders[at] & !u64::from(u32::MAX)) | u64::from(root);
+        }
+        let root = |leaders: &[u64], ordinal: u32| {
+            find(leaders, ordinal).map_or(ordinal, |at| leaders[at] as u32)
+        };
+        for link in &mut links {
+            let (from, to) = (
+                root(&leaders, (*link >> 32) as u32),
+                root(&leaders, *link as u32),
+            );
+            *link = u64::from(from) << 32 | u64::from(to);
+        }
+        let deep: Vec<bool> = (leaders.iter())
+            .map(|&pair| find(&leaders, pair as u32).is_some())
+            .collect();
+        deep_count = deep.iter().filter(|&&deep| deep).count() as u64;
+        let mut at = 0;
+        leaders.retain(|_| {
+            at += 1;
+            !deep[at - 1]
+        });
+        for pair in &mut leaders {
+            *pair = pair.rotate_left(32);
+        }
     }
-    let root = |leaders: &[u64], ordinal: u32| {
-        find(leaders, ordinal).map_or(ordinal, |at| leaders[at] as u32)
-    };
-    for link in &mut links {
-        let (from, to) = (
-            root(&leaders, (*link >> 32) as u32),
-            root(&leaders, *link as u32),
-        );
-        *link = u64::from(from) << 32 | u64::from(to);
-    }
-    let deep: Vec<bool> = (leaders.iter())
-        .map(|&pair| find(&leaders, pair as u32).is_some())
-        .collect();
-    counts.deep += deep.iter().filter(|&&deep| deep).count() as u64;
+    counts.deep += deep_count;
     let mut pairs = leaders;
-    let mut at = 0;
-    pairs.retain(|_| {
-        at += 1;
-        !deep[at - 1]
-    });
-    drop(deep);
-    for pair in &mut pairs {
-        *pair = pair.rotate_left(32);
-    }
     crate::radix::sort_u64(&mut pairs);
     let mut roots = Vec::new();
     let mut spans = Vec::new();
@@ -1305,7 +1242,22 @@ fn linked_order(
     length: &impl Fn(u32) -> u32,
     counts: &mut RouteCounts,
 ) -> Vec<u32> {
-    let group = |root: u32| roots.binary_search(&root).ok().map(|at| at as u64);
+    let max_root = roots.last().map_or(0, |&r| r as usize + 1);
+    let flat_group = (max_root <= 256_000_000 && !roots.is_empty()).then(|| {
+        let mut map = vec![u32::MAX; max_root];
+        for (idx, &r) in roots.iter().enumerate() {
+            map[r as usize] = idx as u32;
+        }
+        map
+    });
+    let group = |root: u32| -> Option<u64> {
+        if let Some(map) = &flat_group {
+            let idx = *map.get(root as usize)?;
+            (idx != u32::MAX).then_some(u64::from(idx))
+        } else {
+            roots.binary_search(&root).ok().map(|at| at as u64)
+        }
+    };
     let is_dense = |at: usize| spans[at] >= 2;
     let mut edges: Vec<u64> = Vec::with_capacity(2 * links.len());
     for link in links {
@@ -1316,9 +1268,20 @@ fn linked_order(
             edges.extend([from << 32 | to, to << 32 | from]);
         }
     }
+    drop(flat_group);
     crate::radix::sort_u64(&mut edges);
     edges.dedup();
     counts.links += edges.len() as u64 / 2;
+    let mut adj_starts = vec![0usize; roots.len() + 1];
+    let mut adj_to = Vec::with_capacity(edges.len());
+    for &edge in &edges {
+        adj_starts[(edge >> 32) as usize + 1] += 1;
+        adj_to.push(edge as u32);
+    }
+    drop(edges);
+    for i in 1..adj_starts.len() {
+        adj_starts[i] += adj_starts[i - 1];
+    }
     let mut seeds: Vec<usize> = (0..roots.len()).collect();
     seeds.sort_unstable_by_key(|&at| {
         (
@@ -1338,14 +1301,10 @@ fn linked_order(
         let mut next = order.len();
         order.push(start as u32);
         while next < order.len() {
-            let from = u64::from(order[next]);
+            let from = order[next] as usize;
             next += 1;
-            let first = edges.partition_point(|&edge| edge >> 32 < from);
-            for &edge in edges[first..]
-                .iter()
-                .take_while(|&&edge| edge >> 32 == from)
-            {
-                let to = (edge & u64::from(u32::MAX)) as usize;
+            for &to in &adj_to[adj_starts[from]..adj_starts[from + 1]] {
+                let to = to as usize;
                 if !seen[to] {
                     seen[to] = true;
                     order.push(to as u32);
@@ -1667,174 +1626,19 @@ mod merge_tests {
     }
 
     /// Reference `VecDeque` implementation of `fill_keys` to verify bit-identical key extraction.
-    fn ref_fill_keys(
-        bases: &[u8],
-        k: u32,
-        floor: usize,
-        keys: &mut Vec<u64>,
-        deque: &mut std::collections::VecDeque<(usize, u64)>,
-    ) {
-        keys.clear();
-        deque.clear();
-        let mask = (1u64 << (2 * k)) - 1;
-        let mut spare = [u64::MAX; LONG_FLOOR];
-        let floor = floor.clamp(1, LONG_FLOOR);
-        let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
-        let (mut run_pos, mut last_dry) = (0usize, u64::MAX);
-        for &byte in bases {
-            let Some(code) = base_code(byte) else {
-                valid = 0;
-                run_pos = 0;
-                last_dry = u64::MAX;
-                deque.clear();
-                continue;
-            };
-            let code = u64::from(code);
-            forward = ((forward << 2) | code) & mask;
-            reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
-            valid = valid.saturating_add(1);
-            if valid < k {
-                continue;
-            }
-            let key = mix(forward.min(reverse));
-            while deque.back().is_some_and(|&(_, h)| h >= key) {
-                deque.pop_back();
-            }
-            deque.push_back((run_pos, key));
-            while deque
-                .front()
-                .is_some_and(|&(p, _)| p + DRY_WINDOW <= run_pos)
-            {
-                deque.pop_front();
-            }
-            if key < KEY_LIMIT {
-                keys.push(key);
-            } else {
-                if key < spare[floor - 1] && !spare[..floor].contains(&key) {
-                    let at = spare[..floor].partition_point(|&k| k < key);
-                    spare.copy_within(at..floor - 1, at + 1);
-                    spare[at] = key;
-                }
-                if run_pos + 1 >= DRY_WINDOW
-                    && let Some(&(_, min_h)) = deque.front()
-                    && min_h >= KEY_LIMIT
-                    && min_h != last_dry
-                {
-                    keys.push(min_h);
-                    last_dry = min_h;
-                }
-            }
-            run_pos += 1;
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let existing = keys.len();
-        for key in spare.into_iter().filter(|&key| key != u64::MAX) {
-            if keys.len() >= floor {
-                break;
-            }
-            if keys[..existing].binary_search(&key).is_err() {
-                keys.push(key);
-            }
-        }
-        keys.sort_unstable();
-    }
-
-    /// Lazy dry-stretch ring buffer produces bit-identical keys to the `VecDeque` reference on
-    /// random, N-gapped, homopolymer, tandem-repeat, and exact dry-boundary contigs.
-    #[test]
-    fn stack_matches_deque() {
-        let mut random = crate::test_support::rng(0x57ac_d270);
-        let mut scratch = KeyScratch::new();
-        let mut deque = std::collections::VecDeque::with_capacity(DRY_WINDOW + 1);
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        let mut check = |seq: &[u8], floor: usize| {
-            fill_keys(seq, KEY_BASES, floor, &mut got, &mut scratch);
-            ref_fill_keys(seq, KEY_BASES, floor, &mut want, &mut deque);
-            assert_eq!(got, want, "len={} floor={floor}", seq.len());
-        };
-        for len in [
-            0, 1, 20, 21, 22, 223, 224, 225, 243, 244, 245, 512, 1_024, 8_192,
-        ] {
-            let seq = crate::test_support::random_bases(&mut random, len);
-            check(&seq, SHORT_FLOOR);
-            check(&seq, LONG_FLOOR);
-        }
-        for _ in 0..200 {
-            let len = random.random_range(240..4_000);
-            let mut seq = crate::test_support::random_bases(&mut random, len);
-            if random.random_range(0..3) == 0 {
-                for _ in 0..random.random_range(1..6) {
-                    let pos = random.random_range(0..seq.len());
-                    seq[pos] = b'N';
-                }
-            }
-            check(&seq, LONG_FLOOR);
-        }
-        check(&vec![b'A'; 2_000], LONG_FLOOR);
-        check(&b"ACGTACGT".repeat(400), LONG_FLOOR);
-        let mut repeat = crate::test_support::random_bases(&mut random, 300).repeat(8);
-        repeat[600] = b'N';
-        check(&repeat, LONG_FLOOR);
-    }
-
-    /// Micro-benchmark comparing stack dry-stretch `fill_keys` against the `VecDeque` reference.
-    #[test]
-    fn fill_keys_bench() {
-        let mut random = crate::test_support::rng(0x7e57_f111);
-        let contigs: Vec<Vec<u8>> = (0..64)
-            .map(|_| crate::test_support::random_bases(&mut random, 16_384))
-            .collect();
-        let total_bases: usize = contigs.iter().map(Vec::len).sum();
-        let mut scratch = KeyScratch::new();
-        let mut deque = std::collections::VecDeque::with_capacity(DRY_WINDOW + 1);
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        let rounds = 4;
-        let t0 = std::time::Instant::now();
-        let mut ref_sum = 0usize;
-        for _ in 0..rounds {
-            for seq in &contigs {
-                ref_fill_keys(seq, KEY_BASES, LONG_FLOOR, &mut want, &mut deque);
-                ref_sum += want.len();
-            }
-        }
-        let ref_sec = t0.elapsed().as_secs_f64();
-        let t1 = std::time::Instant::now();
-        let mut fast_sum = 0usize;
-        for _ in 0..rounds {
-            for seq in &contigs {
-                fill_keys(seq, KEY_BASES, LONG_FLOOR, &mut got, &mut scratch);
-                fast_sum += got.len();
-            }
-        }
-        let fast_sec = t1.elapsed().as_secs_f64();
-        assert_eq!(fast_sum, ref_sum);
-        let mbp = (total_bases * rounds) as f64 / 1e6;
-        eprintln!(
-            "router fill_keys: ref {:.1} Mbp/s ({:.2} ms) -> fast {:.1} Mbp/s ({:.2} ms), {:.2}x",
-            mbp / ref_sec,
-            ref_sec * 1e3,
-            mbp / fast_sec,
-            fast_sec * 1e3,
-            ref_sec / fast_sec,
-        );
-    }
-
     /// 2-bit `ContigHasher` produces bit-identical keys to ASCII `fill_keys` across all bit
-    /// offsets, arbitrary chunk splits, ambiguity resets, homopolymers, and dry boundaries.
+    /// offsets, arbitrary chunk splits, ambiguity resets, homopolymers, and short contigs.
     #[test]
     fn packed_matches_ascii() {
         let mut random = crate::test_support::rng(0x2b17_c0de);
-        let mut scratch = KeyScratch::new();
         let (mut got, mut want) = (Vec::new(), Vec::new());
         let check = |seq: &[u8],
                      floor: usize,
                      lead: usize,
                      chunk: usize,
                      got: &mut Vec<u64>,
-                     want: &mut Vec<u64>,
-                     scratch: &mut KeyScratch| {
-            fill_keys(seq, KEY_BASES, floor, want, scratch);
+                     want: &mut Vec<u64>| {
+            fill_keys(seq, KEY_BASES, floor, want);
             let mut packed = vec![0u8; (lead + seq.len()).div_ceil(4)];
             for (i, &b) in seq.iter().enumerate() {
                 if let Some(code) = base_code(b) {
@@ -1842,7 +1646,7 @@ mod merge_tests {
                     packed[at >> 2] |= code << (2 * (at & 3));
                 }
             }
-            let mut hasher = ContigHasher::new(KEY_BASES, floor, got, scratch);
+            let mut hasher = ContigHasher::new(KEY_BASES, floor, got);
             let mut pos = 0usize;
             while pos < seq.len() {
                 if base_code(seq[pos]).is_none() {
@@ -1869,24 +1673,8 @@ mod merge_tests {
         for lead in 0..4 {
             for len in [0, 1, 20, 21, 22, 224, 244, 512, 1_024, 4_096] {
                 let seq = crate::test_support::random_bases(&mut random, len);
-                check(
-                    &seq,
-                    SHORT_FLOOR,
-                    lead,
-                    17,
-                    &mut got,
-                    &mut want,
-                    &mut scratch,
-                );
-                check(
-                    &seq,
-                    LONG_FLOOR,
-                    lead,
-                    4_092 * 4,
-                    &mut got,
-                    &mut want,
-                    &mut scratch,
-                );
+                check(&seq, SHORT_FLOOR, lead, 17, &mut got, &mut want);
+                check(&seq, LONG_FLOOR, lead, 4_092 * 4, &mut got, &mut want);
             }
         }
         for _ in 0..120 {
@@ -1899,25 +1687,9 @@ mod merge_tests {
             }
             let lead = random.random_range(0..4);
             let chunk = [1, 3, 19, 64, 513][random.random_range(0..5)];
-            check(
-                &seq,
-                LONG_FLOOR,
-                lead,
-                chunk,
-                &mut got,
-                &mut want,
-                &mut scratch,
-            );
+            check(&seq, LONG_FLOOR, lead, chunk, &mut got, &mut want);
         }
-        check(
-            &vec![b'A'; 1_500],
-            LONG_FLOOR,
-            3,
-            257,
-            &mut got,
-            &mut want,
-            &mut scratch,
-        );
+        check(&vec![b'A'; 1_500], LONG_FLOOR, 3, 257, &mut got, &mut want);
         check(
             &b"ACGTACGT".repeat(300),
             LONG_FLOOR,
@@ -1925,7 +1697,6 @@ mod merge_tests {
             13,
             &mut got,
             &mut want,
-            &mut scratch,
         );
     }
 
