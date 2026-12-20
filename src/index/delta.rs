@@ -10,7 +10,7 @@ use super::packed::packed_blocks;
 use super::packed::{
     BLOCK_RAW, CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block,
     decode_tile_models, encode_block, encode_tile_bank, pack_codes, raw_tile_payload,
-    unpack_2bit_slice, unpack_blocks, uses_model, zstd_decompress,
+    unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
@@ -433,6 +433,21 @@ fn encode<M: Members + ?Sized>(
         (true, Some(bank)) => bank.to_bytes(),
         _ => Vec::new(),
     };
+    if form == Form::Slots {
+        return finish_slots(
+            tile,
+            options.group,
+            reference.length(),
+            rep_bases,
+            lit_total as u64,
+            &rep_blocks,
+            &slices,
+            &lit_blocks,
+            &markov_model,
+            &drafts,
+            stats,
+        );
+    }
     let mut body = Vec::new();
     let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
     let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
@@ -541,6 +556,221 @@ fn encode<M: Members + ?Sized>(
     bytes[20..28].copy_from_slice(&stored.to_le_bytes());
     stats.directory_bytes = bytes.len() as u64;
     bytes.extend_from_slice(&body);
+    Ok(EncodedCluster { bytes, stats })
+}
+
+/// Serializes a `Form::Slots` pack as a tiny `PackHeader` plus lazy 256-slot `SlotPage` blocks,
+/// followed by interleaved reference tiles/slices and pooled literal tiles in a single pass.
+#[allow(clippy::too_many_arguments)]
+fn finish_slots(
+    tile: u64,
+    group: u32,
+    reference: u64,
+    rep_bases: u64,
+    lit_total: u64,
+    rep_blocks: &[Vec<u8>],
+    slices: &[StoredSlice],
+    lit_blocks: &[Vec<u8>],
+    markov_model: &[u8],
+    drafts: &[Draft],
+    mut stats: ClusterStats,
+) -> Result<EncodedCluster, IndexError> {
+    let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
+    let mut rep_slice_bytes = vec![0u32; rep_blocks.len()];
+    let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
+    let mut slice_locs = Vec::with_capacity(slices.len());
+    let mut rel_at = 0u64;
+    let mut stored = slices.iter().peekable();
+    for (t, block) in rep_blocks.iter().enumerate() {
+        if block.len() >= 5 && block[block.len() - 5] == BLOCK_RAW {
+            raw_rep_bits[t / 8] |= 1 << (t & 7);
+        }
+        let b_len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
+        rep_tiles.push(b_len);
+        stats.rep_bytes += u64::from(b_len);
+        rel_at += u64::from(b_len);
+        let mut s_total = 0u32;
+        while let Some(slice) = stored.next_if(|slice| slice.tile == t) {
+            let s_len = u32::try_from(slice.stored.len()).map_err(|_| layout_wrong())?;
+            slice_locs.push((t as u32, slice.group as u32, rel_at, s_len));
+            stats.slice_bytes += u64::from(s_len);
+            s_total = s_total.checked_add(s_len).ok_or_else(layout_wrong)?;
+            rel_at += u64::from(s_len);
+        }
+        rep_slice_bytes[t] = s_total;
+    }
+    let mut literal_tiles = Vec::with_capacity(lit_blocks.len());
+    for block in lit_blocks {
+        let len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
+        literal_tiles.push(len);
+        stats.literal_bytes += u64::from(len);
+    }
+    let pages = drafts.len().div_ceil(SLOT_PAGE);
+    let grp = group as usize;
+    let mut page_slices: Vec<Vec<(u32, u32, u64, u32)>> = vec![Vec::new(); pages];
+    for &(t, g, rel_off, s_len) in &slice_locs {
+        let g_first = g as usize * grp;
+        let g_end = (g_first + grp).min(drafts.len());
+        if g_first < g_end {
+            let p_lo = g_first / SLOT_PAGE;
+            let p_hi = (g_end - 1) / SLOT_PAGE;
+            for bucket in &mut page_slices[p_lo..=p_hi] {
+                bucket.push((t, g, rel_off, s_len));
+            }
+        }
+    }
+    let mut page_pools = Vec::with_capacity(pages);
+    let mut pool_acc = 0u64;
+    for chunk in drafts.chunks(SLOT_PAGE) {
+        page_pools.push(pool_acc);
+        for draft in chunk {
+            for &(_, len) in &draft.placement.literals {
+                pool_acc += len;
+            }
+        }
+    }
+    let page_blocks: Vec<Vec<u8>> = (0..pages)
+        .into_par_iter()
+        .map(|p| {
+            let first = p * SLOT_PAGE;
+            let end = (first + SLOT_PAGE).min(drafts.len());
+            let g_lo = first / grp;
+            let g_hi = (end - 1) / grp;
+            let lens_from = g_lo * grp;
+            let lens_to = ((g_hi + 1) * grp).min(drafts.len());
+            let lengths = (lens_from..lens_to)
+                .map(|i| drafts[i].table.bases())
+                .collect();
+            let mut row_counts = Vec::new();
+            let mut tile_steps = Vec::new();
+            let mut lit_counts = Vec::with_capacity(end - first);
+            let mut lit_lens = Vec::new();
+            let mut lit_pos = Vec::new();
+            let mut last_first = 0u32;
+            for draft in &drafts[first..end] {
+                let entry_len = draft.table.bases();
+                let mut cursor = 0usize;
+                for &rc in &draft.placement.row_counts {
+                    row_counts.push(rc);
+                    let row = &draft.placement.row_tiles[cursor..cursor + rc as usize];
+                    cursor += rc as usize;
+                    if let Some((&f, rest)) = row.split_first() {
+                        tile_steps.push(zigzag(i64::from(f) - i64::from(last_first)) as u32);
+                        last_first = f;
+                        let mut prev = f;
+                        for &t in rest {
+                            tile_steps.push(t - prev);
+                            prev = t;
+                        }
+                    }
+                }
+                lit_counts.push(draft.placement.literals.len() as u32);
+                let mut prev_end = 0u64;
+                for &(start, len) in &draft.placement.literals {
+                    lit_lens.push(len);
+                    let pos = if start == 0 {
+                        0
+                    } else if start + len == entry_len {
+                        1
+                    } else {
+                        2 + (start - prev_end)
+                    };
+                    lit_pos.push(pos);
+                    prev_end = start + len;
+                }
+            }
+            let ps = &page_slices[p];
+            let mut slice_tiles = Vec::with_capacity(ps.len());
+            let mut slice_groups = Vec::with_capacity(ps.len());
+            let mut slice_offs = Vec::with_capacity(ps.len());
+            let mut slice_lens = Vec::with_capacity(ps.len());
+            let mut prev_t = 0u32;
+            let mut prev_end = 0u64;
+            for &(t, g, rel_off, s_len) in ps {
+                slice_tiles.push(t - prev_t);
+                slice_groups.push(g - g_lo as u32);
+                slice_offs.push(rel_off - prev_end);
+                slice_lens.push(s_len);
+                prev_t = t;
+                prev_end = rel_off + u64::from(s_len);
+            }
+            let page_ser = SlotPageSer {
+                pool_base: page_pools[p],
+                lengths,
+                row_counts,
+                tile_steps,
+                lit_counts,
+                lit_lens,
+                lit_pos,
+                slice_tiles,
+                slice_groups,
+                slice_offs,
+                slice_lens,
+            };
+            let raw = postcard::to_allocvec(&page_ser).map_err(layout_error)?;
+            let mut out = Vec::new();
+            encode_block(&raw, &mut out)?;
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let mut page_sizes = Vec::with_capacity(page_blocks.len());
+    let mut pages_bytes = 0u64;
+    for block in &page_blocks {
+        let len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
+        page_sizes.push(len);
+        pages_bytes += u64::from(len);
+    }
+    stats.slice_bytes += pages_bytes;
+    let model_zstd = if markov_model.is_empty() {
+        Vec::new()
+    } else {
+        zstd_compress(markov_model, 3)?
+    };
+    let entry_count = u32::try_from(drafts.len() + 1).map_err(|_| layout_wrong())?;
+    let header = PackHeader {
+        tile_bases: tile as u32,
+        group,
+        reference,
+        rep_bases,
+        entry_count,
+        lit_total,
+        page_sizes,
+        rep_tiles,
+        rep_slice_bytes,
+        raw_rep_bits,
+        literal_tiles,
+        model_zstd,
+    };
+    let mut encoded = vec![HEAD_SLOTS];
+    postcard::to_io(&header, &mut encoded).map_err(layout_error)?;
+    let mut meta_block = Vec::new();
+    encode_block(&encoded, &mut meta_block)?;
+    let stored = meta_block.len() as u64;
+    let total_bytes = HEADER_BYTES as usize
+        + meta_block.len()
+        + pages_bytes as usize
+        + rel_at as usize
+        + stats.literal_bytes as usize;
+    let mut bytes = Vec::with_capacity(total_bytes);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&stored.to_le_bytes());
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&meta_block);
+    stats.directory_bytes = bytes.len() as u64;
+    for block in &page_blocks {
+        bytes.extend_from_slice(block);
+    }
+    let mut slice_iter = slices.iter().peekable();
+    for (t, block) in rep_blocks.iter().enumerate() {
+        bytes.extend_from_slice(block);
+        while let Some(slice) = slice_iter.next_if(|slice| slice.tile == t) {
+            bytes.extend_from_slice(&slice.stored);
+        }
+    }
+    for block in lit_blocks {
+        bytes.extend_from_slice(block);
+    }
     Ok(EncodedCluster { bytes, stats })
 }
 
@@ -1469,51 +1699,38 @@ impl ClusterSequence {
         let model_bytes = values.bytes()?;
         let mut parsed_models = parse_model_bytes(model_bytes, false)?;
         let mut tables = Vec::new();
-        let mut name_firsts = CompactU32::with_capacity(0);
-        let mut order_firsts = CompactU32::with_capacity(0);
         let mut order_vals = CompactU32::with_capacity(0);
         let mut total_name_chunks = 0u32;
-        let mut lengths = match values.short()? {
-            SHAPES_CONTIGS => {
-                let count = values.count()?;
-                let mut lengths = Lengths::with_capacity(count);
-                name_firsts = CompactU32::with_capacity(count + 1);
-                name_firsts.push(0);
-                order_firsts = CompactU32::with_capacity(count + 1);
-                order_firsts.push(0);
-                let mut total_order = 0u32;
-                for _ in 0..count {
-                    let (table, runs_offset) = (values.bytes()?, values.long()?);
-                    // Directory block already passed CRC-32; skip redundant inner table CRCs.
-                    let table = ContigTable::decode_trusted(table, runs_offset)?;
-                    let order = values.list()?;
-                    if !permutes(&order, table.contig_count()) {
-                        return Err(wrong());
-                    }
-                    let chunks = u32::try_from(table.contig_count().div_ceil(NAME_CHUNK))
-                        .map_err(|_| wrong())?;
-                    total_name_chunks = total_name_chunks.checked_add(chunks).ok_or_else(wrong)?;
-                    name_firsts.push(total_name_chunks);
-                    for v in order {
-                        order_vals.push(v);
-                        total_order = total_order.checked_add(1).ok_or_else(wrong)?;
-                    }
-                    order_firsts.push(total_order);
-                    lengths.push(table.bases());
-                    tables.push(Arc::new(table));
-                }
-                lengths
+        if values.short()? != SHAPES_CONTIGS {
+            return Err(wrong());
+        }
+        let count = values.count()?;
+        let mut lengths = Lengths::with_capacity(count);
+        let mut name_firsts = CompactU32::with_capacity(count + 1);
+        name_firsts.push(0);
+        let mut order_firsts = CompactU32::with_capacity(count + 1);
+        order_firsts.push(0);
+        let mut total_order = 0u32;
+        for _ in 0..count {
+            let (table, runs_offset) = (values.bytes()?, values.long()?);
+            // Directory block already passed CRC-32; skip redundant inner table CRCs.
+            let table = ContigTable::decode_trusted(table, runs_offset)?;
+            let order = values.list()?;
+            if !permutes(&order, table.contig_count()) {
+                return Err(wrong());
             }
-            SHAPES_SLOTS => {
-                let count = values.count()?;
-                let mut lengths = Lengths::with_capacity(count);
-                for _ in 0..count {
-                    lengths.push(values.long()?);
-                }
-                lengths
+            let chunks =
+                u32::try_from(table.contig_count().div_ceil(NAME_CHUNK)).map_err(|_| wrong())?;
+            total_name_chunks = total_name_chunks.checked_add(chunks).ok_or_else(wrong)?;
+            name_firsts.push(total_name_chunks);
+            for v in order {
+                order_vals.push(v);
+                total_order = total_order.checked_add(1).ok_or_else(wrong)?;
             }
-            _ => return Err(wrong()),
-        };
+            order_firsts.push(total_order);
+            lengths.push(table.bases());
+            tables.push(Arc::new(table));
+        }
         let entries = lengths.len();
         if entries == 0 || reference >= u64::from(REPEATED) || reference < lengths.at(0) {
             return Err(wrong());
@@ -1915,7 +2132,27 @@ impl ClusterSequence {
         let _ = self.models()?;
         match &self.dir {
             ClusterDir::Contigs(c) => c.slices.check_required(&c.index, self.group),
-            ClusterDir::Slots(_) => Ok(()),
+            ClusterDir::Slots(s) => {
+                let mut needed = std::collections::HashSet::new();
+                let mut present = std::collections::HashSet::new();
+                for p in 0..s.page_at.len() {
+                    let page = self.slot_page(p)?;
+                    present.extend(page.slices.keys.iter().copied());
+                    for local in 0..page.page_count {
+                        let group = ((page.first_member + local - 1) / self.group) as u32;
+                        for t in page.index.all(local).iter() {
+                            if page.slices.find(t as usize, group as usize).is_none() {
+                                return Err(slices_wrong());
+                            }
+                            needed.insert((t, group));
+                        }
+                    }
+                }
+                if needed != present {
+                    return Err(slices_wrong());
+                }
+                Ok(())
+            }
         }
     }
 
@@ -3104,7 +3341,51 @@ impl ClusterSequence {
                     .map(|block| self.stored_in(block, None));
                 join_ranges(stored.collect())
             }
-            ClusterDir::Slots(_) => Vec::new(),
+            ClusterDir::Slots(s) => {
+                let mut stored = Vec::new();
+                for &(entry, ref range) in requests {
+                    if entry >= self.entry_count || range.is_empty() {
+                        continue;
+                    }
+                    if entry == 0 {
+                        let range = range.start..range.end.min(s.rep_bases);
+                        let whole = s.rep_bases <= WHOLE_BASES
+                            && cache.contains(&(self.id, Block::Whole(0)));
+                        if !range.is_empty() && !whole {
+                            for t in range.start / self.tile..=(range.end - 1) / self.tile {
+                                if !cache.contains(&(self.id, Block::Rep(t as usize))) {
+                                    stored.push(self.rep_at.get(t as usize));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let p = (entry - 1) / SLOT_PAGE;
+                    let Some(page) = self.cached_page(p) else {
+                        if p < s.page_at.len() {
+                            stored.push(s.page_at.get(p));
+                        }
+                        continue;
+                    };
+                    let Ok(bases) = page.slot_len(entry) else {
+                        continue;
+                    };
+                    let range = range.start..range.end.min(bases);
+                    let whole =
+                        bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(entry)));
+                    if !range.is_empty() && !whole {
+                        let local = entry - page.first_member;
+                        for block in
+                            self.blocks_in(&page.index, &page.literals, local, entry, &range)
+                        {
+                            if !cache.contains(&(self.id, block)) {
+                                stored.push(self.stored_in(block, Some(&page)));
+                            }
+                        }
+                    }
+                }
+                join_ranges(stored)
+            }
         }
     }
 
@@ -3934,9 +4215,41 @@ struct Directory {
     lit_pos: Vec<u64>,
 }
 
-/// The postcard variants of `Shapes`.
+/// Compact root header of a `Form::Slots` pack (~1-4 KiB resident); 256-slot pages stay lazy.
+#[derive(Serialize, Deserialize)]
+struct PackHeader {
+    tile_bases: u32,
+    group: u32,
+    reference: u64,
+    rep_bases: u64,
+    entry_count: u32,
+    lit_total: u64,
+    page_sizes: Vec<u32>,
+    rep_tiles: Vec<u32>,
+    rep_slice_bytes: Vec<u32>,
+    raw_rep_bits: Vec<u8>,
+    literal_tiles: Vec<u32>,
+    model_zstd: Vec<u8>,
+}
+
+/// Serialized body of one lazy 256-slot `SlotPage` block.
+#[derive(Serialize, Deserialize)]
+struct SlotPageSer {
+    pool_base: u64,
+    lengths: Vec<u64>,
+    row_counts: Vec<u32>,
+    tile_steps: Vec<u32>,
+    lit_counts: Vec<u32>,
+    lit_lens: Vec<u64>,
+    lit_pos: Vec<u64>,
+    slice_tiles: Vec<u32>,
+    slice_groups: Vec<u32>,
+    slice_offs: Vec<u64>,
+    slice_lens: Vec<u32>,
+}
+
+/// The postcard variant of `Shapes::Contigs`.
 const SHAPES_CONTIGS: u32 = 0;
-const SHAPES_SLOTS: u32 = 1;
 
 /// The postcard values of a directory that are not read yet, taken in the order of its fields.
 struct Values<'a>(&'a [u8]);
