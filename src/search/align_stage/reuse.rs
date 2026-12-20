@@ -987,6 +987,253 @@ impl ExactReuse {
         self.has_regions.store(true, Ordering::Release);
     }
 
+    /// Attempts to lift a stored reference-coordinate leader onto follower window `range` copying
+    /// `span` on the same `(cluster, reverse, stride_phase)` iff `R_L Δ R_F` has 0 query & 0 low
+    /// anchors, `need ⊆ R_F`, and neither cut edge lies within `edge_reach` of any anchor/fragment.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lift_region(
+        &self,
+        span: CopySpan,
+        range: &Range<u64>,
+        contig_len: u64,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        width: u64,
+        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> Option<Arc<Reused>> {
+        if super::window::proofs_disabled()
+            || !self.has_regions.load(Ordering::Acquire)
+            || width == 0
+            || query.table.circular()
+            || query.table.is_periodic()
+        {
+            return None;
+        }
+        let shards = self.regions.get()?;
+        let a = u64::from(config.anchors.a);
+        let stride = u64::from(config.anchors.stride);
+        let len_f = span.end.checked_sub(span.start)?;
+        if len_f != range.end.checked_sub(range.start)? || len_f < a {
+            return None;
+        }
+        let low = query.low.as_ref();
+        if low.is_some() && len_f as usize > config.max_dense_bytes {
+            return None;
+        }
+        let phase = stride_phase(span, a, stride)?;
+        let t_lo = (span.start / width) as usize;
+        let t_hi = ((span.end - 1) / width) as usize;
+        if t_hi - t_lo >= 16 {
+            return None;
+        }
+        let mut cands: Vec<Arc<RegionEntry>> = Vec::new();
+        for tile in t_lo..=t_hi {
+            let key = RegionKey {
+                cluster: span.cluster,
+                tile,
+                reverse: span.reverse,
+                phase,
+            };
+            let hash = hash_of(&key);
+            let shard = read_lock(&shards[shard_of(hash)]);
+            if let Some(list) = shard.get(&key) {
+                for entry in list {
+                    if entry.meta.tile_width == width
+                        && entry.meta.need.start >= span.start
+                        && entry.meta.need.end <= span.end
+                        && entry.meta.occ.start >= span.start
+                        && entry.meta.occ.end <= span.end
+                    {
+                        cands.push(Arc::clone(entry));
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        let reach_guard = super::contig::edge_reach(config).max(a + 1);
+        let cut_left = range.start > 0;
+        let cut_right = range.end < contig_len;
+        let qlen = query.length() as i64;
+        for cand in cands {
+            let (occ_f_lo, occ_f_hi) = if span.reverse {
+                (span.end - cand.meta.occ.end, span.end - cand.meta.occ.start)
+            } else {
+                (
+                    cand.meta.occ.start - span.start,
+                    cand.meta.occ.end - span.start,
+                )
+            };
+            if (cut_left && occ_f_lo < reach_guard) || (cut_right && occ_f_hi + reach_guard > len_f)
+            {
+                continue;
+            }
+            let Some(f_prepared) = cand
+                .prepared_bytes
+                .checked_sub(cand.leader_len as usize)
+                .and_then(|b| b.checked_add(len_f as usize))
+            else {
+                continue;
+            };
+            if f_prepared > config.max_prepared_bytes {
+                continue;
+            }
+            if !self.ref_diff_empty(
+                cand.meta.copy,
+                span,
+                phase,
+                width,
+                query,
+                config,
+                &mut load_tile,
+            ) {
+                continue;
+            }
+            let mut fragments = Vec::with_capacity(cand.fragments.len());
+            for frag in &cand.fragments {
+                let mut copy = frag.clone();
+                let iv = copy.alignment.contig_interval;
+                let (j_lo, j_hi) = if span.reverse {
+                    (span.end - iv.end, span.end - iv.start)
+                } else {
+                    (iv.start - span.start, iv.end - span.start)
+                };
+                copy.alignment.contig_interval = Interval {
+                    start: j_lo,
+                    end: j_hi,
+                };
+                fragments.push(copy);
+            }
+            let reach = if cut_left || cut_right {
+                None
+            } else {
+                let (l0, l1) = (cand.meta.copy.start as i64, cand.meta.copy.end as i64);
+                let (f0, f1) = (span.start as i64, span.end as i64);
+                let shift_fwd = if span.reverse { f1 - l1 } else { l0 - f0 };
+                let shift_rev = if span.reverse { l0 - f0 } else { f1 - l1 };
+                let w_f = len_f as i64;
+                let mut intervals = Vec::with_capacity(cand.meta.bands.len());
+                for band in &cand.meta.bands {
+                    let shift = if band.reverse { shift_rev } else { shift_fwd };
+                    let lo = band.low + shift;
+                    let hi = band.high + shift;
+                    let start = (-hi).clamp(0, qlen) as u64;
+                    let end = (w_f - lo).clamp(0, qlen) as u64;
+                    if start < end {
+                        intervals.push(Interval { start, end });
+                    }
+                }
+                Some(Interval::union(intervals))
+            };
+            let mut prepare_work = cand.prepare_work;
+            prepare_work.bases_read = len_f;
+            self.counts[1].fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::new(Reused {
+                base: 0,
+                prepare_work,
+                reach,
+                prepared_bytes: f_prepared,
+                fragments,
+                charges: cand.charges.clone(),
+                finish_work: cand.finish_work,
+                needed: cand.needed,
+            }));
+        }
+        None
+    }
+
+    /// Verifies via cached `TileAnchors` and tile seams that `R_L Δ R_F` contains zero query
+    /// anchors at `phase` and zero `low` hits.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_diff_empty(
+        &self,
+        leader: CopySpan,
+        follower: CopySpan,
+        phase: u8,
+        width: u64,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> bool {
+        let a = u64::from(config.anchors.a);
+        let stride = u64::from(config.anchors.stride);
+        let low = query.low.as_ref();
+        let low_k = low.map_or(0, |l| u64::from(l.anchors().a));
+        let max_k = a.max(low_k);
+        let (l0, l1) = (leader.start, leader.end);
+        let (f0, f1) = (follower.start, follower.end);
+        if l0.max(f0).saturating_add(max_k) > l1.min(f1) {
+            return false;
+        }
+        let max_ref = l1.max(f1);
+        let left_diff = l0.min(f0)..l0.max(f0);
+        if !left_diff.is_empty()
+            && !self.check_span_empty(
+                leader.cluster,
+                left_diff,
+                Some(phase),
+                low.is_some(),
+                max_k as usize,
+                (width, stride, max_ref),
+                query,
+                load_tile,
+            )
+        {
+            return false;
+        }
+        let right_main = (l1.min(f1) + 1 - a)..(l1.max(f1) + 1 - a);
+        if low.is_some() && low_k == a {
+            if !right_main.is_empty()
+                && !self.check_span_empty(
+                    leader.cluster,
+                    right_main,
+                    Some(phase),
+                    true,
+                    a as usize,
+                    (width, stride, max_ref),
+                    query,
+                    load_tile,
+                )
+            {
+                return false;
+            }
+        } else {
+            if !right_main.is_empty()
+                && !self.check_span_empty(
+                    leader.cluster,
+                    right_main,
+                    Some(phase),
+                    false,
+                    a as usize,
+                    (width, stride, max_ref),
+                    query,
+                    load_tile,
+                )
+            {
+                return false;
+            }
+            if low.is_some() {
+                let right_low = (l1.min(f1) + 1 - low_k)..(l1.max(f1) + 1 - low_k);
+                if !right_low.is_empty()
+                    && !self.check_span_empty(
+                        leader.cluster,
+                        right_low,
+                        None,
+                        true,
+                        low_k as usize,
+                        (width, stride, max_ref),
+                        query,
+                        load_tile,
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Inserts a newly built `TileAnchors` into `self.tiles` within budget, returning its seam.
     fn cache_tile(&self, cluster: u64, tile: usize, anchors: TileAnchors) -> u8 {
         let hash = hash_of(&(cluster, tile));
@@ -1020,6 +1267,122 @@ impl ExactReuse {
         }
     }
 
+    /// Checks that no anchor at `phase` and no `low` hit starts in reference range `starts`,
+    /// including any k-mers straddling tile boundaries.
+    #[allow(clippy::too_many_arguments)]
+    fn check_span_empty(
+        &self,
+        cluster: u64,
+        starts: Range<u64>,
+        phase: Option<u8>,
+        check_low: bool,
+        seam_k: usize,
+        (width, stride, max_ref): (u64, u64, u64),
+        query: &PreparedQuery,
+        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> bool {
+        let low = query.low.as_ref();
+        let mask = stride - 1;
+        let t_first = (starts.start / width) as usize;
+        let t_last = ((starts.end - 1) / width) as usize;
+        for tile in t_first..=t_last {
+            let tile_start = tile as u64 * width;
+            let loc_lo = (starts.start.max(tile_start) - tile_start) as usize;
+            let loc_hi = (starts.end.min(tile_start + width) - tile_start) as usize;
+            let local_phase =
+                phase.map(|p| ((u64::from(p) + stride - (tile_start & mask)) & mask) as u8);
+            let hash = hash_of(&(cluster, tile));
+            let probed = self.tiles.get().and_then(|shards| {
+                let table = read_lock(&shards[shard_of(hash)]);
+                let entry = table.find(hash, |e| e.cluster == cluster && e.tile == tile)?;
+                let ok = entry.anchors.matches_query(&query.table, low)
+                    && loc_hi <= entry.anchors.len()
+                    && entry
+                        .anchors
+                        .range_empty(loc_lo..loc_hi, local_phase, check_low);
+                Some((
+                    ok,
+                    entry.anchors.len(),
+                    entry.anchors.edges(),
+                    entry.right_seam.load(Ordering::Acquire),
+                ))
+            });
+            let (tile_len, edges, seam_state) = match probed {
+                Some((false, _, _, _)) => return false,
+                Some((true, len, edges, seam)) => (len, edges, seam),
+                None => {
+                    let Some((loaded_cluster, _, tile_bases, packed)) = load_tile(tile) else {
+                        return false;
+                    };
+                    debug_assert_eq!(loaded_cluster, cluster);
+                    let Some(anchors) = TileAnchors::build(&query.table, low, &packed, tile_bases)
+                    else {
+                        return false;
+                    };
+                    let ok = anchors.matches_query(&query.table, low)
+                        && loc_hi <= anchors.len()
+                        && anchors.range_empty(loc_lo..loc_hi, local_phase, check_low);
+                    let (tile_len, edges) = (anchors.len(), anchors.edges());
+                    let seam = self.cache_tile(cluster, tile, anchors);
+                    if !ok {
+                        return false;
+                    }
+                    (tile_len, edges, seam)
+                }
+            };
+            if loc_hi > tile_len.saturating_sub(seam_k.saturating_sub(1)) {
+                match seam_state {
+                    SEAM_EMPTY => {}
+                    SEAM_HIT => return false,
+                    _ => {
+                        let next_tile = tile + 1;
+                        let next_hash = hash_of(&(cluster, next_tile));
+                        let cached_next = self.tiles.get().and_then(|shards| {
+                            let table = read_lock(&shards[shard_of(next_hash)]);
+                            let e = table
+                                .find(next_hash, |e| e.cluster == cluster && e.tile == next_tile)?;
+                            Some(e.anchors.edges())
+                        });
+                        let next_edges = match cached_next {
+                            Some(edges) => edges,
+                            None => {
+                                let Some((loaded_cluster, _, next_bases, packed)) =
+                                    load_tile(next_tile)
+                                else {
+                                    return false;
+                                };
+                                debug_assert_eq!(loaded_cluster, cluster);
+                                let Some(anchors) =
+                                    TileAnchors::build(&query.table, low, &packed, next_bases)
+                                else {
+                                    return false;
+                                };
+                                let edges = anchors.edges();
+                                self.cache_tile(cluster, next_tile, anchors);
+                                edges
+                            }
+                        };
+                        let require_right = (next_tile as u64 + 1) * width < max_ref;
+                        let ok = TileAnchors::seam_empty(
+                            &query.table,
+                            low,
+                            edges,
+                            next_edges,
+                            require_right,
+                        );
+                        let state = if ok { SEAM_EMPTY } else { SEAM_HIT };
+                        if require_right || next_edges.full_edge() || !ok {
+                            self.store_seam(cluster, tile, state);
+                        }
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 
     /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
     /// empty via the cached `TileAnchors` index, gating `load` until `TILE_HOT_THRESHOLD` misses.
