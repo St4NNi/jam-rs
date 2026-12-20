@@ -127,8 +127,8 @@ impl Default for DeltaOptions {
     fn default() -> Self {
         Self {
             tile_bases: 32_768,
-            group: 16,
-            slice_cap: 24 << 10,
+            group: 64,
+            slice_cap: 64 << 10,
             min_novel: 256,
             repeat_rescue: false,
         }
@@ -908,11 +908,24 @@ fn slice_drafts(
     }
     cells.sort_unstable();
     let runs: Vec<_> = cells.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+    let starts: Vec<Vec<u64>> = if slot_pack {
+        Vec::new()
+    } else {
+        (drafts.par_iter())
+            .map(|draft| {
+                let mut out = Vec::with_capacity(draft.table.contig_count());
+                for block in 0..draft.table.contig_count().div_ceil(CONTIG_BLOCK) {
+                    draft.table.block_contigs(block, |_, r| out.push(r.start))?;
+                }
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?
+    };
     let view: &[Draft] = drafts;
     let capped = (runs.par_iter())
         .map(|run| {
             let pieces: Vec<(usize, usize)> = run.iter().map(|cell| (cell.2, cell.3)).collect();
-            cap_slice(&pieces, view, tile, options.slice_cap, slot_pack)
+            cap_slice(&pieces, view, &starts, tile, options.slice_cap)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut slices = Vec::with_capacity(capped.len());
@@ -5128,9 +5141,9 @@ const TAG_INLINE: u64 = 1;
 
 impl Slice {
     /// The stored form before the block codec: the piece count, then per piece the steps of
-    /// its member and contig (omitted for slot packs), its offset, length, reference start step,
-    /// reference length less length and a tag of flags and script.
-    fn encode(&self, slot_pack: bool) -> Vec<u8> {
+    /// its member, its entry offset, length, reference start step, reference length less length
+    /// and a tag of flags and script.
+    fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 * self.pieces.len());
         put(&mut out, self.pieces.len() as u64);
         let mut stored = vec![0u64; self.scripts.len()];
@@ -5140,17 +5153,7 @@ impl Slice {
                 &mut out,
                 zigzag(i64::from(piece.member) - i64::from(last.member)),
             );
-            if !slot_pack {
-                if piece.member == last.member {
-                    put(
-                        &mut out,
-                        zigzag(i64::from(piece.contig) - i64::from(last.contig)),
-                    );
-                } else {
-                    put(&mut out, u64::from(piece.contig));
-                }
-            }
-            let same = (piece.member, piece.contig) == (last.member, last.contig);
+            let same = piece.member == last.member;
             let end = last.offset + u64::from(last.length);
             match same {
                 true => put(&mut out, zigzag(piece.offset as i64 - end as i64)),
@@ -5352,9 +5355,9 @@ fn step_ops(steps: &[Step]) -> StepIter<'_> {
 
 /// Reads the stored form of `Slice::encode`, all of its bytes, into its pieces and flat parts.
 #[cfg(test)]
-fn parse_slice(bytes: &[u8], slot_pack: bool) -> Result<Parsed, IndexError> {
+fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
     let mut pieces = Vec::new();
-    let mut parsed = read_slice(bytes, slot_pack, |piece, _| {
+    let mut parsed = read_slice(bytes, |piece, _| {
         pieces.push(piece.clone());
         Ok(())
     })?;
@@ -5367,7 +5370,6 @@ fn parse_slice(bytes: &[u8], slot_pack: bool) -> Result<Parsed, IndexError> {
 /// buffer each.
 fn read_slice(
     bytes: &[u8],
-    slot_pack: bool,
     mut take: impl FnMut(&Piece, usize) -> Result<(), IndexError>,
 ) -> Result<Parsed, IndexError> {
     let wrong = layout_wrong;
@@ -5380,16 +5382,7 @@ fn read_slice(
         let member = member
             .and_then(|m| u32::try_from(m).ok())
             .ok_or_else(wrong)?;
-        let contig = if slot_pack {
-            0
-        } else if member == last.member {
-            add_zigzag(u64::from(last.contig), values.long()?)
-                .and_then(|c| u32::try_from(c).ok())
-                .ok_or_else(wrong)?
-        } else {
-            values.short()?
-        };
-        let offset = match (member, contig) == (last.member, last.contig) {
+        let offset = match member == last.member {
             true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
             false => Some(values.long()?),
         };
@@ -5410,7 +5403,7 @@ fn read_slice(
         let short = |value: Option<u64>| value.and_then(|v| u32::try_from(v).ok());
         last = Piece {
             member,
-            contig,
+            contig: 0,
             offset: offset.ok_or_else(wrong)?,
             length,
             rep_start: short(rep_start).ok_or_else(wrong)?,
@@ -5512,21 +5505,17 @@ impl SliceIndex {
         }
         let tile_bases = cluster.tile_bases(t);
         let mut pieces: Vec<Placed> = Vec::new();
-        let mut spans = BlockSpans::default();
         let place = |piece: &Piece, count: usize| {
             let member = piece.member as usize;
             if member == 0 || member >= cluster.entry_count || (member - 1) / cluster.group != group
             {
                 return Err(layout_wrong());
             }
-            let contig = spans.of(cluster, page, member, piece.contig as usize)?;
-            let start = contig
-                .start
-                .checked_add(piece.offset)
-                .ok_or_else(layout_wrong)?;
+            let member_bases = cluster.slot_bases(member, page)?;
+            let start = piece.offset;
             let end = start.checked_add(u64::from(piece.length));
             let rep_end = u64::from(piece.rep_start) + u64::from(piece.rep_length);
-            if end.is_none_or(|end| end > contig.end)
+            if end.is_none_or(|end| end > member_bases)
                 || rep_end > tile_bases
                 || piece.length == 0
                 || piece.flags & !FLAGS != 0
@@ -5547,11 +5536,7 @@ impl SliceIndex {
             });
             Ok(())
         };
-        let slice = read_slice(
-            &decode_block(stored, BLOCK_LIMIT)?,
-            cluster.slot_pack(),
-            place,
-        )?;
+        let slice = read_slice(&decode_block(stored, BLOCK_LIMIT)?, place)?;
         // Each script must rebuild the length of every piece that names it.
         let sums = script_sums(&slice.steps, &slice.ends);
         let rebuilt = |piece: &Placed| {
@@ -5649,54 +5634,6 @@ fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
         from = end as usize;
     }
     sums
-}
-
-/// Multi-slot cache of decoded 256-contig prefix starts during one `SliceIndex::decode`,
-/// eliminating 1-slot thrashing across interleaved group members.
-#[derive(Default)]
-struct BlockSpans {
-    blocks: FastMap<(usize, usize), Box<[u64]>>,
-}
-
-impl BlockSpans {
-    /// Entry coordinates of a contig of a member; a slot has one contig validated from `page`.
-    fn of(
-        &mut self,
-        cluster: &ClusterSequence,
-        page: Option<&SlotPage>,
-        member: usize,
-        contig: usize,
-    ) -> Result<Range<u64>, IndexError> {
-        let ClusterDir::Contigs(c) = &cluster.dir else {
-            if contig != 0 {
-                return Err(layout_wrong());
-            }
-            let len = page.ok_or_else(layout_wrong)?.member_len(member)?;
-            return Ok(0..len);
-        };
-        let Some(table) = c.tables.get(member) else {
-            return match contig == 0 {
-                true => Ok(0..c.lengths.at(member)),
-                false => Err(layout_wrong()),
-            };
-        };
-        if contig >= table.contig_count() {
-            return table.contig_range(contig);
-        }
-        if table.contig_count() == 1 {
-            return Ok(0..table.bases());
-        }
-        let block = contig / CONTIG_BLOCK;
-        let offset = contig % CONTIG_BLOCK;
-        let key = (member, block);
-        if let Some(starts) = self.blocks.get(&key) {
-            return Ok(starts[offset]..starts[offset + 1]);
-        }
-        let starts: Box<[u64]> = table.with_block(block, |s| Box::from(s))?;
-        let span = starts[offset]..starts[offset + 1];
-        self.blocks.insert(key, starts);
-        Ok(span)
-    }
 }
 
 /// Appends member bases `window` (piece coordinates) of a checked piece as ASCII, from the packed
@@ -7589,9 +7526,9 @@ struct Capped {
 fn cap_slice(
     pieces: &[(usize, usize)],
     drafts: &[Draft],
+    starts: &[Vec<u64>],
     tile: u64,
     cap: u32,
-    slot_pack: bool,
 ) -> Result<Capped, IndexError> {
     let encode_kept = |kept: &[(usize, usize)]| -> Result<Vec<u8>, IndexError> {
         if kept.is_empty() {
@@ -7602,6 +7539,10 @@ fn cap_slice(
         for &(index, at) in kept {
             let piece = &drafts[index].pieces[at];
             let mut record = piece.record.clone();
+            if let Some(member_starts) = starts.get(index) {
+                record.offset += member_starts[record.contig as usize];
+            }
+            record.contig = 0;
             record.rep_start = (u64::from(record.rep_start) % tile) as u32;
             record.script = match piece.script.is_empty() {
                 true => 0,
@@ -7612,7 +7553,7 @@ fn cap_slice(
             };
             slice.pieces.push(record);
         }
-        let encoded = slice.encode(slot_pack);
+        let encoded = slice.encode();
         let mut stored = Vec::new();
         encode_block(&encoded, &mut stored)?;
         Ok(stored)

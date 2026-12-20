@@ -957,9 +957,9 @@ fn structure_damage_refused() {
         BLOCK_LIMIT,
     )
     .unwrap();
-    let slice = Slice::decode(&raw, cluster.slot_pack()).unwrap();
+    let slice = Slice::decode(&raw).unwrap();
     assert!(
-        slice.encode(cluster.slot_pack()) == *raw,
+        slice.encode() == *raw,
         "a slice stores the bytes it read"
     );
     let restored = |encoded: &[u8]| {
@@ -973,7 +973,7 @@ fn structure_damage_refused() {
             pieces: slice.pieces.clone(),
         };
         edit(&mut changed);
-        let mut encoded = changed.encode(cluster.slot_pack());
+        let mut encoded = changed.encode();
         encoded.extend_from_slice(extra);
         restored(&encoded)
     };
@@ -981,13 +981,13 @@ fn structure_damage_refused() {
     assert!(!decodes(&|_| {}, &[0]));
     assert!(!restored(&raw[..raw.len() - 1]), "a cut slice is refused");
     assert!(!decodes(&|s| s.pieces[0].length += 50_000, &[]));
-    assert!(!decodes(&|s| s.pieces[0].member += 16, &[]));
+    assert!(!decodes(&|s| s.pieces[0].member += cluster.group as u32, &[]));
     // A piece that names a script no piece before it stored.
     let mut ahead = Vec::new();
-    for value in [1, 2, 0, 0, 100, 0, 0, (TAG_INLINE + 2) << TAG_SHIFT] {
+    for value in [1, 2, 0, 100, 0, 0, (TAG_INLINE + 2) << TAG_SHIFT] {
         put(&mut ahead, value);
     }
-    assert!(Slice::decode(&ahead, false).is_err());
+    assert!(Slice::decode(&ahead).is_err());
     let first = slice.pieces[0].clone();
     assert!(!decodes(&|s| s.pieces.push(first.clone()), &[]));
     let empty = Piece {
@@ -2049,7 +2049,7 @@ impl Anatomy {
         for (t, range) in slice_ranges {
             let block = &bytes[range.start as usize..range.end as usize];
             let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
-            let slice = Slice::decode(&decoded, cluster.slot_pack()).unwrap();
+            let slice = Slice::decode(&decoded).unwrap();
             let mut scripts = Vec::new();
             for script in &slice.scripts {
                 put_script(&mut scripts, script);
@@ -2515,8 +2515,8 @@ fn pack_reads() {
 
 impl Slice {
     /// The slice that `parse_slice` reads, its scripts as edits again.
-    fn decode(bytes: &[u8], slot_pack: bool) -> Result<Self, IndexError> {
-        let parsed = parse_slice(bytes, slot_pack)?;
+    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+        let parsed = parse_slice(bytes)?;
         let edit = |op: StepOp| match op {
             StepOp::Snp { skip, xor } => Edit::Snp { skip, xor },
             StepOp::Del { skip, length } => Edit::Del { skip, length },
@@ -2683,7 +2683,7 @@ fn script_sums_rebuild() {
             script: 1,
         }],
     };
-    let decoded = Slice::decode(&slice.encode(true), true).unwrap();
+    let decoded = Slice::decode(&slice.encode()).unwrap();
     assert_eq!(decoded.scripts, vec![wide]);
 }
 
