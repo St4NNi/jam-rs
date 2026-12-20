@@ -7,6 +7,7 @@ use super::anchors::{
     occurrence_counts, packed_count, packed_low_free,
 };
 use super::{AlignmentError, Budgeted, Strand};
+use jamhash::jamhash_u64;
 use std::ops::Range;
 
 /// Colinear anchors of one strand, in increasing oriented contig position.
@@ -420,13 +421,32 @@ fn scan_tile_main(table: &QueryTable, packed: &[u8], len: usize, k: usize) -> Ve
     }
     if byte_idx < full {
         for &byte in &packed[byte_idx..full] {
-            for shift in [0u8, 2, 4, 6] {
-                let code = u64::from((byte >> shift) & 3);
-                kmer = ((kmer << 2) | code) & mask;
-                seen += 1;
-                let mult = table.multiplicity(kmer);
-                if mult > 0 {
-                    hits.push(((seen - k) as u32, mult as u32));
+            let k0 = ((kmer << 2) | u64::from(byte & 3)) & mask;
+            let k1 = ((k0 << 2) | u64::from((byte >> 2) & 3)) & mask;
+            let k2 = ((k1 << 2) | u64::from((byte >> 4) & 3)) & mask;
+            let k3 = ((k2 << 2) | u64::from((byte >> 6) & 3)) & mask;
+            kmer = k3;
+            let base_pos = (seen + 1 - k) as u32;
+            seen += 4;
+            let h0 = jamhash_u64(k0);
+            let h1 = jamhash_u64(k1);
+            let h2 = jamhash_u64(k2);
+            let h3 = jamhash_u64(k3);
+            if table.filter_may_hold(h0)
+                | table.filter_may_hold(h1)
+                | table.filter_may_hold(h2)
+                | table.filter_may_hold(h3)
+            {
+                for (off, (word, hash)) in [(k0, h0), (k1, h1), (k2, h2), (k3, h3)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if table.filter_may_hold(hash) {
+                        let mult = table.multiplicity_slow(word, hash);
+                        if mult > 0 {
+                            hits.push((base_pos + off as u32, mult as u32));
+                        }
+                    }
                 }
             }
         }
@@ -447,14 +467,11 @@ fn scan_tile_main(table: &QueryTable, packed: &[u8], len: usize, k: usize) -> Ve
 }
 
 #[inline(always)]
-fn tile_low_hit(low: &QueryTable, counts: u32, kmer: u64, k: usize) -> bool {
-    let held = || low.has_kmer(kmer) || low.has_kmer(crate::seeds::reverse_code(kmer, k));
+fn tile_low_hit(low: &QueryTable, counts: u32, kmer: u64) -> bool {
     match low.below.as_ref() {
         // Check both strand count orders to stay sound across 1-ULP entropy boundary rounding.
-        Some(limit) => {
-            (limit.below_limit(counts) || limit.below_limit(counts.swap_bytes())) && held()
-        }
-        None => held(),
+        Some(limit) => limit.below_either(counts) && low.has_kmer(kmer),
+        None => low.has_kmer(kmer),
     }
 }
 
@@ -499,7 +516,7 @@ fn scan_tile_both(
             if mult > 0 {
                 hits.push((pos, mult as u32));
             }
-            if tile_low_hit(low, counts, kmer, k) {
+            if tile_low_hit(low, counts, kmer) {
                 low_hits.push(pos);
             }
         }
@@ -518,12 +535,26 @@ fn scan_tile_low(low: &QueryTable, packed: &[u8], len: usize, k: usize) -> Vec<u
         counts = counts.wrapping_add(BASE_STEP[((code << 2) | (kmer >> shift)) as usize]);
         kmer = ((kmer << 2) | code) & mask;
         seen += 1;
-        if seen >= k && tile_low_hit(low, counts, kmer, k) {
+        if seen >= k && tile_low_hit(low, counts, kmer) {
             low_hits.push((seen - k) as u32);
         }
     });
     low_hits
 }
+
+/// Base count increment per ASCII byte (A/a lane 0, C/c lane 1, G/g lane 2, T/t lane 3).
+const BASE_LANE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    table[b'A' as usize] = 1;
+    table[b'a' as usize] = 1;
+    table[b'C' as usize] = 1 << 8;
+    table[b'c' as usize] = 1 << 8;
+    table[b'G' as usize] = 1 << 16;
+    table[b'g' as usize] = 1 << 16;
+    table[b'T' as usize] = 1 << 24;
+    table[b't' as usize] = 1 << 24;
+    table
+};
 
 /// The anchors of an ASCII `window` that provably gives no chain in `chains_with_anchors` and no
 /// dense walk of `table` or `low`; `None` when not proven.
@@ -546,133 +577,252 @@ pub(crate) fn ascii_empty(
     let stride = usize::from(table.anchors().stride);
     let mask = (1u64 << (2 * a)) - 1;
     let mut count = 0usize;
+    let first_bad = crate::seeds::find_non_acgt(window);
+    if first_bad == window.len() {
+        ascii_main_run(
+            table,
+            window,
+            0,
+            window.len(),
+            a,
+            stride,
+            mask,
+            max_examined,
+            &mut count,
+        )?;
+        return low
+            .is_none_or(|low| ascii_low_run(low, window))
+            .then_some(count);
+    }
     let mut run_start = 0usize;
-    while run_start < window.len() {
-        let rel_end = crate::seeds::find_non_acgt(&window[run_start..]);
-        let run_end = run_start + rel_end;
-        if rel_end >= a {
-            let first = (run_start + stride - 1) & !(stride - 1);
-            let last = run_end - a;
-            if first <= last {
-                let mut kmer = 0u64;
-                for &base in &window[first..first + a] {
-                    kmer = (kmer << 2) | clean_base_code(base);
-                }
-                let more = table.multiplicity(kmer);
-                if more > 0 {
-                    count = count.saturating_add(more);
-                    if !empty_fits(table, max_examined, count) {
-                        return None;
-                    }
-                }
-                let mut pos = first;
-                if stride == 4 {
-                    let tail = &window[first + a..last + a];
-                    let (pairs, rest) = tail.as_chunks::<8>();
-                    for &pair in pairs {
-                        let shifted = (u64::from_le_bytes(pair) >> 1) & 0x0303_0303_0303_0303;
-                        let codes = shifted ^ ((shifted >> 1) & 0x0101_0101_0101_0101);
-                        let packed = codes.wrapping_mul(0x4010_0401);
-                        kmer = ((kmer << 8) | ((packed >> 24) & 255)) & mask;
-                        let m0 = table.multiplicity(kmer);
-                        if m0 > 0 {
-                            count = count.saturating_add(m0);
-                            if !empty_fits(table, max_examined, count) {
-                                return None;
-                            }
-                        }
-                        kmer = ((kmer << 8) | (packed >> 56)) & mask;
-                        let m1 = table.multiplicity(kmer);
-                        if m1 > 0 {
-                            count = count.saturating_add(m1);
-                            if !empty_fits(table, max_examined, count) {
-                                return None;
-                            }
-                        }
-                    }
-                    if let Some(&chunk) = rest.first_chunk::<4>() {
-                        let shifted = (u32::from_le_bytes(chunk) >> 1) & 0x0303_0303;
-                        let codes = shifted ^ ((shifted >> 1) & 0x0101_0101);
-                        let packed = u64::from(codes.wrapping_mul(0x4010_0401) >> 24);
-                        kmer = ((kmer << 8) | packed) & mask;
-                        let more = table.multiplicity(kmer);
-                        if more > 0 {
-                            count = count.saturating_add(more);
-                            if !empty_fits(table, max_examined, count) {
-                                return None;
-                            }
-                        }
-                    }
-                } else if stride < a {
-                    while pos + stride <= last {
-                        for &base in &window[pos + a..pos + a + stride] {
-                            kmer = (kmer << 2) | clean_base_code(base);
-                        }
-                        kmer &= mask;
-                        pos += stride;
-                        let more = table.multiplicity(kmer);
-                        if more > 0 {
-                            count = count.saturating_add(more);
-                            if !empty_fits(table, max_examined, count) {
-                                return None;
-                            }
-                        }
-                    }
-                } else {
-                    pos += stride;
-                    while pos <= last {
-                        kmer = 0;
-                        for &base in &window[pos..pos + a] {
-                            kmer = (kmer << 2) | clean_base_code(base);
-                        }
-                        let more = table.multiplicity(kmer);
-                        if more > 0 {
-                            count = count.saturating_add(more);
-                            if !empty_fits(table, max_examined, count) {
-                                return None;
-                            }
-                        }
-                        pos += stride;
-                    }
-                }
-            }
+    let mut run_end = first_bad;
+    loop {
+        if run_end - run_start >= a {
+            ascii_main_run(
+                table,
+                window,
+                run_start,
+                run_end,
+                a,
+                stride,
+                mask,
+                max_examined,
+                &mut count,
+            )?;
+        }
+        if let Some(low) = low
+            && !ascii_low_run(low, &window[run_start..run_end])
+        {
+            return None;
         }
         run_start = run_end + 1;
+        if run_start >= window.len() {
+            break;
+        }
+        run_end = run_start + crate::seeds::find_non_acgt(&window[run_start..]);
     }
-    low.is_none_or(|low| ascii_low_free(low, window))
-        .then_some(count)
+    Some(count)
 }
 
-/// Whether no valid k-mer of ASCII `window` can start a dense walk in `low`.
-fn ascii_low_free(low: &QueryTable, window: &[u8]) -> bool {
-    let a = usize::from(low.anchors().a);
-    if window.len() < a {
-        return true;
+#[allow(clippy::too_many_arguments)]
+fn ascii_main_run(
+    table: &QueryTable,
+    window: &[u8],
+    run_start: usize,
+    run_end: usize,
+    a: usize,
+    stride: usize,
+    mask: u64,
+    max_examined: u64,
+    count: &mut usize,
+) -> Option<()> {
+    if run_end - run_start < a {
+        return Some(());
     }
-    let (mask, shift) = ((1u64 << (2 * a)) - 1, 2 * (a - 1));
-    let held = |kmer: u64| low.has_kmer(kmer) || low.has_kmer(crate::seeds::reverse_code(kmer, a));
-    let mut run_start = 0usize;
-    while run_start < window.len() {
-        let rel_end = crate::seeds::find_non_acgt(&window[run_start..]);
-        let run_end = run_start + rel_end;
-        if rel_end >= a {
-            let (mut kmer, mut counts) = (0u64, a as u32);
-            for (idx, &base) in window[run_start..run_end].iter().enumerate() {
-                let code = clean_base_code(base);
-                counts = counts.wrapping_add(BASE_STEP[((code << 2) | (kmer >> shift)) as usize]);
-                kmer = ((kmer << 2) | code) & mask;
-                if idx + 1 >= a {
-                    let hit = match low.below.as_ref() {
-                        Some(limit) => limit.below_limit(counts) && held(kmer),
-                        None => held(kmer),
-                    };
-                    if hit {
-                        return false;
+    let first = (run_start + stride - 1) & !(stride - 1);
+    let last = run_end - a;
+    if first > last {
+        return Some(());
+    }
+    let mut kmer = 0u64;
+    for &base in &window[first..first + a] {
+        kmer = (kmer << 2) | clean_base_code(base);
+    }
+    let more = table.multiplicity(kmer);
+    if more > 0 {
+        *count = count.saturating_add(more);
+        if !empty_fits(table, max_examined, *count) {
+            return None;
+        }
+    }
+    let mut pos = first;
+    if stride == 4 {
+        let tail = &window[first + a..last + a];
+        let (quads, rem) = tail.as_chunks::<16>();
+        for quad in quads {
+            let w0 = u64::from_le_bytes(quad[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(quad[8..16].try_into().unwrap());
+            let s0 = (w0 >> 1) & 0x0303_0303_0303_0303;
+            let c0 = s0 ^ ((s0 >> 1) & 0x0101_0101_0101_0101);
+            let p0 = c0.wrapping_mul(0x4010_0401);
+            let s1 = (w1 >> 1) & 0x0303_0303_0303_0303;
+            let c1 = s1 ^ ((s1 >> 1) & 0x0101_0101_0101_0101);
+            let p1 = c1.wrapping_mul(0x4010_0401);
+            let k0 = ((kmer << 8) | ((p0 >> 24) & 255)) & mask;
+            let k1 = ((k0 << 8) | (p0 >> 56)) & mask;
+            let k2 = ((k1 << 8) | ((p1 >> 24) & 255)) & mask;
+            let k3 = ((k2 << 8) | (p1 >> 56)) & mask;
+            kmer = k3;
+            let h0 = jamhash_u64(k0);
+            let h1 = jamhash_u64(k1);
+            let h2 = jamhash_u64(k2);
+            let h3 = jamhash_u64(k3);
+            if table.filter_may_hold(h0)
+                | table.filter_may_hold(h1)
+                | table.filter_may_hold(h2)
+                | table.filter_may_hold(h3)
+            {
+                for (word, hash) in [(k0, h0), (k1, h1), (k2, h2), (k3, h3)] {
+                    if table.filter_may_hold(hash) {
+                        let more = table.multiplicity_slow(word, hash);
+                        if more > 0 {
+                            *count = count.saturating_add(more);
+                            if !empty_fits(table, max_examined, *count) {
+                                return None;
+                            }
+                        }
                     }
                 }
             }
         }
-        run_start = run_end + 1;
+        for &chunk in rem.as_chunks::<4>().0 {
+            let shifted = (u32::from_le_bytes(chunk) >> 1) & 0x0303_0303;
+            let codes = shifted ^ ((shifted >> 1) & 0x0101_0101);
+            let packed = u64::from(codes.wrapping_mul(0x4010_0401) >> 24);
+            kmer = ((kmer << 8) | packed) & mask;
+            let more = table.multiplicity(kmer);
+            if more > 0 {
+                *count = count.saturating_add(more);
+                if !empty_fits(table, max_examined, *count) {
+                    return None;
+                }
+            }
+        }
+    } else if stride < a {
+        while pos + stride <= last {
+            for &base in &window[pos + a..pos + a + stride] {
+                kmer = (kmer << 2) | clean_base_code(base);
+            }
+            kmer &= mask;
+            pos += stride;
+            let more = table.multiplicity(kmer);
+            if more > 0 {
+                *count = count.saturating_add(more);
+                if !empty_fits(table, max_examined, *count) {
+                    return None;
+                }
+            }
+        }
+    } else {
+        pos += stride;
+        while pos <= last {
+            kmer = 0;
+            for &base in &window[pos..pos + a] {
+                kmer = (kmer << 2) | clean_base_code(base);
+            }
+            let more = table.multiplicity(kmer);
+            if more > 0 {
+                *count = count.saturating_add(more);
+                if !empty_fits(table, max_examined, *count) {
+                    return None;
+                }
+            }
+            pos += stride;
+        }
+    }
+    Some(())
+}
+
+#[cold]
+#[inline(never)]
+fn low_has_ascii(low: &QueryTable, slice: &[u8]) -> bool {
+    let mut kmer = 0u64;
+    for &base in slice {
+        kmer = (kmer << 2) | clean_base_code(base);
+    }
+    low.has_kmer(kmer)
+}
+
+/// Whether no valid k-mer of clean ASCII `run` can start a dense walk in `low`.
+fn ascii_low_run(low: &QueryTable, run: &[u8]) -> bool {
+    let a = usize::from(low.anchors().a);
+    if run.len() < a {
+        return true;
+    }
+    let Some(limit) = low.below.as_ref() else {
+        let mask = (1u64 << (2 * a)) - 1;
+        let mut kmer = 0u64;
+        for &base in &run[..a] {
+            kmer = (kmer << 2) | clean_base_code(base);
+        }
+        if low.has_kmer(kmer) {
+            return false;
+        }
+        for &base in &run[a..] {
+            kmer = ((kmer << 2) | clean_base_code(base)) & mask;
+            if low.has_kmer(kmer) {
+                return false;
+            }
+        }
+        return true;
+    };
+    let mut counts = 0u32;
+    for &base in &run[..a] {
+        counts = counts.wrapping_add(BASE_LANE[usize::from(base)]);
+    }
+    if limit.below_limit(counts) && low_has_ascii(low, &run[..a]) {
+        return false;
+    }
+    let bias = limit.bias();
+    let steps = run.len() - a;
+    let mut pos = 0usize;
+    while pos + 4 <= steps {
+        let c0 = counts
+            .wrapping_add(BASE_LANE[usize::from(run[pos + a])])
+            .wrapping_sub(BASE_LANE[usize::from(run[pos])]);
+        let c1 = c0
+            .wrapping_add(BASE_LANE[usize::from(run[pos + a + 1])])
+            .wrapping_sub(BASE_LANE[usize::from(run[pos + 1])]);
+        let c2 = c1
+            .wrapping_add(BASE_LANE[usize::from(run[pos + a + 2])])
+            .wrapping_sub(BASE_LANE[usize::from(run[pos + 2])]);
+        let c3 = c2
+            .wrapping_add(BASE_LANE[usize::from(run[pos + a + 3])])
+            .wrapping_sub(BASE_LANE[usize::from(run[pos + 3])]);
+        counts = c3;
+        if (c0.wrapping_add(bias)
+            | c1.wrapping_add(bias)
+            | c2.wrapping_add(bias)
+            | c3.wrapping_add(bias))
+            & 0x8080_8080
+            != 0
+        {
+            for (off, c) in [(1, c0), (2, c1), (3, c2), (4, c3)] {
+                if limit.below_limit(c) && low_has_ascii(low, &run[pos + off..pos + off + a]) {
+                    return false;
+                }
+            }
+        }
+        pos += 4;
+    }
+    while pos < steps {
+        counts = counts
+            .wrapping_add(BASE_LANE[usize::from(run[pos + a])])
+            .wrapping_sub(BASE_LANE[usize::from(run[pos])]);
+        pos += 1;
+        if limit.below_limit(counts) && low_has_ascii(low, &run[pos..pos + a]) {
+            return false;
+        }
     }
     true
 }

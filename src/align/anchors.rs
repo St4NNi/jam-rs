@@ -236,8 +236,9 @@ impl QueryTable {
             .collect()
     }
 
+    #[inline(always)]
     pub(crate) fn has_kmer(&self, key: u64) -> bool {
-        self.entries(key).len() > 0
+        self.multiplicity(key) > 0
     }
 
     /// The first occurrence is forward if this orientation passed the entropy test.
@@ -286,9 +287,10 @@ impl QueryTable {
 
     /// Whether the Bloom-like bit filter accepts `hash`.
     #[inline(always)]
-    fn filter_may_hold(&self, hash: u64) -> bool {
-        let bit = filter_bit(hash, self.filter.len());
-        self.filter[bit / 64] & (1 << (bit % 64)) != 0
+    pub(super) fn filter_may_hold(&self, hash: u64) -> bool {
+        let words = self.filter.len();
+        let bit = filter_bit(hash, words);
+        self.filter[(bit >> 6) & (words - 1)] & (1 << (bit & 63)) != 0
     }
 
     /// The slot key of `key`, the smaller of it and its reverse complement, and whether `key`
@@ -356,9 +358,22 @@ impl QueryTable {
         self
     }
 
+    /// Slot probe after `filter_may_hold` succeeds, kept out of line to keep hot loops compact.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn multiplicity_slow(&self, key: u64, hash: u64) -> usize {
+        let (slot_key, flip, slot_hash) = self.slot_hash(key, hash);
+        self.slot_entries(slot_key, flip, slot_hash).len()
+    }
+
     /// Occurrences of `key` on both strands.
+    #[inline(always)]
     pub(super) fn multiplicity(&self, key: u64) -> usize {
-        self.entries(key).len()
+        let hash = jamhash_u64(key);
+        if !self.filter_may_hold(hash) {
+            return 0;
+        }
+        self.multiplicity_slow(key, hash)
     }
 
     /// Forward query positions of `key` that do not follow a base of code `left`, when `key` has
@@ -869,8 +884,7 @@ pub(super) fn packed_count(
             if !table.filter_may_hold(hash) {
                 continue;
             }
-            let (key, flip, hash) = table.slot_hash(word, hash);
-            let more = table.slot_entries(key, flip, hash).len();
+            let more = table.multiplicity_slow(word, hash);
             if more > 0 {
                 *count = count.saturating_add(more);
                 if !fits(*count) {
@@ -1854,6 +1868,11 @@ impl EntropyLimit {
     }
 
     #[inline(always)]
+    pub(super) fn bias(&self) -> u32 {
+        self.bias
+    }
+
+    #[inline(always)]
     fn below_passes(&self, counts: u32) -> bool {
         let [adenine, cytosine, guanine, _] = counts.to_le_bytes().map(usize::from);
         let side = self.a + 1;
@@ -1876,6 +1895,15 @@ impl EntropyLimit {
             return false;
         }
         self.below_passes(counts.swap_bytes())
+    }
+
+    /// Whether `counts` or its reverse-complement byte order falls below the entropy limit.
+    #[inline(always)]
+    pub(super) fn below_either(&self, counts: u32) -> bool {
+        if (counts + self.bias) & 0x8080_8080 == 0 {
+            return false;
+        }
+        self.below_passes(counts) || self.below_passes(counts.swap_bytes())
     }
 
     /// Whether the 2-bit k-mer `kmer` reaches the limit.
