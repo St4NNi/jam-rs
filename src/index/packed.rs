@@ -2828,6 +2828,34 @@ impl PackedSequence {
         Some((pack.id(), pack.tile_bases_const()))
     }
 
+    /// Slice-free anchor-free certificate for `range` of `contig`: returns
+    /// `(cluster_id, tiles, count)` with `1 <= count <= 4` consecutive reference tiles ONLY when
+    /// no ambiguity run overlaps `range`, every row is exact, and internal row boundaries are
+    /// seamless. Never decodes any `SliceIndex`.
+    #[allow(dead_code)]
+    pub(crate) fn certified_tiles(
+        &self,
+        contig: usize,
+        range: &Range<u64>,
+    ) -> Option<(u64, [usize; 4], usize)> {
+        let bounds = self.contig_range(contig).ok()?;
+        if range.is_empty() || range.end > bounds.end - bounds.start {
+            return None;
+        }
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        if self.table.runs_in(absolute.clone()).next().is_some() {
+            return None;
+        }
+        if let Some(member) = &self.cluster {
+            return member.cluster.certified_tiles(member.local, absolute);
+        }
+        let (pack, slot) = self
+            .mixed
+            .as_ref()?
+            .open_slot(contig, bounds.end - bounds.start)?;
+        pack.certified_tiles(slot, range.clone())
+    }
+
     /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
     /// the pack reference without a change and hold no ambiguity run of the sample.
     fn exact_slot_key(

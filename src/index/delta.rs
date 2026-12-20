@@ -39,6 +39,9 @@ const HEAD_CONTIGS: u8 = 0;
 const HEAD_SLOTS: u8 = 1;
 /// Non-representative slots stored per lazy `SlotPage` block in a slot pack.
 const SLOT_PAGE: usize = 256;
+/// Per-row 2-bit slice-free certificate flags inside `TileIndex::certs`.
+const CERT_EXACT: u8 = 1;
+const CERT_CONT: u8 = 2;
 
 #[cfg(test)]
 thread_local! {
@@ -488,6 +491,7 @@ fn encode<M: Members + ?Sized>(
     push_shape(rep_shape, &mut body)?;
     let mut row_counts = Vec::new();
     let mut tile_steps = Vec::new();
+    let mut raw_certs = Vec::new();
     let mut lit_counts = Vec::with_capacity(drafts.len());
     let mut lit_lens = Vec::new();
     let mut lit_pos = Vec::new();
@@ -511,6 +515,7 @@ fn encode<M: Members + ?Sized>(
                 }
             }
         }
+        raw_certs.extend_from_slice(&draft.placement.row_certs);
         lit_counts.push(draft.placement.literals.len() as u32);
         let mut prev_end = 0u64;
         for (start, len) in draft.placement.literals {
@@ -541,6 +546,7 @@ fn encode<M: Members + ?Sized>(
         shapes,
         row_counts,
         tile_steps,
+        row_certs: pack_row_certs(&raw_certs),
         lit_counts,
         lit_lens,
         lit_pos,
@@ -643,6 +649,7 @@ fn finish_slots(
                 .collect();
             let mut row_counts = Vec::new();
             let mut tile_steps = Vec::new();
+            let mut raw_certs = Vec::new();
             let mut lit_counts = Vec::with_capacity(end - first);
             let mut lit_lens = Vec::new();
             let mut lit_pos = Vec::new();
@@ -664,6 +671,7 @@ fn finish_slots(
                         }
                     }
                 }
+                raw_certs.extend_from_slice(&draft.placement.row_certs);
                 lit_counts.push(draft.placement.literals.len() as u32);
                 let mut prev_end = 0u64;
                 for &(start, len) in &draft.placement.literals {
@@ -699,6 +707,7 @@ fn finish_slots(
                 lengths,
                 row_counts,
                 tile_steps,
+                row_certs: pack_row_certs(&raw_certs),
                 lit_counts,
                 lit_lens,
                 lit_pos,
@@ -2900,6 +2909,83 @@ impl ClusterSequence {
         self.copied_span(slot, range, self.local).ok().flatten()
     }
 
+    /// Slice-free certificate for `range` (entry or slot coordinates): returns
+    /// `(cluster_id, tiles, count)` with `1 <= count <= 4` consecutive reference tiles ONLY when
+    /// no ambiguity run overlaps `range`, every row `k0..=k1` has `CERT_EXACT`, and every internal
+    /// boundary `k0+1..=k1` has `CERT_CONT`. Never decodes any `SliceIndex`.
+    pub(crate) fn certified_tiles(
+        &self,
+        entry: usize,
+        range: Range<u64>,
+    ) -> Option<(u64, [usize; 4], usize)> {
+        if range.is_empty() || entry >= self.entry_count {
+            return None;
+        }
+        if let ClusterDir::Contigs(c) = &self.dir
+            && c.tables
+                .get(entry)
+                .is_some_and(|t| t.runs_in(range.clone()).next().is_some())
+        {
+            return None;
+        }
+        let page = self.page_for(entry, self.local).ok()?;
+        if matches!(self.dir, ClusterDir::Slots(_)) && entry > 0 && page.is_none() {
+            return None;
+        }
+        let bases = self.slot_bases(entry, page.as_deref()).ok()?;
+        if range.end > bases {
+            return None;
+        }
+        if entry == 0 {
+            let t0 = (range.start / self.tile) as usize;
+            let t1 = ((range.end - 1) / self.tile) as usize;
+            let count = t1 - t0 + 1;
+            if count > LEND_TILES || t1 >= self.rep_at.len() {
+                return None;
+            }
+            let mut tiles = [0usize; 4];
+            for (i, slot) in tiles[..count].iter_mut().enumerate() {
+                *slot = t0 + i;
+            }
+            return Some((self.id, tiles, count));
+        }
+        let (index, _, local) = self.member_tables(entry, page.as_deref()).ok()?;
+        let (k0, k1) = (range.start / INDEX_BASES, (range.end - 1) / INDEX_BASES);
+        let mut tiles = [0usize; 4];
+        let mut count = 0usize;
+        for k in k0..=k1 {
+            let cert = index.cert(local, k);
+            if cert & CERT_EXACT == 0 || (k > k0 && cert & CERT_CONT == 0) {
+                return None;
+            }
+            let mut any = false;
+            for t in index.list(local, k).iter() {
+                any = true;
+                let t = t as usize;
+                let mut pos = 0;
+                while pos < count && tiles[pos] < t {
+                    pos += 1;
+                }
+                if pos < count && tiles[pos] == t {
+                    continue;
+                }
+                if count == LEND_TILES {
+                    return None;
+                }
+                tiles.copy_within(pos..count, pos + 1);
+                tiles[pos] = t;
+                count += 1;
+            }
+            if !any {
+                return None;
+            }
+        }
+        if count == 0 || tiles[count - 1] - tiles[0] + 1 != count {
+            return None;
+        }
+        Some((self.id, tiles, count))
+    }
+
     /// As `exact_slot_span`; with `read` unset, slices missing from the decoded cache give `None`.
     fn copied_span(
         &self,
@@ -4091,13 +4177,16 @@ fn exact_chain(chain: &[(Placed, u64)], range: &Range<u64>) -> Option<ExactSpan>
     })
 }
 
-/// Where the bases of one entry are stored while encoding: per-row reference tiles and literals.
+/// Where the bases of one entry are stored while encoding: per-row reference tiles, 2-bit
+/// slice-free certificates, and literal spans.
 #[derive(Clone, Debug, Default)]
 struct Placement {
     /// Reference tile counts per `INDEX_BASES` row of this member.
     row_counts: Vec<u32>,
     /// Ascending reference tile ids concatenated across rows.
     row_tiles: Vec<u32>,
+    /// 2-bit certificate flags (`CERT_EXACT`, `CERT_CONT`) per `INDEX_BASES` row.
+    row_certs: Vec<u8>,
     /// Literal spans in entry coordinates, ascending and disjoint: start and length.
     literals: Vec<(u64, u64)>,
 }
@@ -4207,6 +4296,8 @@ struct Directory {
     row_counts: Vec<u32>,
     /// Flattened reference tile ids: row firsts are zigzag-delta from previous row; rest are steps.
     tile_steps: Vec<u32>,
+    /// Packed 2-bit slice-free certificate per `INDEX_BASES` row (`total_rows.div_ceil(4)` bytes).
+    row_certs: Vec<u8>,
     /// Per entry 1..N: number of literal spans (entry 0 always has 0).
     lit_counts: Vec<u32>,
     /// Per literal span: length in bases.
@@ -4239,6 +4330,7 @@ struct SlotPageSer {
     lengths: Vec<u64>,
     row_counts: Vec<u32>,
     tile_steps: Vec<u32>,
+    row_certs: Vec<u8>,
     lit_counts: Vec<u32>,
     lit_lens: Vec<u64>,
     lit_pos: Vec<u64>,
@@ -4421,11 +4513,13 @@ struct TileIndex {
     firsts: CompactU32,
     bounds: CompactU32,
     tiles: CompactU32,
+    /// Packed 2-bit slice-free certificates per row (4 rows per byte, unused trailing bits 0).
+    certs: Vec<u8>,
 }
 
 impl TileIndex {
-    /// Decodes columnar `row_counts` and `tile_steps` for `lengths[len_range]` with `pad_zero`
-    /// leading empty entries (1 for whole-entry clusters, 0 for slot pages).
+    /// Decodes columnar `row_counts`, `tile_steps`, and `row_certs` for `lengths[len_range]` with
+    /// `pad_zero` leading empty entries (1 for whole-entry clusters, 0 for slot pages).
     fn decode_from(
         values: &mut Values<'_>,
         lengths: &Lengths,
@@ -4488,10 +4582,19 @@ impl TileIndex {
                 prev = next;
             }
         }
+        let cert_bytes = values.bytes()?;
+        if cert_bytes.len() != rc_len.div_ceil(4) {
+            return Err(wrong());
+        }
+        let rem = rc_len & 3;
+        if rem != 0 && (cert_bytes[cert_bytes.len() - 1] >> (2 * rem)) != 0 {
+            return Err(wrong());
+        }
         Ok(Self {
             firsts,
             bounds,
             tiles: tile_ids,
+            certs: cert_bytes.to_vec(),
         })
     }
 
@@ -4501,6 +4604,20 @@ impl TileIndex {
         tiles: usize,
     ) -> Result<Self, IndexError> {
         Self::decode_from(values, lengths, 1..lengths.len(), 1, tiles)
+    }
+
+    /// 2-bit slice-free certificate (`CERT_EXACT`, `CERT_CONT`) of row `k` of `entry`.
+    #[inline]
+    fn cert(&self, entry: usize, k: u64) -> u8 {
+        let (Some(first), Some(next)) = (self.firsts.get(entry), self.firsts.get(entry + 1)) else {
+            return 0;
+        };
+        let row = u64::from(first) + k;
+        if row >= u64::from(next) {
+            return 0;
+        }
+        let r = row as usize;
+        (self.certs[r / 4] >> (2 * (r & 3))) & 3
     }
 
     /// The tiles of list `k` of `entry`, none past its lists.
@@ -4533,10 +4650,14 @@ impl TileIndex {
         self.firsts.shrink();
         self.bounds.shrink();
         self.tiles.shrink();
+        self.certs.shrink_to_fit();
     }
 
     fn resident_bytes(&self) -> usize {
-        self.firsts.resident_bytes() + self.bounds.resident_bytes() + self.tiles.resident_bytes()
+        self.firsts.resident_bytes()
+            + self.bounds.resident_bytes()
+            + self.tiles.resident_bytes()
+            + capacity_bytes(&self.certs)
     }
 }
 
@@ -5697,8 +5818,11 @@ impl Draft {
             literal_bases: 0,
         };
         let spans: Vec<Range<u64>> = kept.map(|piece| piece.entry_span(&self.table)).collect();
-        (self.placement.row_counts, self.placement.row_tiles) =
-            member_tiles(&self.pieces, &self.table, tile);
+        (
+            self.placement.row_counts,
+            self.placement.row_tiles,
+            self.placement.row_certs,
+        ) = member_tiles(&self.pieces, &self.table, tile);
         self.placement.literals = literal_spans(spans, self.table.bases());
         let total: usize = self
             .placement
@@ -6903,30 +7027,146 @@ fn cap_slice(
     })
 }
 
+/// Packs 2-bit certificate flags (0..=3 per row) into 4 rows per byte, unused trailing bits 0.
+fn pack_row_certs(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; raw.len().div_ceil(4)];
+    for (r, &bits) in raw.iter().enumerate() {
+        out[r / 4] |= (bits & 3) << (2 * (r & 3));
+    }
+    out
+}
+
+/// Final post-prune, post-cap kept piece summary used to derive 2-bit row certificates.
+struct KeptSpan {
+    start: u64,
+    end: u64,
+    contig: u32,
+    rep_start: u64,
+    rep_len: u64,
+    reverse: bool,
+    exact: bool,
+}
+
+/// Whether two adjacent exact pieces in the same contig are contiguous in reference coordinates
+/// on the same strand (no deletion junction, reference jump, or strand flip).
+fn seamless(a: &KeptSpan, b: &KeptSpan) -> bool {
+    a.exact
+        && b.exact
+        && a.contig == b.contig
+        && a.end == b.start
+        && a.reverse == b.reverse
+        && if !a.reverse {
+            a.rep_start + a.rep_len == b.rep_start
+        } else {
+            b.rep_start + b.rep_len == a.rep_start
+        }
+}
+
 /// For each `INDEX_BASES` member bases, how many reference tiles (of `tile` bases) its kept
-/// pieces use and the ascending reference tile ids concatenated across rows.
-fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> (Vec<u32>, Vec<u32>) {
+/// pieces use, the ascending reference tile ids concatenated across rows, and 2-bit slice-free
+/// certificates (`CERT_EXACT`, `CERT_CONT`) derived strictly from final kept pieces.
+fn member_tiles(
+    pieces: &[Drafted],
+    table: &ContigTable,
+    tile: u64,
+) -> (Vec<u32>, Vec<u32>, Vec<u8>) {
     let mut cells = Vec::new();
+    let mut kept = Vec::new();
     for piece in pieces.iter().filter(|piece| !piece.literal) {
         let span = piece.entry_span(table);
-        let t = (u64::from(piece.record.rep_start) / tile) as u32;
+        if span.is_empty() {
+            continue;
+        }
+        let rep_start = u64::from(piece.record.rep_start);
+        let rep_len = u64::from(piece.record.rep_length);
+        let t = (rep_start / tile) as u32;
         let rows = span.start / INDEX_BASES..=(span.end - 1) / INDEX_BASES;
         cells.extend(rows.map(|k| (k, t)));
+        kept.push(KeptSpan {
+            start: span.start,
+            end: span.end,
+            contig: piece.record.contig,
+            rep_start,
+            rep_len,
+            reverse: piece.record.flags & REVERSE != 0,
+            exact: piece.script.is_empty() && piece.record.length == piece.record.rep_length,
+        });
     }
     cells.sort_unstable();
     cells.dedup();
-    let rows = table.bases().div_ceil(INDEX_BASES) as usize;
+    kept.sort_unstable_by_key(|p| p.start);
+    let bases = table.bases();
+    let rows = bases.div_ceil(INDEX_BASES) as usize;
     let mut counts = Vec::with_capacity(rows);
     let mut tiles = Vec::with_capacity(cells.len());
+    let mut certs = Vec::with_capacity(rows);
     let mut cells = cells.into_iter().peekable();
+    let mut idx = 0usize;
     for k in 0..rows as u64 {
         let mark = tiles.len();
         while let Some((_, t)) = cells.next_if(|cell| cell.0 == k) {
             tiles.push(t);
         }
-        counts.push((tiles.len() - mark) as u32);
+        let row_tiles = &tiles[mark..];
+        counts.push(row_tiles.len() as u32);
+        let row_start = k * INDEX_BASES;
+        let row_end = (row_start + INDEX_BASES).min(bases);
+        while idx < kept.len() && kept[idx].end <= row_start {
+            idx += 1;
+        }
+        let mut exact_ok = !row_tiles.is_empty()
+            && row_tiles.len() <= LEND_TILES
+            && row_tiles.windows(2).all(|w| w[1] == w[0] + 1);
+        if exact_ok {
+            let mut cursor = row_start;
+            let mut prev: Option<&KeptSpan> = None;
+            let mut j = idx;
+            while j < kept.len() && kept[j].start < row_end {
+                let cur = &kept[j];
+                if !cur.exact
+                    || cur.start > cursor
+                    || (prev.is_some() && cur.start != cursor)
+                    || prev.is_some_and(|p| p.contig == cur.contig && !seamless(p, cur))
+                {
+                    exact_ok = false;
+                    break;
+                }
+                cursor = cur.end.min(row_end);
+                prev = Some(cur);
+                j += 1;
+            }
+            if cursor != row_end {
+                exact_ok = false;
+            }
+        }
+        let cont_ok = if k == 0 {
+            false
+        } else if table
+            .contig_at(row_start)
+            .is_some_and(|(_, r)| r.start == row_start)
+        {
+            true
+        } else if let Some(right) = kept.get(idx) {
+            if right.start < row_start {
+                right.exact
+            } else if right.start == row_start {
+                idx > 0 && seamless(&kept[idx - 1], right)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let mut bits = 0u8;
+        if exact_ok {
+            bits |= CERT_EXACT;
+        }
+        if cont_ok {
+            bits |= CERT_CONT;
+        }
+        certs.push(bits);
     }
-    (counts, tiles)
+    (counts, tiles, certs)
 }
 
 /// The parts of `0..bases` that no mapped span covers, ascending.
