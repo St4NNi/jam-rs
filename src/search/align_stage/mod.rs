@@ -1394,8 +1394,11 @@ impl EntryRequest<'_> {
                 let at_start = base == 0;
                 let rel = 0..range.end - base;
                 let ends = range.end == length;
+                // Check existing hit classes before touching hot-tile sketches or scanning Rep(t)
+                // so repeated hit windows never build TileAnchors or rescan their bases.
                 if cached == TileProbe::Missed
                     && let Some(span) = copy_span
+                    && !reuse.has_copy(at_start, std::slice::from_ref(&rel), &[ends], &key)
                     && let Some(anchors) =
                         self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
                 {
@@ -1528,19 +1531,26 @@ impl EntryRequest<'_> {
         if proven.iter().all(Option::is_some) {
             return make_empty(&proven);
         }
-        // Prove remaining uncached exact copies via hot-tile or packed Rep(t).
+        // Prove remaining uncached exact copies via hot-tile or packed Rep(t) unless the full
+        // contig copy key already hits an existing class in `ExactReuse`.
         if in_pack {
-            for ((slot, copy), probe) in proven.iter_mut().zip(&copied).zip(&probes) {
-                if *probe == TileProbe::Missed
-                    && let Some(span) = *copy
-                    && let Some(anchors) =
-                        self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
-                {
-                    *slot = Some(anchors);
+            let skip_packed = full_key.as_ref().is_some_and(|key| {
+                let (at_start, shifted) = shift_spans(spans);
+                reuse.has_copy(at_start, &shifted, &at_end, key)
+            });
+            if !skip_packed {
+                for ((slot, copy), probe) in proven.iter_mut().zip(&copied).zip(&probes) {
+                    if *probe == TileProbe::Missed
+                        && let Some(span) = *copy
+                        && let Some(anchors) =
+                            self.prove_uncached_copy(contig as usize, span, reuse, tile_width)
+                    {
+                        *slot = Some(anchors);
+                    }
                 }
-            }
-            if proven.iter().all(Option::is_some) {
-                return make_empty(&proven);
+                if proven.iter().all(Option::is_some) {
+                    return make_empty(&proven);
+                }
             }
         }
         let mut buffers = buffers;

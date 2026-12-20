@@ -8,7 +8,7 @@ use crate::align::{Interval, TileAnchors};
 use crate::decide::Fragment;
 use crate::index::ExactKey;
 use hashbrown::HashTable;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -100,6 +100,52 @@ impl ContigInput {
         let bases = self.bases.iter().map(Vec::capacity).sum::<usize>();
         let vectors = capacity_bytes(&self.spans) + capacity_bytes(&self.at_end);
         vectors + capacity_bytes(&self.bases) + bases + copied + proven
+    }
+}
+
+/// Borrowed view of `CopyInput` / keyed `ContigInput` matching their exact hashes without allocs.
+struct CopyView<'a> {
+    at_start: bool,
+    spans: &'a [Range<u64>],
+    at_end: &'a [bool],
+    key: &'a ExactKey,
+}
+
+impl CopyView<'_> {
+    fn hash_copy(&self) -> u64 {
+        let mut h = foldhash::fast::FixedState::default().build_hasher();
+        self.at_start.hash(&mut h);
+        self.spans.hash(&mut h);
+        self.at_end.hash(&mut h);
+        self.key.hash(&mut h);
+        h.finish()
+    }
+
+    fn hash_keyed(&self) -> u64 {
+        let mut h = foldhash::fast::FixedState::default().build_hasher();
+        self.at_start.hash(&mut h);
+        self.spans.hash(&mut h);
+        self.at_end.hash(&mut h);
+        Some(self.key).hash(&mut h);
+        (&[][..] as &[(u32, usize)]).hash(&mut h);
+        (&[][..] as &[Vec<u8>]).hash(&mut h);
+        h.finish()
+    }
+
+    fn matches_copy(&self, copy: &CopyInput) -> bool {
+        copy.at_start == self.at_start
+            && copy.spans.as_slice() == self.spans
+            && copy.at_end.as_slice() == self.at_end
+            && copy.key == *self.key
+    }
+
+    fn matches_keyed(&self, input: &ContigInput) -> bool {
+        input.at_start == self.at_start
+            && input.spans.as_slice() == self.spans
+            && input.at_end.as_slice() == self.at_end
+            && input.copied.as_ref() == Some(self.key)
+            && input.proven.is_empty()
+            && input.bases.is_empty()
     }
 }
 
@@ -705,6 +751,44 @@ impl ExactReuse {
     /// Whether a claim of `copy` finds its class by the key alone.
     pub(super) fn knows(&self, copy: &CopyInput) -> bool {
         self.known(copy).is_some()
+    }
+
+    /// Allocation-free read-only probe: whether a keyed class or learned copy key already exists
+    /// for `(at_start, spans, at_end, key)`. Avoids proving repeated hit windows empty again.
+    pub(super) fn has_copy(
+        &self,
+        at_start: bool,
+        spans: &[Range<u64>],
+        at_end: &[bool],
+        key: &ExactKey,
+    ) -> bool {
+        let view = CopyView {
+            at_start,
+            spans,
+            at_end,
+            key,
+        };
+        if let Some(shards) = self.classes.get() {
+            let hash = view.hash_keyed();
+            let classes = read_lock(&shards[shard_of(hash)]);
+            if let Some(list) = classes.get(&hash)
+                && list.iter().any(|class| view.matches_keyed(&class.input))
+            {
+                return true;
+            }
+        }
+        if self.has_copies.load(Ordering::Relaxed)
+            && let Some(shards) = self.copies.get()
+        {
+            let hash = view.hash_copy();
+            let copies = read_lock(&shards[shard_of(hash)]);
+            if let Some(learned) = copies.find(hash, |learned| view.matches_copy(&learned.copy))
+                && learned.input.strong_count() > 0
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Claims by `copy` if its class is already known, returning `None` without touching `classes`
@@ -1557,5 +1641,42 @@ mod tests {
         assert!(group.empties.get().is_none());
         assert!(group.tiles.get().is_none());
         assert!(group.tile_touches.get().is_none());
+    }
+
+    /// Borrowed `CopyView` matches owned `ContigInput::keyed` and `CopyInput` hashes and equality
+    /// without allocating.
+    #[test]
+    fn view_hashes_match() {
+        let reuse = ExactReuse::new(1 << 20);
+        let key = ExactKey {
+            cluster: 42,
+            copies: Vec::new(),
+        };
+        let spans = vec![0..800, 900..1_200];
+        let at_end = vec![false, true];
+        let copy = CopyInput {
+            at_start: true,
+            spans: spans.clone(),
+            at_end: at_end.clone(),
+            key: key.clone(),
+        };
+        let view = CopyView {
+            at_start: true,
+            spans: &spans,
+            at_end: &at_end,
+            key: &key,
+        };
+        assert_eq!(view.hash_copy(), hash_of(&copy));
+        assert!(view.matches_copy(&copy));
+        let owned = ContigInput::keyed(copy);
+        assert_eq!(view.hash_keyed(), hash_of(&owned));
+        assert!(view.matches_keyed(&owned));
+        assert!(!reuse.has_copy(true, &spans, &at_end, &key));
+        let ClaimKind::Lead(lead) = reuse.claim(owned).kind else {
+            panic!("first claim leads");
+        };
+        assert!(reuse.has_copy(true, &spans, &at_end, &key));
+        drop(lead);
+        assert!(!reuse.has_copy(true, &spans, &at_end, &key));
     }
 }
