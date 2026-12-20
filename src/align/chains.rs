@@ -346,6 +346,11 @@ impl TileAnchors {
         self.hits.is_empty() && self.low_hits.is_empty()
     }
 
+    /// Number of reference bases covered by this tile.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// Packed edge bases of this tile for lock-free inter-tile seam certification.
     pub(crate) fn edges(&self) -> TileEdges {
         TileEdges {
@@ -377,8 +382,12 @@ impl TileAnchors {
     }
 
     /// Whether no query anchor at `phase` (modulo `stride`) and no `low` hit starts in `starts`.
-    #[allow(dead_code)]
-    pub(crate) fn range_empty(&self, starts: Range<usize>, phase: u8, has_low: bool) -> bool {
+    pub(crate) fn range_empty(
+        &self,
+        starts: Range<usize>,
+        phase: Option<u8>,
+        has_low: bool,
+    ) -> bool {
         if starts.start >= starts.end {
             return true;
         }
@@ -394,7 +403,9 @@ impl TileAnchors {
                 return false;
             }
         }
-        if !self.hits.is_empty() {
+        if let Some(phase) = phase
+            && !self.hits.is_empty()
+        {
             let mask = u32::from(self.stride) - 1;
             let want = u32::from(phase) & mask;
             let at = self
@@ -2372,7 +2383,7 @@ mod tile_tests {
         let t_right =
             TileAnchors::build(&table, low, &pack_tile(&right_clean), right_clean.len()).unwrap();
         assert!(t_left.is_empty() && t_right.is_empty());
-        assert!(t_left.range_empty(0..left_clean.len(), 0, low.is_some()));
+        assert!(t_left.range_empty(0..left_clean.len(), Some(0), low.is_some()));
         let seam_ok = TileAnchors::seam_empty(&table, low, t_left.edges(), t_right.edges(), true);
         assert!(seam_ok);
         t_left.set_right_seam(seam_ok);

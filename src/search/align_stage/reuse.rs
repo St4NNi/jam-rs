@@ -234,6 +234,92 @@ impl Reused {
 
 /// One shard of the reuse class table, keyed by the 64-bit hash of `ContigInput`.
 type ClassMap = crate::FastMap<u64, Vec<Class>>;
+/// One shard of the lifted reference-region table.
+type RegionMap = crate::FastMap<RegionKey, Vec<Arc<RegionEntry>>>;
+
+/// Key of a bounded per-cluster reference-region bucket for shifted exact-copy fragment lifting.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct RegionKey {
+    cluster: u64,
+    tile: usize,
+    reverse: bool,
+    phase: u8,
+}
+
+/// Leader chain diagonal interval in window coordinates, shifted per follower to rebuild `reach`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChainBand {
+    pub(super) low: i64,
+    pub(super) high: i64,
+    pub(super) reverse: bool,
+}
+
+/// Reference-coordinate geometry captured from a closed single-window exact-copy leader.
+#[derive(Clone, Debug)]
+pub(super) struct LiftMeta {
+    pub(super) copy: CopySpan,
+    pub(super) tile_width: u64,
+    /// Reference interval that must lie strictly inside a follower's copy for bit-exact DP.
+    pub(super) need: Range<u64>,
+    /// Reference interval covering all chains and fragments (for cut-edge widening checks).
+    pub(super) occ: Range<u64>,
+    /// Per-chain diagonal bands to reconstruct exact `ContigJob::reach` on followers.
+    pub(super) bands: Vec<ChainBand>,
+    /// Whether `need` was unclipped in the leader window (always false if a chain hit a margin).
+    pub(super) unclipped: bool,
+    /// Whether the window held one single-diagonal chain (eligible for `M = 0` exact lifting).
+    pub(super) single_diag: bool,
+}
+
+/// Stored leader alignment in reference coordinates for lifting shifted exact-copy followers.
+struct RegionEntry {
+    meta: LiftMeta,
+    leader_len: u64,
+    fragments: Vec<Fragment>,
+    charges: Vec<usize>,
+    prepare_work: AlignWork,
+    finish_work: AlignWork,
+    prepared_bytes: usize,
+    needed: usize,
+}
+
+impl RegionEntry {
+    fn bytes(&self) -> usize {
+        let frags: usize = self
+            .fragments
+            .iter()
+            .map(super::place::fragment_bytes)
+            .sum();
+        let spare = self.fragments.capacity() - self.fragments.len();
+        ARC_BYTES
+            + size_of::<Self>()
+            + capacity_bytes(&self.meta.bands)
+            + capacity_bytes(&self.charges)
+            + frags
+            + spare * size_of::<Fragment>()
+            + 4 * size_of::<Arc<Self>>()
+    }
+}
+
+/// Largest byte share of `ExactReuse` spent on lifted reference regions.
+const MAX_REGION_BYTES: usize = 8 << 20;
+/// Maximum distinct leader regions stored per `(cluster, tile, reverse, phase)` bucket.
+const MAX_REGION_BUCKET: usize = 8;
+
+/// Stride phase (`0..stride`) of the anchor grid sampled by `span`.
+pub(super) fn stride_phase(span: CopySpan, a: u64, stride: u64) -> Option<u8> {
+    let len = span.end.checked_sub(span.start)?;
+    if len < a || stride == 0 {
+        return None;
+    }
+    let mask = stride - 1;
+    let pos = if span.reverse {
+        span.end - a
+    } else {
+        span.start
+    };
+    Some((pos & mask) as u8)
+}
 
 /// The results of contigs aligned in one search by their complete input. A hash only nominates
 /// a class: every claim compares the input itself. Only closed contigs, which neither grew a
@@ -259,6 +345,14 @@ pub(crate) struct ExactReuse {
     tile_budget: usize,
     /// Bytes currently held by `tiles`.
     tile_held: AtomicUsize,
+    /// Lazily initialized reference-coordinate leader table for lifting shifted exact copies.
+    regions: OnceLock<Box<[RwLock<RegionMap>]>>,
+    /// Whether any leader region has been stored in `regions`.
+    has_regions: AtomicBool,
+    /// Byte cap for `regions`, accounted inside `held <= budget`.
+    region_budget: usize,
+    /// Bytes currently held by `regions`.
+    region_held: AtomicUsize,
     /// Bytes of inputs, fragments, copy keys, empty proofs and tile indices that may be held.
     budget: usize,
     /// Bytes held across all shards, updated atomically via CAS to enforce `budget`.
@@ -366,6 +460,10 @@ impl ExactReuse {
             tile_touches: OnceLock::new(),
             tile_budget: (budget / 4).min(MAX_TILE_BYTES),
             tile_held: AtomicUsize::new(0),
+            regions: OnceLock::new(),
+            has_regions: AtomicBool::new(false),
+            region_budget: (budget / 8).min(MAX_REGION_BYTES),
+            region_held: AtomicUsize::new(0),
             budget,
             held: AtomicUsize::new(0),
             counts: Default::default(),
@@ -391,6 +489,16 @@ impl ExactReuse {
     fn tiles_shards(&self) -> &[RwLock<HashTable<TileEntry>>] {
         self.tiles
             .get_or_init(|| (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect())
+    }
+
+    fn regions_shards(&self) -> &[RwLock<RegionMap>] {
+        self.regions
+            .get_or_init(|| (0..SHARDS).map(|_| RwLock::default()).collect())
+    }
+
+    /// Whether any reference-coordinate leader region is available for lifting.
+    pub(super) fn has_regions(&self) -> bool {
+        self.has_regions.load(Ordering::Acquire)
     }
 
     fn touch_sketch(&self) -> &[AtomicU8; TILE_SKETCH] {
@@ -508,6 +616,25 @@ impl ExactReuse {
         true
     }
 
+    /// Atomically reserves `bytes` for a lifted region within `region_budget` and `budget`.
+    fn reserve_region(&self, bytes: usize) -> bool {
+        let ok = self
+            .region_held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                let next = held.checked_add(bytes)?;
+                (next <= self.region_budget).then_some(next)
+            })
+            .is_ok();
+        if !ok {
+            return false;
+        }
+        if !self.reserve(bytes) {
+            self.region_held.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     fn free(&self, bytes: usize) {
         if bytes > 0 {
             self.held.fetch_sub(bytes, Ordering::Relaxed);
@@ -565,6 +692,17 @@ impl ExactReuse {
                 slot.store(0, Ordering::Relaxed);
             }
         }
+        if let Some(shards) = self.regions.get() {
+            for shard in shards {
+                let map = std::mem::take(&mut *write_lock(shard));
+                let freed: usize = map.into_values().flatten().map(|e| e.bytes()).sum();
+                if freed > 0 {
+                    self.region_held.fetch_sub(freed, Ordering::Relaxed);
+                    self.free(freed);
+                }
+            }
+        }
+        self.has_regions.store(false, Ordering::Relaxed);
     }
 
     /// Checks an already-cached `TileAnchors` index for `(cluster, tile)` without incrementing
@@ -646,23 +784,7 @@ impl ExactReuse {
             return TileProbe::Missed;
         };
         let proved = anchors.prove_empty(&query.table, has_low, range, reverse, dense, examined);
-        let bytes = TILE_OVERHEAD + anchors.bytes();
-        let mut table = write_lock(&self.tiles_shards()[shard_of(hash)]);
-        if table
-            .find(hash, |e| e.cluster == cluster && e.tile == tile)
-            .is_none()
-            && self.reserve_tile(bytes)
-        {
-            let entry = TileEntry {
-                cluster,
-                tile,
-                hash,
-                anchors,
-                right_seam: AtomicU8::new(SEAM_UNKNOWN),
-            };
-            table.insert_unique(hash, entry, |e| e.hash);
-            self.has_tiles.store(true, Ordering::Release);
-        }
+        self.cache_tile(cluster, tile, anchors);
         match proved {
             Some(anchors) => TileProbe::Empty(anchors),
             None => TileProbe::NonEmpty,
@@ -740,27 +862,7 @@ impl ExactReuse {
                     let anchors = TileAnchors::build(&query.table, low, &packed, tile_bases)?;
                     let ok = anchors.is_empty() && anchors.matches_query(&query.table, low);
                     let edges = anchors.edges();
-                    let bytes = TILE_OVERHEAD + anchors.bytes();
-                    let mut table = write_lock(&self.tiles_shards()[shard_of(hash)]);
-                    let seam = if let Some(entry) =
-                        table.find(hash, |e| e.cluster == cluster && e.tile == tile)
-                    {
-                        entry.right_seam.load(Ordering::Acquire)
-                    } else {
-                        if self.reserve_tile(bytes) {
-                            let entry = TileEntry {
-                                cluster,
-                                tile,
-                                hash,
-                                anchors,
-                                right_seam: AtomicU8::new(SEAM_UNKNOWN),
-                            };
-                            table.insert_unique(hash, entry, |e| e.hash);
-                            self.has_tiles.store(true, Ordering::Release);
-                        }
-                        SEAM_UNKNOWN
-                    };
-                    drop(table);
+                    let seam = self.cache_tile(cluster, tile, anchors);
                     if !ok {
                         return None;
                     }
@@ -781,16 +883,8 @@ impl ExactReuse {
                             require_right,
                         );
                         let state = if ok { SEAM_EMPTY } else { SEAM_HIT };
-                        if (require_right || edges.full_edge() || !ok)
-                            && let Some(shards) = self.tiles.get()
-                        {
-                            let p_hash = hash_of(&(cluster, prev_tile));
-                            let table = read_lock(&shards[shard_of(p_hash)]);
-                            if let Some(entry) =
-                                table.find(p_hash, |e| e.cluster == cluster && e.tile == prev_tile)
-                            {
-                                entry.right_seam.store(state, Ordering::Release);
-                            }
+                        if require_right || edges.full_edge() || !ok {
+                            self.store_seam(cluster, prev_tile, state);
                         }
                         if !ok {
                             return None;
@@ -802,6 +896,130 @@ impl ExactReuse {
         }
         Some(0)
     }
+
+    /// Stores a closed exact-copy leader's fragments in reference coordinates for lifting shifted
+    /// followers sharing `(cluster, reverse, stride_phase)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_region(
+        &self,
+        meta: LiftMeta,
+        leader_frags: &[Fragment],
+        leader_base: u64,
+        charges: &[usize],
+        prepare_work: AlignWork,
+        finish_work: AlignWork,
+        prepared_bytes: usize,
+        needed: usize,
+        a: u64,
+        stride: u64,
+    ) {
+        if self.region_budget == 0 || meta.tile_width == 0 {
+            return;
+        }
+        let Some(phase) = stride_phase(meta.copy, a, stride) else {
+            return;
+        };
+        let Some(leader_len) = meta.copy.end.checked_sub(meta.copy.start) else {
+            return;
+        };
+        if meta.need.start < meta.copy.start
+            || meta.need.end > meta.copy.end
+            || meta.occ.start < meta.copy.start
+            || meta.occ.end > meta.copy.end
+        {
+            return;
+        }
+        let mut fragments = Vec::with_capacity(leader_frags.len());
+        for frag in leader_frags {
+            let mut copy = frag.clone();
+            let iv = copy.alignment.contig_interval;
+            let Some(w_lo) = iv.start.checked_sub(leader_base) else {
+                return;
+            };
+            let Some(w_hi) = iv.end.checked_sub(leader_base) else {
+                return;
+            };
+            if w_hi > leader_len {
+                return;
+            }
+            let (f_lo, f_hi) = if meta.copy.reverse {
+                (meta.copy.end - w_hi, meta.copy.end - w_lo)
+            } else {
+                (meta.copy.start + w_lo, meta.copy.start + w_hi)
+            };
+            copy.alignment.contig_interval = Interval {
+                start: f_lo,
+                end: f_hi,
+            };
+            fragments.push(copy);
+        }
+        let key = RegionKey {
+            cluster: meta.copy.cluster,
+            tile: (meta.occ.start / meta.tile_width) as usize,
+            reverse: meta.copy.reverse,
+            phase,
+        };
+        let entry = Arc::new(RegionEntry {
+            meta,
+            leader_len,
+            fragments,
+            charges: charges.to_vec(),
+            prepare_work,
+            finish_work,
+            prepared_bytes,
+            needed,
+        });
+        let bytes = entry.bytes();
+        let hash = hash_of(&key);
+        let mut shard = write_lock(&self.regions_shards()[shard_of(hash)]);
+        let bucket = shard.entry(key).or_default();
+        if bucket.len() >= MAX_REGION_BUCKET
+            || bucket
+                .iter()
+                .any(|e| e.meta.occ == entry.meta.occ && e.meta.need == entry.meta.need)
+        {
+            return;
+        }
+        if !self.reserve_region(bytes) {
+            return;
+        }
+        bucket.push(entry);
+        self.has_regions.store(true, Ordering::Release);
+    }
+
+    /// Inserts a newly built `TileAnchors` into `self.tiles` within budget, returning its seam.
+    fn cache_tile(&self, cluster: u64, tile: usize, anchors: TileAnchors) -> u8 {
+        let hash = hash_of(&(cluster, tile));
+        let bytes = TILE_OVERHEAD + anchors.bytes();
+        let mut table = write_lock(&self.tiles_shards()[shard_of(hash)]);
+        if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
+            return entry.right_seam.load(Ordering::Acquire);
+        }
+        if self.reserve_tile(bytes) {
+            let entry = TileEntry {
+                cluster,
+                tile,
+                hash,
+                anchors,
+                right_seam: AtomicU8::new(SEAM_UNKNOWN),
+            };
+            table.insert_unique(hash, entry, |e| e.hash);
+            self.has_tiles.store(true, Ordering::Release);
+        }
+        SEAM_UNKNOWN
+    }
+
+    /// Stores a certified seam verdict on cached `(cluster, tile)` if present.
+    fn store_seam(&self, cluster: u64, tile: usize, state: u8) {
+        if let Some(shards) = self.tiles.get() {
+            let hash = hash_of(&(cluster, tile));
+            let table = read_lock(&shards[shard_of(hash)]);
+            if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
+                entry.right_seam.store(state, Ordering::Release);
+            }
+        }
+    }
+
 
     /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
     /// empty via the cached `TileAnchors` index, gating `load` until `TILE_HOT_THRESHOLD` misses.
@@ -1295,6 +1513,14 @@ impl Claim<'_> {
     pub fn proven_one(range: Range<u64>, anchors: usize) -> Self {
         Self {
             kind: ClaimKind::ProvenOne(range, anchors),
+            ..Self::own()
+        }
+    }
+
+    /// A contig directly answered by a lifted reference-coordinate leader.
+    pub fn hit(done: Arc<Reused>) -> Self {
+        Self {
+            kind: ClaimKind::Hit(done),
             ..Self::own()
         }
     }
