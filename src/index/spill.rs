@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::bits::BitWriter;
-use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
+use super::buckets::{
+    NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
+};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::locator_sets::{SetCounter, SetTable, admits, count_budget};
 use super::manifest::{Parameters, choose_bucket_bits};
@@ -471,9 +473,12 @@ impl SeedSpill {
             cache: cache.as_ref(),
         };
         let any_named = AtomicBool::new(false);
+        let posting_filter =
+            (locators && !postings.is_empty()).then(|| PostingFilter::build(&postings));
         let encoding = Encoding {
             colors: &colors,
             postings: locators.then_some(&postings),
+            filter: posting_filter.as_ref(),
             any_named: &any_named,
         };
         let written_main = stream_tier(&main_units, encoding, &mut writer, None)?;
@@ -863,6 +868,56 @@ impl SeenSet {
                 .insert_unique(key.0, SeenEntry::new(key, true), |entry| entry.primary());
         }
         false
+    }
+}
+
+/// Blocked 64-bit-word Bloom filter (`<= 4 MiB`) over admitted posting hashes so Pass 2 skips
+/// `encode_posting` and `SetTable::id_of` on non-admitted seeds.
+struct PostingFilter {
+    words: Vec<u64>,
+    mask: usize,
+}
+
+impl PostingFilter {
+    const MAX_WORDS: usize = 524_288;
+
+    fn build(table: &SetTable) -> Self {
+        let count = table.len();
+        let num_words = (count.saturating_mul(4).next_power_of_two()).clamp(64, Self::MAX_WORDS);
+        let mask = num_words - 1;
+        let mut words = vec![0u64; num_words];
+        let mut joined = Vec::new();
+        let mut lengths = Vec::new();
+        for posting in table.postings() {
+            joined.clear();
+            if decode_joined(posting, &mut joined).is_none() {
+                continue;
+            }
+            let lists = joined[0] as usize;
+            let bounds = &joined[1..lists + 2];
+            let values = &joined[lists + 2..];
+            lengths.clear();
+            lengths.extend(bounds.windows(2).map(|w| w[1] - w[0]));
+            let tag = posting_tag(&lengths, values);
+            words[(tag as usize) & mask] |= Self::bits(tag);
+        }
+        Self { words, mask }
+    }
+
+    #[inline]
+    fn bits(tag: u64) -> u64 {
+        let mixed = tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (1u64 << ((mixed >> 40) & 63))
+            | (1u64 << ((mixed >> 46) & 63))
+            | (1u64 << ((mixed >> 52) & 63))
+            | (1u64 << ((mixed >> 58) & 63))
+    }
+
+    #[inline]
+    fn may_contain(&self, tag: u64) -> bool {
+        let word = self.words[(tag as usize) & self.mask];
+        let bits = Self::bits(tag);
+        (word & bits) == bits
     }
 }
 
@@ -1297,6 +1352,7 @@ fn count_unit(
 struct Encoding<'a> {
     colors: &'a ColorTable,
     postings: Option<&'a SetTable>,
+    filter: Option<&'a PostingFilter>,
     any_named: &'a AtomicBool,
 }
 
@@ -1374,6 +1430,7 @@ fn encode_unit(
     Encoding {
         colors,
         postings,
+        filter,
         any_named,
     }: Encoding<'_>,
     record_keys: bool,
@@ -1423,14 +1480,15 @@ fn encode_unit(
                     let id = if values.len() - val_start == 1 {
                         NO_POSTING
                     } else {
-                        posting.bytes.clear();
-                        encode_posting(
-                            &pair_locations[pair_start..],
-                            &values[val_start..],
-                            &mut posting.deltas,
-                            &mut posting.bytes,
-                        );
-                        table.id_of(&posting.bytes)
+                        let lens = &pair_locations[pair_start..];
+                        let vals = &values[val_start..];
+                        if filter.is_some_and(|f| !f.may_contain(posting_tag(lens, vals))) {
+                            NO_POSTING
+                        } else {
+                            posting.bytes.clear();
+                            encode_posting(lens, vals, &mut posting.deltas, &mut posting.bytes);
+                            table.id_of(&posting.bytes)
+                        }
                     };
                     ids.push(id);
                 }
@@ -2059,5 +2117,80 @@ mod tests {
         assert_eq!(cache.take(0, 0).unwrap().len(), 40);
         assert_eq!(cache.take(0, 1).unwrap().len(), 50);
         assert_eq!(cache.used.load(Ordering::Relaxed), 0);
+    }
+
+    /// Pass-1 `SeenSet` matches exact `SetCounter` on single-use large, 2-use same-round,
+    /// cross-round, same-unit, and 3-use tiny postings; `PostingFilter` has zero false negatives.
+    #[test]
+    fn seen_filter_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let widths = KeyWidths {
+            main: 41,
+            overflow: 0,
+        };
+        let spill = SeedSpill::create(dir.path(), widths, false, false).unwrap();
+        let mut expected = SetCounter::new(usize::MAX);
+        let mut scratch = PostingScratch::default();
+        let mut push_key = |part: u64, low: u64, pairs: &[(u32, &[u32])]| {
+            let key = (part << 29) | low;
+            let mut lengths = Vec::new();
+            let mut values = Vec::new();
+            for &(entry, bins) in pairs {
+                lengths.push(bins.len() as u32);
+                values.extend_from_slice(bins);
+                let mut recs: Vec<(u64, u32)> = bins.iter().map(|&b| (key, b)).collect();
+                spill.push_entry(entry, &mut recs).unwrap();
+            }
+            if values.len() > 1 {
+                scratch.lengths = lengths;
+                scratch.values = values;
+                expected.add(encode_scratch(&mut scratch), 1);
+            }
+        };
+        // 1-use rejected, 2-use same-unit, 2-use same-round, 2-use cross-round, 3-use tiny (<6B).
+        push_key(0, 1, &[(0, &[100]), (1, &[200])]);
+        push_key(0, 2, &[(0, &[10_000]), (1, &[20_000, 30_000])]);
+        push_key(0, 3, &[(0, &[10_000]), (1, &[20_000, 30_000])]);
+        push_key(1, 1, &[(0, &[50_000]), (1, &[60_000, 70_000])]);
+        push_key(2, 1, &[(0, &[50_000]), (1, &[60_000, 70_000])]);
+        push_key(1, 2, &[(0, &[80_000]), (1, &[90_000, 99_000])]);
+        push_key(40, 1, &[(0, &[80_000]), (1, &[90_000, 99_000])]);
+        push_key(0, 9, &[(0, &[1]), (1, &[2])]);
+        push_key(3, 9, &[(0, &[1]), (1, &[2])]);
+        push_key(50, 9, &[(0, &[1]), (1, &[2])]);
+        // Single-use large clonal posting (>= 8 pairs, >= 24 values, >= 64 B, small deltas).
+        let clonal: Vec<(u32, &[u32])> = (0..24u32).map(|e| (e, &[500, 501, 502][..])).collect();
+        push_key(5, 1, &clonal);
+        let mut spill = spill;
+        spill.flush_writers().unwrap();
+        let tiers = spill.paths.each_ref().map(Vec::as_slice);
+        let counted = count_color_sets(
+            (tiers, spill.splits),
+            (24, true),
+            (None, None),
+            usize::MAX,
+            None,
+        )
+        .unwrap();
+        let want: Vec<Vec<u8>> = expected.finish().postings().map(<[u8]>::to_vec).collect();
+        let got: Vec<Vec<u8>> = counted.postings.postings().map(<[u8]>::to_vec).collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 5);
+        // PostingFilter must admit 100% of SetTable entries and reject almost all unseen shapes.
+        let filter = PostingFilter::build(&counted.postings);
+        let mut joined = Vec::new();
+        let mut lengths = Vec::new();
+        for posting in counted.postings.postings() {
+            joined.clear();
+            decode_joined(posting, &mut joined).unwrap();
+            let lists = joined[0] as usize;
+            lengths.clear();
+            lengths.extend(joined[1..lists + 2].windows(2).map(|w| w[1] - w[0]));
+            assert!(filter.may_contain(posting_tag(&lengths, &joined[lists + 2..])));
+        }
+        let fp = (0..1_000u32)
+            .filter(|&i| filter.may_contain(posting_tag(&[1, 1], &[i + 100, i + 9_999])))
+            .count();
+        assert!(fp < 20, "unexpected bloom FP count: {fp}");
     }
 }
