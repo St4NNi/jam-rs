@@ -1307,7 +1307,11 @@ fn repeat_copies_kept() {
     let rep_length = reference.length();
     let mut fresh = Reference::after(&reference);
     let mut unit_seeds = Vec::new();
-    seeder.seeds(&unit, |kmer| unit_seeds.push(kmer));
+    seeder.seeds(&unit, |kmer| {
+        if let Some(seed) = Seed::from_kmer(kmer) {
+            unit_seeds.push(seed);
+        }
+    });
     let codes: Vec<u8> = unit.iter().map(|&b| base_code(b).unwrap()).collect();
     for _ in 0..MAX_COPIES {
         fresh.append(&codes, &unit_seeds).unwrap();
@@ -1316,24 +1320,24 @@ fn repeat_copies_kept() {
     reference.absorb(fresh).unwrap();
     let k = reference.k;
     let kmer = unit_seeds[unit_seeds.len() / 2];
-    let copies = &reference.copies.as_ref().unwrap()[&kmer.hash];
-    assert_eq!(reference.seeds[&kmer.hash].0, REPEATED);
+    let copies = &reference.copies.as_ref().unwrap()[&kmer.hash()];
+    assert_eq!(reference.seeds[&kmer.hash()].0, REPEATED);
     assert_eq!(copies.len(), MAX_COPIES);
-    assert_eq!(copies[0], (2_000 + kmer.position as u32, kmer.reverse));
+    assert_eq!(copies[0], (2_000 + kmer.position() as u32, kmer.reverse()));
     let codes_at = |at: u64| &reference.forward[at as usize..(at + k) as usize];
-    let seed = &codes[kmer.position as usize..(kmer.position + k) as usize];
+    let seed = &codes[kmer.position() as usize..(kmer.position() + k) as usize];
     for pair in copies.windows(2) {
         assert!(pair[0].0 < pair[1].0, "{copies:?}");
     }
     for &(position, flipped) in copies {
         let position = u64::from(position);
-        let expected = match flipped == kmer.reverse {
+        let expected = match flipped == kmer.reverse() {
             true => seed.to_vec(),
             false => seed.iter().rev().map(|&code| 3 - code).collect(),
         };
         assert_eq!(codes_at(position), &expected[..], "{position} {flipped}");
         if position >= rep_length {
-            assert_eq!((position - rep_length - kmer.position) % 600, 0);
+            assert_eq!((position - rep_length - kmer.position()) % 600, 0);
         }
     }
     let last = u64::from(copies[MAX_COPIES - 1].0);

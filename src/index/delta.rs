@@ -309,7 +309,7 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
-    encode(rep, members, seeder, options, Form::Contigs)
+    encode(rep, members, seeder, options, Form::Contigs, None, 0)
 }
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
@@ -320,8 +320,30 @@ pub(crate) fn encode_slots<S: Slots + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
+    encode_slots_with(rep, slots, seeder, options, None, 0)
+}
+
+/// Encodes a slot pack with an optional shared literal-stash budget across concurrent builds and
+/// `leader_count` leading slots whose repeat rescue is skipped.
+#[allow(dead_code)]
+pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
+    rep: &[u8],
+    slots: &S,
+    seeder: &Seeder,
+    options: &DeltaOptions,
+    stash_left: Option<&AtomicUsize>,
+    leader_count: usize,
+) -> Result<EncodedCluster, IndexError> {
     let members = SlotMembers(slots);
-    encode(&[(&[][..], rep)], &members, seeder, options, Form::Slots)
+    encode(
+        &[(&[][..], rep)],
+        &members,
+        seeder,
+        options,
+        Form::Slots,
+        stash_left,
+        leader_count,
+    )
 }
 
 /// Encodes the entries of either form into one file: the header, the directory block, then the
@@ -332,6 +354,8 @@ fn encode<M: Members + ?Sized>(
     seeder: &Seeder,
     options: &DeltaOptions,
     form: Form,
+    stash_budget: Option<&AtomicUsize>,
+    leader_count: usize,
 ) -> Result<EncodedCluster, IndexError> {
     options.validate()?;
     let (mut rep_shape, _) = form.describe(rep)?;
@@ -341,7 +365,8 @@ fn encode<M: Members + ?Sized>(
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
     let mut drafts: Vec<Draft> = Vec::with_capacity(count);
-    let stash_left = AtomicUsize::new(STASH_CAP);
+    let local_stash = AtomicUsize::new(STASH_CAP);
+    let stash_left = stash_budget.unwrap_or(&local_stash);
     let mut step = BATCH;
     let least = u64::from(options.min_novel);
     let min_piece = match form {
@@ -362,16 +387,41 @@ fn encode<M: Members + ?Sized>(
             .map_init(
                 || SeedScratch::new(seeder.scheme()),
                 |scratch, at| {
+                    let member = at as u32 + 1;
+                    let allow_rescue = (member as usize) >= leader_count;
                     members.with_member(at, |contigs| {
-                        mapper.member(contigs, at as u32 + 1, form, least, &stash_left, scratch)
+                        mapper.member(
+                            contigs,
+                            member,
+                            form,
+                            least,
+                            allow_rescue,
+                            stash_left,
+                            scratch,
+                        )
                     })
                 },
             )
             .collect::<Result<Vec<_>, _>>()?;
         let mut fresh = Reference::after(&reference);
+        let mut fresh_dirty = false;
         for mut draft in mapped {
-            if !draft.pending_gaps.is_empty() {
-                draft.add_novel(&mut fresh, seeder, tile, (least, min_piece), &stash_left)?;
+            if !draft.pending.is_empty() {
+                if fresh_dirty && fresh.length() > 0 {
+                    fresh.orient();
+                    fresh_dirty = false;
+                }
+                let allow_rescue = (draft.member as usize) >= leader_count;
+                if draft.add_novel(
+                    &mut fresh,
+                    seeder,
+                    tile,
+                    (least, min_piece),
+                    allow_rescue,
+                    stash_left,
+                )? {
+                    fresh_dirty = true;
+                }
             }
             drafts.push(draft);
         }
@@ -389,9 +439,9 @@ fn encode<M: Members + ?Sized>(
         }
     }
     prune_lone(&mut drafts, &mut reference, rep_bases, tile, min_piece);
-    // Drop mapping indices before slice and tile encoding to keep peak build RAM low.
+    // Free mapping hash tables immediately before slice and tile encoding to cut peak build RAM.
     (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
-    reference.seeds.clear();
+    let _ = std::mem::take(&mut reference.seeds);
     reference.copies = None;
     let slot_pack = form == Form::Slots;
     let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
@@ -451,7 +501,6 @@ fn encode<M: Members + ?Sized>(
             stats,
         );
     }
-    let mut body = Vec::new();
     let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
     let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
     let mut listed = Vec::with_capacity(slices.len());
@@ -460,18 +509,15 @@ fn encode<M: Members + ?Sized>(
         if block.len() >= 5 && block[block.len() - 5] == BLOCK_RAW {
             raw_rep_bits[t / 8] |= 1 << (t & 7);
         }
-        body.extend_from_slice(block);
         rep_tiles.push(block.len() as u32);
         stats.rep_bytes += block.len() as u64;
         while let Some(slice) = stored.next_if(|slice| slice.tile == t) {
-            body.extend_from_slice(&slice.stored);
             stats.slice_bytes += slice.stored.len() as u64;
             listed.push((t, slice.group, slice.stored.len() as u32));
         }
     }
     let mut literal_tiles = Vec::with_capacity(lit_blocks.len());
     for block in &lit_blocks {
-        body.extend_from_slice(block);
         literal_tiles.push(block.len() as u32);
         stats.literal_bytes += block.len() as u64;
     }
@@ -479,16 +525,17 @@ fn encode<M: Members + ?Sized>(
     let (slice_counts, slice_groups, slice_bytes) = slice_lists(&listed, rep_tiles.len(), groups);
     let mut shapes = Shapes::new(form);
     let mut name_chunks = Vec::new();
-    let mut push_shape = |shape: Shape, body: &mut Vec<u8>| -> Result<(), IndexError> {
+    let mut name_blocks = Vec::new();
+    let mut push_shape = |shape: Shape| -> Result<(), IndexError> {
         let (shape, chunks) = shape.split_names();
         for chunk in chunks {
             name_chunks.push(chunk.len() as u32);
             stats.aux_bytes += chunk.len() as u64;
-            body.extend_from_slice(&chunk);
+            name_blocks.push(chunk);
         }
         shapes.push(shape)
     };
-    push_shape(rep_shape, &mut body)?;
+    push_shape(rep_shape)?;
     let mut row_counts = Vec::new();
     let mut tile_steps = Vec::new();
     let mut raw_certs = Vec::new();
@@ -499,7 +546,7 @@ fn encode<M: Members + ?Sized>(
     for (at, mut draft) in drafts.into_iter().enumerate() {
         let entry_len = draft.table.bases();
         draft.shape.set_order(members.member_order(at));
-        push_shape(draft.shape, &mut body)?;
+        push_shape(draft.shape)?;
         let mut cursor = 0usize;
         for count in draft.placement.row_counts {
             row_counts.push(count);
@@ -553,15 +600,31 @@ fn encode<M: Members + ?Sized>(
     };
     let mut encoded = vec![HEAD_CONTIGS];
     postcard::to_io(&directory, &mut encoded).map_err(layout_error)?;
-    let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + encoded.len() + body.len());
+    let mut meta_block = Vec::new();
+    encode_block(&encoded, &mut meta_block)?;
+    let stored = meta_block.len() as u64;
+    let body_bytes =
+        (stats.rep_bytes + stats.slice_bytes + stats.literal_bytes + stats.aux_bytes) as usize;
+    let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + meta_block.len() + body_bytes);
     bytes.extend_from_slice(&MAGIC);
     bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&[0; 12]);
-    encode_block(&encoded, &mut bytes)?;
-    let stored = bytes.len() as u64 - HEADER_BYTES;
-    bytes[20..28].copy_from_slice(&stored.to_le_bytes());
+    bytes.extend_from_slice(&stored.to_le_bytes());
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&meta_block);
     stats.directory_bytes = bytes.len() as u64;
-    bytes.extend_from_slice(&body);
+    let mut slice_iter = slices.iter().peekable();
+    for (t, block) in rep_blocks.iter().enumerate() {
+        bytes.extend_from_slice(block);
+        while let Some(slice) = slice_iter.next_if(|slice| slice.tile == t) {
+            bytes.extend_from_slice(&slice.stored);
+        }
+    }
+    for block in &lit_blocks {
+        bytes.extend_from_slice(block);
+    }
+    for chunk in &name_blocks {
+        bytes.extend_from_slice(chunk);
+    }
     Ok(EncodedCluster { bytes, stats })
 }
 
@@ -5627,18 +5690,77 @@ impl Drafted {
     }
 }
 
-/// A member while its cluster is encoded: its placement, shape and table, its codes and the seeds
-/// of each contig by position until its new bases are placed, and its pieces.
+/// Compact 12-byte internal seed (half of 24-byte `Kmer`): 64-bit hash split into two `u32`s
+/// for 4-byte alignment, plus 31-bit contig-local position and 1-bit strand flag.
+#[derive(Clone, Copy)]
+struct Seed {
+    hash_lo: u32,
+    hash_hi: u32,
+    pos_rev: u32,
+}
+
+const _: () = assert!(size_of::<Seed>() == 12);
+
+const SEED_REV_BIT: u32 = 1 << 31;
+const SEED_POS_MASK: u32 = !SEED_REV_BIT;
+
+impl Seed {
+    #[inline]
+    fn from_kmer(kmer: Kmer) -> Option<Self> {
+        let pos = u32::try_from(kmer.position).ok()?;
+        if pos & SEED_REV_BIT != 0 {
+            return None;
+        }
+        Some(Self {
+            hash_lo: kmer.hash as u32,
+            hash_hi: (kmer.hash >> 32) as u32,
+            pos_rev: pos | if kmer.reverse { SEED_REV_BIT } else { 0 },
+        })
+    }
+
+    #[inline]
+    fn hash(self) -> u64 {
+        u64::from(self.hash_lo) | (u64::from(self.hash_hi) << 32)
+    }
+
+    #[inline]
+    fn position(self) -> u64 {
+        u64::from(self.pos_rev & SEED_POS_MASK)
+    }
+
+    #[inline]
+    fn reverse(self) -> bool {
+        (self.pos_rev & SEED_REV_BIT) != 0
+    }
+
+    #[inline]
+    fn shifted(self, delta: u64) -> Self {
+        let pos = (self.pos_rev & SEED_POS_MASK) - delta as u32;
+        Self {
+            hash_lo: self.hash_lo,
+            hash_hi: self.hash_hi,
+            pos_rev: pos | (self.pos_rev & SEED_REV_BIT),
+        }
+    }
+}
+
+/// One unmapped gap `>= min_novel` retained after trimming full `codes` and `seeds` in Pass A.
+struct PendingGap {
+    contig: usize,
+    gap: Range<u64>,
+    codes: Vec<u8>,
+    seeds: Vec<Seed>,
+}
+
+/// A member while its cluster is encoded: its placement, shape, table, mapped pieces, only the
+/// trimmed `pending` gaps awaiting `add_novel`, and already-final `stashed` literal spans.
 struct Draft {
     member: u32,
     placement: Placement,
     shape: Shape,
     table: ContigTable,
-    codes: Vec<u8>,
-    seeds: Vec<Vec<Kmer>>,
     pieces: Vec<Drafted>,
-    /// Unmapped gaps >= `min_novel` computed in parallel, awaiting `add_novel`.
-    pending_gaps: Vec<(usize, Range<u64>)>,
+    pending: Vec<PendingGap>,
     /// Unmapped literal spans with their codes stashed in Pass A, avoiding a Pass B disk reread.
     stashed: Option<Vec<(Range<u64>, Vec<u8>)>>,
 }
@@ -5652,55 +5774,46 @@ struct MemberStats {
 }
 
 impl Draft {
-    /// Stashes unmapped literal spans while within the shared RAM budget, then drops `codes`/`seeds`.
-    fn stash_unmapped(&mut self, stash_left: &AtomicUsize) {
-        let kept_spans: Vec<Range<u64>> = self
-            .pieces
-            .iter()
-            .filter(|piece| !piece.literal)
-            .map(|piece| piece.entry_span(&self.table))
-            .collect();
-        let unmapped = literal_spans(kept_spans, self.table.bases());
-        let unmapped_bytes: usize = unmapped.iter().map(|&(_, len)| len as usize).sum();
-        let took = if unmapped_bytes == 0 {
-            true
-        } else {
-            stash_left
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(unmapped_bytes)
-                })
-                .is_ok()
+    /// Appends one final literal slice to `self.stashed` if within `stash_left`; on budget
+    /// exhaustion drops `self.stashed` and refunds its held bytes so Pass B rereads cleanly.
+    fn stash_span(&mut self, span: Range<u64>, codes: &[u8], stash_left: &AtomicUsize) {
+        let Some(chunks) = &mut self.stashed else {
+            return;
         };
-        if took {
-            let chunks = unmapped
-                .into_iter()
-                .map(|(start, len)| {
-                    (
-                        start..start + len,
-                        self.codes[start as usize..(start + len) as usize].to_vec(),
-                    )
-                })
-                .collect();
-            self.stashed = Some(chunks);
+        let len = codes.len();
+        if len == 0 {
+            return;
         }
-        (self.codes, self.seeds) = (Vec::new(), Vec::new());
+        let took = stash_left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len)
+            })
+            .is_ok();
+        if took {
+            chunks.push((span, codes.to_vec()));
+        } else {
+            let held: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+            stash_left.fetch_add(held, Ordering::Relaxed);
+            self.stashed = None;
+        }
     }
 
-    /// Maps the unmapped stretches of the member onto the new bases of its batch so far, then
-    /// adds the stretches still unmapped to them as exact pieces, so later members copy them.
+    /// Maps the trimmed pending gaps of the member onto the new bases of its batch so far, then
+    /// adds stretches still unmapped (`>= least`) to `fresh` as exact pieces; returns whether
+    /// `fresh` gained new bases (leaving `fresh.orient()` deferred until another draft needs it).
     fn add_novel(
         &mut self,
         fresh: &mut Reference,
         seeder: &Seeder,
         tile: u64,
         (least, min_piece): (u64, u64),
+        allow_rescue: bool,
         stash_left: &AtomicUsize,
-    ) -> Result<(), IndexError> {
-        let mut novel = Vec::new();
-        for (contig, gap) in std::mem::take(&mut self.pending_gaps) {
-            let range = self.table.contig_range(contig)?;
-            let (start, length) = (range.start, range.end - range.start);
-            let codes = &self.codes[(start + gap.start) as usize..(start + gap.end) as usize];
+    ) -> Result<bool, IndexError> {
+        let mut added = false;
+        for pg in std::mem::take(&mut self.pending) {
+            let range = self.table.contig_range(pg.contig)?;
+            let (contig_start, contig_len) = (range.start, range.end - range.start);
             let mapper = Mapper {
                 reference: &*fresh,
                 seeder,
@@ -5709,78 +5822,56 @@ impl Draft {
             };
             let found = match fresh.length() {
                 0 => Vec::new(),
-                _ => mapper.span(&seeds_within(&self.seeds[contig], &gap, fresh.k), codes),
+                _ => mapper.span(&pg.seeds, &pg.codes, allow_rescue),
             };
-            let mut covered = gap.start;
+            let mut sub_gaps = Vec::new();
+            let mut covered = 0u64;
             for mut piece in found.into_iter().filter(|piece| !piece.literal) {
-                piece.place(self.member, contig, gap.start, length);
-                let piece_end = piece.record.offset + u64::from(piece.record.length);
-                if piece.record.offset > covered {
-                    novel.push((contig, covered..piece.record.offset));
+                let rel_start = piece.record.offset;
+                let rel_end = rel_start + u64::from(piece.record.length);
+                if rel_start > covered {
+                    sub_gaps.push(covered..rel_start);
                 }
-                covered = piece_end;
+                covered = rel_end;
+                piece.place(self.member, pg.contig, pg.gap.start, contig_len);
                 self.pieces.push(piece);
             }
-            if gap.end > covered {
-                novel.push((contig, covered..gap.end));
+            let gap_len = pg.codes.len() as u64;
+            if gap_len > covered {
+                sub_gaps.push(covered..gap_len);
             }
-        }
-        let mut added = false;
-        for (contig, stretch) in novel {
-            if stretch.end - stretch.start < least {
-                continue;
-            }
-            let range = self.table.contig_range(contig)?;
-            let (start, length) = (range.start, range.end - range.start);
-            let codes =
-                &self.codes[(start + stretch.start) as usize..(start + stretch.end) as usize];
-            let seeds = seeds_within(&self.seeds[contig], &stretch, fresh.k);
-            let at = fresh.append(codes, &seeds)?;
-            added = true;
-            for mut piece in exact_pieces(at, stretch, tile, true, min_piece) {
-                piece.place(self.member, contig, 0, length);
-                self.pieces.push(piece);
-            }
-        }
-        if added {
-            fresh.orient();
-        }
-        self.stash_unmapped(stash_left);
-        Ok(())
-    }
-
-    /// The stretches of each contig that no kept piece covers, of `least` bases or more.
-    fn gaps(&self, least: u64) -> Vec<(usize, Range<u64>)> {
-        let mut kept: Vec<(usize, u64, u64)> = (self.pieces.iter())
-            .filter(|piece| !piece.literal)
-            .map(|piece| {
-                let record = &piece.record;
-                let end = record.offset + u64::from(record.length);
-                (record.contig as usize, record.offset, end)
-            })
-            .collect();
-        kept.sort_unstable();
-        let mut gaps = Vec::new();
-        let mut kept = kept.into_iter().peekable();
-        for contig in 0..self.table.contig_count() {
-            let length = self
-                .table
-                .contig_range(contig)
-                .map_or(0, |r| r.end - r.start);
-            let mut at = 0u64;
-            while let Some(&(_, start, end)) = kept.peek().filter(|piece| piece.0 == contig) {
-                if start > at {
-                    gaps.push((contig, at..start));
+            for sub in sub_gaps {
+                let sub_codes = &pg.codes[sub.start as usize..sub.end as usize];
+                let stretch = pg.gap.start + sub.start..pg.gap.start + sub.end;
+                if sub.end - sub.start < least {
+                    let entry_start = contig_start + stretch.start;
+                    self.stash_span(
+                        entry_start..entry_start + (sub.end - sub.start),
+                        sub_codes,
+                        stash_left,
+                    );
+                    continue;
                 }
-                at = at.max(end);
-                kept.next();
-            }
-            if length > at {
-                gaps.push((contig, at..length));
+                let seeds = seeds_within(&pg.seeds, &sub, fresh.k);
+                let at = fresh.append(sub_codes, &seeds)?;
+                added = true;
+                for mut piece in exact_pieces(at, stretch, tile, true, min_piece) {
+                    piece.place(self.member, pg.contig, 0, contig_len);
+                    if piece.literal {
+                        let rel = (piece.record.offset - pg.gap.start) as usize;
+                        let len = piece.record.length as usize;
+                        let entry_start = contig_start + piece.record.offset;
+                        self.stash_span(
+                            entry_start..entry_start + len as u64,
+                            &pg.codes[rel..rel + len],
+                            stash_left,
+                        );
+                    }
+                    self.pieces.push(piece);
+                }
             }
         }
-        gaps.retain(|(_, gap)| gap.end - gap.start >= least);
-        gaps
+        Ok(added)
     }
 
     /// Sets the tiles and literal spans of the member and returns its literal base codes and stats.
@@ -5835,14 +5926,11 @@ impl Draft {
 }
 
 /// The seeds of a contig (by position) whose k-mers lie in `range`, by position from its start.
-fn seeds_within(seeds: &[Kmer], range: &Range<u64>, k: u64) -> Vec<Kmer> {
-    let first = seeds.partition_point(|kmer| kmer.position < range.start);
+fn seeds_within(seeds: &[Seed], range: &Range<u64>, k: u64) -> Vec<Seed> {
+    let first = seeds.partition_point(|seed| seed.position() < range.start);
     (seeds[first..].iter())
-        .take_while(|kmer| kmer.position + k <= range.end)
-        .map(|kmer| Kmer {
-            position: kmer.position - range.start,
-            ..*kmer
-        })
+        .take_while(|seed| seed.position() + k <= range.end)
+        .map(|seed| seed.shifted(range.start))
         .collect()
 }
 
@@ -6192,7 +6280,11 @@ impl Reference {
             codes.clear();
             codes.extend(bases.iter().map(|&b| base_code(b).unwrap_or(0)));
             seeds.clear();
-            seeder.seeds_into(bases, &mut scratch, |kmer| seeds.push(kmer));
+            seeder.seeds_into(bases, &mut scratch, |kmer| {
+                if let Some(seed) = Seed::from_kmer(kmer) {
+                    seeds.push(seed);
+                }
+            });
             reference.append(&codes, &seeds)?;
         }
         reference.orient();
@@ -6218,7 +6310,7 @@ impl Reference {
 
     /// Adds bases with codes `codes` and their seeds `seeds` (by position in them) after the last
     /// base; the reverse strand follows at `orient`. Gives the reference position of the first.
-    fn append(&mut self, codes: &[u8], seeds: &[Kmer]) -> Result<u64, IndexError> {
+    fn append(&mut self, codes: &[u8], seeds: &[Seed]) -> Result<u64, IndexError> {
         let start = self.length();
         if self.offset + start + codes.len() as u64 >= u64::from(REPEATED) {
             return Err(IndexError::Input(
@@ -6226,20 +6318,21 @@ impl Reference {
             ));
         }
         self.forward.extend_from_slice(codes);
-        for kmer in seeds {
-            let site = ((start + kmer.position) as u32, kmer.reverse);
+        for &seed in seeds {
+            let hash = seed.hash();
+            let site = ((start + seed.position()) as u32, seed.reverse());
             let Some(copies) = &mut self.copies else {
-                (self.seeds.entry(kmer.hash))
+                (self.seeds.entry(hash))
                     .and_modify(|seen| seen.0 = REPEATED)
                     .or_insert(site);
                 continue;
             };
-            match self.seeds.entry(kmer.hash) {
+            match self.seeds.entry(hash) {
                 Entry::Vacant(slot) => {
                     slot.insert(site);
                 }
                 Entry::Occupied(mut slot) => {
-                    let list = copies.entry(kmer.hash).or_default();
+                    let list = copies.entry(hash).or_default();
                     keep_copies(list, *slot.get(), [site]);
                     slot.get_mut().0 = REPEATED;
                 }
@@ -6375,53 +6468,92 @@ struct Mapper<'a> {
 }
 
 impl Mapper<'_> {
-    /// The draft of one member: its metadata and every mapped piece of every contig, cut at
-    /// reference tile boundaries. A piece that does not rebuild its member bases is literal.
+    /// The draft of one member: maps every contig onto `reference`, immediately trims full
+    /// `codes`/`seeds` down to only `pending` (`>= least`) gaps, and stashes already-final
+    /// literal spans within `stash_left`.
+    #[allow(clippy::too_many_arguments)]
     fn member(
         &self,
         contigs: EntryContigs<'_>,
         member: u32,
         form: Form,
         least: u64,
+        allow_rescue: bool,
         stash_left: &AtomicUsize,
         scratch: &mut SeedScratch,
     ) -> Result<Draft, IndexError> {
         let (shape, table, codes) = describe_codes(form, contigs)?;
-        let (mut pieces, mut seeds) = (Vec::new(), Vec::with_capacity(contigs.len()));
+        let (mut pieces, mut pending) = (Vec::new(), Vec::new());
+        let mut final_lits: Vec<Range<u64>> = Vec::new();
+        let mut final_bytes = 0usize;
         let mut start = 0usize;
+        let mut found = Vec::new();
+        let k = self.reference.k;
         for (contig, &(_, bases)) in contigs.iter().enumerate() {
+            let contig_len = bases.len() as u64;
             let contig_codes = &codes[start..start + bases.len()];
-            start += bases.len();
-            let mut found = Vec::new();
-            self.seeder
-                .seeds_into(bases, scratch, |kmer| found.push(kmer));
-            found.sort_unstable_by_key(|kmer| kmer.position);
-            for mut piece in self.span(&found, contig_codes) {
-                piece.place(member, contig, 0, bases.len() as u64);
+            found.clear();
+            self.seeder.seeds_into(bases, scratch, |kmer| {
+                if let Some(seed) = Seed::from_kmer(kmer) {
+                    found.push(seed);
+                }
+            });
+            found.sort_unstable_by_key(|seed| seed.pos_rev & SEED_POS_MASK);
+            let mark = pieces.len();
+            for mut piece in self.span(&found, contig_codes, allow_rescue) {
+                piece.place(member, contig, 0, contig_len);
                 pieces.push(piece);
             }
-            seeds.push(found);
+            let kept: Vec<Range<u64>> = pieces[mark..]
+                .iter()
+                .filter(|p| !p.literal)
+                .map(|p| p.record.offset..p.record.offset + u64::from(p.record.length))
+                .collect();
+            for (g_start, g_len) in literal_spans(kept, contig_len) {
+                let gap = g_start..g_start + g_len;
+                if g_len >= least {
+                    pending.push(PendingGap {
+                        contig,
+                        codes: contig_codes[gap.start as usize..gap.end as usize].to_vec(),
+                        seeds: seeds_within(&found, &gap, k),
+                        gap,
+                    });
+                } else {
+                    let abs = start as u64 + g_start;
+                    final_lits.push(abs..abs + g_len);
+                    final_bytes += g_len as usize;
+                }
+            }
+            start += bases.len();
         }
-        let mut draft = Draft {
+        let took = final_bytes == 0
+            || stash_left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(final_bytes)
+                })
+                .is_ok();
+        let stashed = took.then(|| {
+            final_lits
+                .into_iter()
+                .map(|span| {
+                    let chunk = codes[span.start as usize..span.end as usize].to_vec();
+                    (span, chunk)
+                })
+                .collect()
+        });
+        Ok(Draft {
             member,
             placement: Placement::default(),
             shape,
             table,
-            codes,
-            seeds,
             pieces,
-            pending_gaps: Vec::new(),
-            stashed: None,
-        };
-        draft.pending_gaps = draft.gaps(least);
-        if draft.pending_gaps.is_empty() {
-            draft.stash_unmapped(stash_left);
-        }
-        Ok(draft)
+            pending,
+            stashed,
+        })
     }
 
     /// The pieces of member bases with codes `codes` and seeds `seeds`, at offsets within them.
-    fn span(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Drafted> {
+    fn span(&self, seeds: &[Seed], codes: &[u8], allow_rescue: bool) -> Vec<Drafted> {
         let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
         for segment in build_segments(self.reference, codes, &anchors, self.min_piece) {
@@ -6433,7 +6565,7 @@ impl Mapper<'_> {
                 codes,
             ));
         }
-        if let Some(copies) = &self.reference.copies {
+        if allow_rescue && let Some(copies) = &self.reference.copies {
             self.rescue(copies, seeds, codes, &mut pieces);
         }
         pieces
@@ -6445,7 +6577,7 @@ impl Mapper<'_> {
     fn rescue(
         &self,
         copies: &FastMap<u64, Vec<(u32, bool)>>,
-        seeds: &[Kmer],
+        seeds: &[Seed],
         codes: &[u8],
         pieces: &mut Vec<Drafted>,
     ) {
@@ -6477,7 +6609,7 @@ impl Mapper<'_> {
     fn rescue_gap(
         &self,
         copies: &FastMap<u64, Vec<(u32, bool)>>,
-        seeds: &[Kmer],
+        seeds: &[Seed],
         codes: &[u8],
         gap: Range<u64>,
         tiles: &mut Vec<u64>,
@@ -6535,31 +6667,33 @@ impl Mapper<'_> {
     fn copy_anchors(
         &self,
         copies: &FastMap<u64, Vec<(u32, bool)>>,
-        seeds: &[Kmer],
+        seeds: &[Seed],
         window: &[u8],
         gap: &Range<u64>,
     ) -> Vec<Anchor> {
         let reference = self.reference;
         let (k, length) = (reference.k, reference.length());
-        let first = seeds.partition_point(|kmer| kmer.position < gap.start);
+        let first = seeds.partition_point(|seed| seed.position() < gap.start);
         let mut anchors = Vec::new();
-        for kmer in seeds[first..]
+        for &seed in seeds[first..]
             .iter()
-            .take_while(|kmer| kmer.position + k <= gap.end)
+            .take_while(|seed| seed.position() + k <= gap.end)
         {
-            let Some(sites) = copies.get(&kmer.hash) else {
+            let Some(sites) = copies.get(&seed.hash()) else {
                 continue;
             };
-            let member = kmer.position - gap.start;
-            let seed = window.get(member as usize..(member + k) as usize);
+            let member = seed.position() - gap.start;
+            let kmer_bytes = window.get(member as usize..(member + k) as usize);
             for &(position, flipped) in sites {
-                let reverse = kmer.reverse != flipped;
+                let reverse = seed.reverse() != flipped;
                 let rep = match reverse {
                     true => length - u64::from(position) - k,
                     false => u64::from(position),
                 };
                 let oriented = reference.strand(reverse);
-                if seed.is_some() && seed == oriented.get(rep as usize..(rep + k) as usize) {
+                if kmer_bytes.is_some()
+                    && kmer_bytes == oriented.get(rep as usize..(rep + k) as usize)
+                {
                     anchors.push(Anchor {
                         member,
                         reverse,
@@ -6575,27 +6709,29 @@ impl Mapper<'_> {
 
     /// The member seeds `seeds` that occur once in the reference stretch, checked base by base,
     /// in member order.
-    fn anchors(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Anchor> {
+    fn anchors(&self, seeds: &[Seed], codes: &[u8]) -> Vec<Anchor> {
         let reference = self.reference;
         let (k, length) = (reference.k, reference.length());
         let mut anchors = Vec::new();
-        for kmer in seeds {
-            let Some(&(position, flipped)) = reference.seeds.get(&kmer.hash) else {
+        for &seed in seeds {
+            let Some(&(position, flipped)) = reference.seeds.get(&seed.hash()) else {
                 continue;
             };
             if position == REPEATED {
                 continue;
             }
-            let reverse = kmer.reverse != flipped;
+            let reverse = seed.reverse() != flipped;
             let rep = match reverse {
                 true => length - u64::from(position) - k,
                 false => u64::from(position),
             };
-            let (member, oriented) = (kmer.position as usize, reference.strand(reverse));
-            let seed = codes.get(member..member + k as usize);
-            if seed.is_some() && seed == oriented.get(rep as usize..(rep + k) as usize) {
+            let member = seed.position();
+            let oriented = reference.strand(reverse);
+            let kmer_bytes = codes.get(member as usize..(member + k) as usize);
+            if kmer_bytes.is_some() && kmer_bytes == oriented.get(rep as usize..(rep + k) as usize)
+            {
                 anchors.push(Anchor {
-                    member: kmer.position,
+                    member,
                     reverse,
                     rep,
                 });
@@ -6965,7 +7101,8 @@ struct Capped {
     dropped: Vec<(usize, usize)>,
 }
 
-/// Caps one slice by turning its heaviest pieces literal until it fits `cap`.
+/// Caps one slice by trying the already-sorted original order first, only sorting by piece
+/// weight when the full slice exceeds `cap`.
 fn cap_slice(
     pieces: &[(usize, usize)],
     drafts: &[Draft],
@@ -6973,16 +7110,13 @@ fn cap_slice(
     cap: u32,
     slot_pack: bool,
 ) -> Result<Capped, IndexError> {
-    let mut order = pieces.to_vec();
-    order.sort_unstable_by_key(|&(index, at)| {
-        (Reverse(drafts[index].pieces[at].weight()), index, at)
-    });
-    let encode = |dropped: usize| -> Result<Vec<u8>, IndexError> {
-        let mut kept = order[dropped..].to_vec();
-        kept.sort_unstable();
+    let encode_kept = |kept: &[(usize, usize)]| -> Result<Vec<u8>, IndexError> {
+        if kept.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut slice = Slice::default();
         let mut ids: FastMap<&[Edit], u32> = FastMap::default();
-        for (index, at) in kept {
+        for &(index, at) in kept {
             let piece = &drafts[index].pieces[at];
             let mut record = piece.record.clone();
             record.rep_start = (u64::from(record.rep_start) % tile) as u32;
@@ -6995,34 +7129,39 @@ fn cap_slice(
             };
             slice.pieces.push(record);
         }
-        if slice.pieces.is_empty() {
-            return Ok(Vec::new());
-        }
         let encoded = slice.encode(slot_pack);
         let mut stored = Vec::new();
         encode_block(&encoded, &mut stored)?;
         Ok(stored)
     };
-    let whole = encode(0)?;
+    let whole = encode_kept(pieces)?;
     if whole.len() <= cap as usize {
-        let dropped = Vec::new();
         return Ok(Capped {
             stored: whole,
-            dropped,
+            dropped: Vec::new(),
         });
     }
+    let mut order = pieces.to_vec();
+    order.sort_unstable_by_key(|&(index, at)| {
+        (Reverse(drafts[index].pieces[at].weight()), index, at)
+    });
+    let encode_drop = |dropped: usize| -> Result<Vec<u8>, IndexError> {
+        let mut kept = order[dropped..].to_vec();
+        kept.sort_unstable();
+        encode_kept(&kept)
+    };
     // Fewer pieces give smaller slices: find few drops that fit.
     let (mut low, mut high) = (1, order.len());
     while low < high {
         let middle = (low + high) / 2;
-        match encode(middle)?.len() <= cap as usize {
+        match encode_drop(middle)?.len() <= cap as usize {
             true => high = middle,
             false => low = middle + 1,
         }
     }
     let dropped = order[..low].to_vec();
     Ok(Capped {
-        stored: encode(low)?,
+        stored: encode_drop(low)?,
         dropped,
     })
 }
