@@ -50,6 +50,8 @@ const MASK_MAX_SEEDS: u64 = 256 << 20;
 const REPLAY_RAM_CAP: usize = 128 << 20;
 /// Fast zstd level for temporary locator replay chunks.
 const REPLAY_ZSTD_LEVEL: i32 = -1;
+/// Sentinel owner index meaning an input entry is outside the current fan-out wave.
+const NO_OWNER: u16 = u16::MAX;
 
 thread_local! {
     static REPLAY_COMP: RefCell<Option<zstd::bulk::Compressor<'static>>> = const {
@@ -1936,6 +1938,300 @@ fn write_shard(
         written_main + written_overflow,
         color_sets_total,
     )
+}
+
+#[derive(Clone, Copy)]
+struct FanoutCtx<'a> {
+    input: &'a InputShard,
+    pinned: Option<&'a PinnedColors>,
+    entry_owner: &'a [(u16, u32)],
+    workers: usize,
+    window: usize,
+}
+
+/// Splits sorted input `entries` into contiguous per-output runs for one fan-out wave.
+fn partition_runs(
+    entries: &[u32],
+    entry_owner: &[(u16, u32)],
+    mapped: &mut Vec<u32>,
+    mut visit: impl FnMut(usize, Range<usize>, &[u32]) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    let (mut cur_owner, mut run_start) = (NO_OWNER, 0usize);
+    mapped.clear();
+    for (rank, &entry) in entries.iter().enumerate() {
+        let (owner, new_id) = entry_owner
+            .get(entry as usize)
+            .copied()
+            .unwrap_or((NO_OWNER, 0));
+        if owner != cur_owner {
+            if cur_owner != NO_OWNER {
+                visit(cur_owner as usize, run_start..rank, mapped)?;
+                mapped.clear();
+            }
+            (cur_owner, run_start) = (owner, rank);
+        }
+        if owner != NO_OWNER {
+            mapped.push(new_id);
+        }
+    }
+    if cur_owner != NO_OWNER {
+        visit(cur_owner as usize, run_start..entries.len(), mapped)?;
+    }
+    Ok(())
+}
+
+/// Streams every seed `(key, raw_entries)` of `ctx.input` inside `key_range` in ascending key
+/// order, optionally recording `(bucket, place_start, place_end)` spans for locator reads.
+fn visit_fanout_seeds(
+    ctx: FanoutCtx<'_>,
+    overflow: bool,
+    key_range: RangeInclusive<u64>,
+    mut spans: Option<&mut Vec<(u32, u32, u32)>>,
+    mut visit: impl FnMut(u64, &[u32]) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    let bucket_bits = if overflow {
+        ctx.input.seeds.overflow_bucket_bits()
+    } else {
+        ctx.input.seeds.bucket_bits()
+    };
+    if bucket_bits == 0 || key_range.is_empty() {
+        return Ok(());
+    }
+    let check_bits = ctx.input.seeds.widths().bits(overflow) - bucket_bits;
+    let first = (key_range.start() >> check_bits) as u32;
+    let last = (key_range.end() >> check_bits) as u32;
+    let buckets: Vec<u32> = (first..=last).collect();
+    let singletons = ctx.input.seeds.entry_count();
+    let record_spans = spans.is_some();
+    let read_all = |on_bucket: &mut dyn FnMut(
+        u32,
+        super::buckets::SketchBucket<'_>,
+    ) -> Result<(), IndexError>| {
+        if overflow {
+            ctx.input
+                .seeds
+                .read_overflow_sketch_buckets(&buckets, on_bucket)
+        } else {
+            ctx.input.seeds.read_sketch_buckets(&buckets, on_bucket)
+        }
+    };
+    if let Some(pinned) = ctx.pinned {
+        let mut decoded = Vec::new();
+        read_all(&mut |bucket, part| {
+            let prefix = u64::from(bucket) << check_bits;
+            let (mut err, mut span_start, mut span_end) = (None, None, 0u32);
+            part.for_each_seed(|place, check, color_id| {
+                if err.is_some() {
+                    return;
+                }
+                let key = prefix | check;
+                if !key_range.contains(&key) {
+                    return;
+                }
+                if record_spans {
+                    span_start.get_or_insert(place);
+                    span_end = place + 1;
+                }
+                let entries: &[u32] = if u64::from(color_id) < singletons {
+                    std::slice::from_ref(&color_id)
+                } else {
+                    decoded.clear();
+                    if let Err(error) = pinned.decode_into(ColorSetId(color_id), &mut decoded) {
+                        err = Some(error);
+                        return;
+                    }
+                    &decoded
+                };
+                if let Err(error) = visit(key, entries) {
+                    err = Some(error);
+                }
+            });
+            if let (Some(out_spans), Some(start)) = (spans.as_deref_mut(), span_start) {
+                out_spans.push((bucket, start, span_end));
+            }
+            err.map_or(Ok(()), Err)
+        })
+    } else {
+        let mut raw_seeds: Vec<(u64, ColorSetId)> = Vec::new();
+        read_all(&mut |bucket, part| {
+            let prefix = u64::from(bucket) << check_bits;
+            let (mut span_start, mut span_end) = (None, 0u32);
+            part.for_each_seed(|place, check, color_id| {
+                let key = prefix | check;
+                if key_range.contains(&key) {
+                    raw_seeds.push((key, ColorSetId(color_id)));
+                    if record_spans {
+                        span_start.get_or_insert(place);
+                        span_end = place + 1;
+                    }
+                }
+            });
+            if let (Some(out_spans), Some(start)) = (spans.as_deref_mut(), span_start) {
+                out_spans.push((bucket, start, span_end));
+            }
+            Ok(())
+        })?;
+        if raw_seeds.is_empty() {
+            return Ok(());
+        }
+        let shared =
+            (raw_seeds.iter().map(|seed| seed.1)).filter(|id| u64::from(id.0) >= singletons);
+        let sets = ctx.input.seeds.read_color_sets(shared)?;
+        for &(key, id) in &raw_seeds {
+            let entries = if u64::from(id.0) < singletons {
+                std::slice::from_ref(&id.0)
+            } else {
+                sets.entries(id)
+                    .ok_or_else(|| IndexError::format("missing color set in input shard"))?
+            };
+            visit(key, entries)?;
+        }
+        Ok(())
+    }
+}
+
+fn fanout_count(
+    ctx: FanoutCtx<'_>,
+    tier: MergeTier,
+    entry_counts: &[u32],
+    counters: &[ColorCounter],
+) -> Result<Vec<u64>, IndexError> {
+    let wave_len = counters.len();
+    let totals: Vec<AtomicU64> = (0..wave_len).map(|_| AtomicU64::new(0)).collect();
+    run_sliding_slices(
+        1usize << tier.slice_bits,
+        ctx.workers,
+        ctx.window,
+        |slice| {
+            let mut locals: Vec<_> = (0..wave_len)
+                .map(|_| LocalColorCounter::default())
+                .collect();
+            let (mut seeds, mut mapped, mut encoded) =
+                (vec![0u64; wave_len], Vec::new(), Vec::new());
+            visit_fanout_seeds(ctx, tier.overflow, tier.keys(slice), None, |_, entries| {
+                partition_runs(entries, ctx.entry_owner, &mut mapped, |out, _, members| {
+                    seeds[out] += 1;
+                    locals[out].count(members, entry_counts[out], &mut encoded)
+                })
+            })?;
+            for (out, (local, count)) in locals.into_iter().zip(seeds).enumerate() {
+                if count > 0 {
+                    totals[out].fetch_add(count, Ordering::Relaxed);
+                    counters[out].merge_local(local);
+                }
+            }
+            Ok(())
+        },
+        |_| 0,
+        |_, ()| Ok(()),
+    )?;
+    Ok(totals.iter().map(|c| c.load(Ordering::Relaxed)).collect())
+}
+
+#[derive(Default)]
+struct SketchBuf {
+    cur: Option<usize>,
+    seeds: Vec<(u64, u32)>,
+    keys: Vec<u64>,
+    done: Vec<EncodedSketchBucket>,
+}
+
+impl SketchBuf {
+    fn flush(&mut self, check_bits: u32, widths: &mut Vec<u32>) {
+        let Some(bucket) = self.cur.take() else {
+            return;
+        };
+        if self.seeds.is_empty() {
+            return;
+        }
+        let mut sketch = Vec::new();
+        encode_sketch_bucket(&self.seeds, check_bits, &mut sketch, widths);
+        self.done.push(EncodedSketchBucket {
+            bucket,
+            seeds: self.seeds.len() as u64,
+            sketch,
+            keys: std::mem::take(&mut self.keys),
+        });
+        self.seeds.clear();
+    }
+}
+
+fn fanout_sketch(
+    ctx: FanoutCtx<'_>,
+    (overflow, key_bits, slice_bits): (bool, u32, u32),
+    out_bits: &[u8],
+    colors: &[ColorTable],
+    writers: &mut [StreamingSeedWriter],
+    mut filters: Option<&mut [OverflowFilter]>,
+) -> Result<Vec<u64>, IndexError> {
+    let wave_len = writers.len();
+    let check_bits: Vec<u32> = (out_bits.iter())
+        .map(|&b| if b == 0 { 0 } else { key_bits - u32::from(b) })
+        .collect();
+    let check_masks: Vec<u64> = (check_bits.iter())
+        .map(|&bits| if bits == 0 { 0 } else { (1u64 << bits) - 1 })
+        .collect();
+    let mut written = vec![0u64; wave_len];
+    run_sliding_slices(
+        1usize << slice_bits,
+        ctx.workers,
+        ctx.window,
+        |slice| {
+            let mut bufs: Vec<SketchBuf> = (0..wave_len).map(|_| SketchBuf::default()).collect();
+            let (mut mapped, mut set_bytes, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+            let keys = slice_keys(slice, slice_bits, key_bits);
+            visit_fanout_seeds(ctx, overflow, keys, None, |key, entries| {
+                partition_runs(entries, ctx.entry_owner, &mut mapped, |out, _, members| {
+                    if out_bits[out] == 0 {
+                        return Ok(());
+                    }
+                    let bucket = (key >> check_bits[out]) as usize;
+                    if bufs[out].cur.is_some_and(|prev| prev != bucket) {
+                        bufs[out].flush(check_bits[out], &mut widths);
+                    }
+                    bufs[out].cur = Some(bucket);
+                    let id = colors[out].id_of(members, &mut set_bytes)?;
+                    bufs[out].seeds.push((key & check_masks[out], id));
+                    if overflow {
+                        bufs[out].keys.push(key);
+                    }
+                    Ok(())
+                })
+            })?;
+            Ok(bufs
+                .into_iter()
+                .enumerate()
+                .map(|(out, mut buf)| {
+                    buf.flush(check_bits[out], &mut widths);
+                    buf.done
+                })
+                .collect::<Vec<_>>())
+        },
+        |per_out| {
+            per_out
+                .iter()
+                .flat_map(|buckets| buckets.iter())
+                .map(|b| b.sketch.capacity() + b.keys.capacity() * size_of::<u64>())
+                .sum()
+        },
+        |_, per_out| {
+            for (out, buckets) in per_out.into_iter().enumerate() {
+                for bucket in buckets {
+                    if let Some(filters) = filters.as_deref_mut() {
+                        for &key in &bucket.keys {
+                            filters[out].insert(key);
+                        }
+                        writers[out].push_overflow_sketch(bucket.bucket, &bucket.sketch)?;
+                    } else {
+                        writers[out].push_sketch_bucket(bucket.bucket, &bucket.sketch)?;
+                    }
+                    written[out] += bucket.seeds;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(written)
 }
 
 /// Drops the pinned color sets of the inputs of `active` that `release` picks, also in `shards`.
