@@ -6,7 +6,7 @@
 use super::bits::BitWriter;
 use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
-use super::locator_sets::{SetCounter, SetTable, count_budget};
+use super::locator_sets::{SetCounter, SetTable, admits, count_budget};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -16,19 +16,21 @@ use crate::FastMap;
 use crate::radix::{sort_keys, sort_positions};
 use crate::seeds::KeyWidths;
 use crate::storage::lock;
+use hashbrown::HashTable;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
 use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
 const PARTITION_BITS: u32 = 12;
-/// Units that the counting pass may claim past the first unit whose postings are not merged.
-/// It keeps a slow early unit from holding the counters of thousands behind it.
-const COUNT_WINDOW: usize = 64;
+/// Units counted in parallel per round before deterministic unit-order posting merge.
+const COUNT_ROUND: usize = 32;
+/// Independent hash shards of `SeenSet` updated in parallel per round.
+const SEEN_SHARDS: usize = 16;
 /// Overflow tier spill partitions: 2^8 = 256 files (top 8 bits; next 4 bits live in run headers).
 const OVERFLOW_PARTITION_BITS: u32 = 8;
 /// Maximum records per overflow run header (28-bit count; top 4 bits carry the sub-partition).
@@ -740,78 +742,134 @@ fn for_each_key(
     Ok(())
 }
 
-/// The postings that the units of both tiers counted, merged in unit order whichever worker
-/// finishes first, so a budget keeps the same postings for every thread count. Units are
-/// claimed in order, up to `COUNT_WINDOW` past `next`, and only while few bytes wait.
-struct OrderedPostings {
-    /// The next unit to merge and the next to claim.
-    next: usize,
-    claimed: usize,
-    waiting: BTreeMap<usize, SetCounter>,
-    /// Bytes of the waiting counters, and the most past which no unit but `next` is claimed.
-    queued: usize,
-    queue: usize,
-    total: SetCounter,
-    stopped: bool,
+const SEED_A: foldhash::fast::FixedState =
+    foldhash::fast::FixedState::with_seed(0x9e37_79b9_7f4a_7c15);
+const SEED_B: foldhash::fast::FixedState =
+    foldhash::fast::FixedState::with_seed(0xbf58_476d_1ce4_e5b9);
+const PROMOTED: u32 = 1 << 31;
+
+/// Fast 64-bit fingerprint of `(lengths, values)` for Pass-2 Bloom filtering.
+#[inline]
+fn posting_tag(lengths: &[u32], values: &[u32]) -> u64 {
+    let mut a = SEED_A.build_hasher();
+    a.write_usize(lengths.len());
+    a.write(bytemuck::cast_slice::<u32, u8>(lengths));
+    a.write(bytemuck::cast_slice::<u32, u8>(values));
+    a.finish()
 }
 
-impl OrderedPostings {
-    /// Claims the next of `units` units once the window allows; `None` when all are claimed or
-    /// the count stopped.
-    fn claim(state: &(Mutex<Self>, Condvar), units: usize) -> Option<usize> {
-        let mut ordered = lock(&state.0);
-        loop {
-            if ordered.stopped || ordered.claimed >= units {
-                return None;
+/// Deterministic 128-bit fingerprint of `(lengths, values)` without encoding bytes.
+#[inline]
+fn posting_pair(lengths: &[u32], values: &[u32]) -> (u64, u64) {
+    let first = posting_tag(lengths, values);
+    let mut b = SEED_B.build_hasher();
+    b.write_usize(lengths.len());
+    b.write(bytemuck::cast_slice::<u32, u8>(lengths));
+    b.write(bytemuck::cast_slice::<u32, u8>(values));
+    (first, b.finish())
+}
+
+/// 95-bit posting fingerprint + 1-bit promoted flag (12 bytes, 4-byte aligned).
+#[derive(Clone, Copy)]
+struct SeenEntry([u32; 3]);
+
+impl SeenEntry {
+    #[inline]
+    fn new((first, second): (u64, u64), promoted: bool) -> Self {
+        let flag = if promoted { PROMOTED } else { 0 };
+        Self([
+            first as u32,
+            (first >> 32) as u32,
+            (second as u32 & !PROMOTED) | flag,
+        ])
+    }
+
+    #[inline]
+    fn primary(self) -> u64 {
+        u64::from(self.0[0]) | (u64::from(self.0[1]) << 32)
+    }
+
+    #[inline]
+    fn matches(self, (first, second): (u64, u64)) -> bool {
+        self.0[0] == first as u32
+            && self.0[1] == (first >> 32) as u32
+            && (self.0[2] & !PROMOTED) == (second as u32 & !PROMOTED)
+    }
+
+    #[inline]
+    fn promoted(self) -> bool {
+        (self.0[2] & PROMOTED) != 0
+    }
+
+    #[inline]
+    fn mark_promoted(&mut self) {
+        self.0[2] |= PROMOTED;
+    }
+}
+
+enum SeenState {
+    First,
+    Promote,
+    Promoted,
+}
+
+/// Budget-bounded set of first-seen posting fingerprints so 1-occurrence postings skip
+/// `encode_posting` and never bloat `SetCounter`.
+struct SeenSet {
+    table: HashTable<SeenEntry>,
+    budget: usize,
+}
+
+impl SeenSet {
+    fn new(budget: usize) -> Self {
+        Self {
+            table: HashTable::new(),
+            budget,
+        }
+    }
+
+    fn fits_one(&self) -> bool {
+        self.table.len() < self.table.capacity()
+            || (self.table.allocation_size().saturating_mul(2)).max(256) <= self.budget
+    }
+
+    fn record_once(&mut self, key: (u64, u64)) -> SeenState {
+        if let Some(entry) = self.table.find_mut(key.0, |entry| entry.matches(key)) {
+            return if entry.promoted() {
+                SeenState::Promoted
+            } else {
+                entry.mark_promoted();
+                SeenState::Promote
+            };
+        }
+        if self.fits_one() {
+            self.table
+                .insert_unique(key.0, SeenEntry::new(key, false), |entry| entry.primary());
+        }
+        SeenState::First
+    }
+
+    /// Marks `key` as promoted and reports whether it had one uncounted prior occurrence.
+    fn record_promoted(&mut self, key: (u64, u64)) -> bool {
+        if let Some(entry) = self.table.find_mut(key.0, |entry| entry.matches(key)) {
+            if !entry.promoted() {
+                entry.mark_promoted();
+                return true;
             }
-            let ahead = ordered.claimed < ordered.next + COUNT_WINDOW;
-            if ordered.claimed == ordered.next || (ahead && ordered.queued <= ordered.queue) {
-                ordered.claimed += 1;
-                return Some(ordered.claimed - 1);
-            }
-            ordered = (state.1.wait(ordered)).unwrap_or_else(PoisonError::into_inner);
+            return false;
         }
-    }
-
-    fn deposit(&mut self, unit: usize, counted: SetCounter) {
-        self.queued += counted.held_bytes();
-        self.waiting.insert(unit, counted);
-        while let Some(counted) = self.waiting.remove(&self.next) {
-            self.queued -= counted.held_bytes();
-            self.total.merge(&counted);
-            self.next += 1;
+        if self.fits_one() {
+            self.table
+                .insert_unique(key.0, SeenEntry::new(key, true), |entry| entry.primary());
         }
-    }
-
-    /// Stops the claims of all workers.
-    fn stop(state: &(Mutex<Self>, Condvar)) {
-        lock(&state.0).stopped = true;
-        state.1.notify_all();
+        false
     }
 }
 
-/// Stops the claims of all workers when the worker that holds it unwinds, so none waits on it.
-struct ClaimGuard<'a>(&'a (Mutex<OrderedPostings>, Condvar));
-
-impl Drop for ClaimGuard<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            OrderedPostings::stop(self.0);
-        }
-    }
-}
-
-/// The posting of the seed of `group`, records of one key sorted by entry and bin, or `None`
-/// when the seed is simple: one pair with one bin.
-fn posting_of<'a>(group: &[SpillRecord], scratch: &'a mut PostingScratch) -> Option<&'a [u8]> {
-    if group.len() == 1 {
-        return None;
-    }
+/// Extracts `(lengths, values)` for a non-simple `group` into `scratch` without encoding bytes.
+fn fill_posting(group: &[SpillRecord], scratch: &mut PostingScratch) {
     let PostingScratch {
-        lengths,
-        values,
-        deltas,
-        bytes,
+        lengths, values, ..
     } = scratch;
     lengths.clear();
     lengths.extend(
@@ -821,9 +879,19 @@ fn posting_of<'a>(group: &[SpillRecord], scratch: &'a mut PostingScratch) -> Opt
     );
     values.clear();
     values.extend(group.iter().map(|record| record.location));
+}
+
+/// Encodes `scratch.lengths` and `scratch.values` into `scratch.bytes`.
+fn encode_scratch(scratch: &mut PostingScratch) -> &[u8] {
+    let PostingScratch {
+        lengths,
+        values,
+        deltas,
+        bytes,
+    } = scratch;
     bytes.clear();
     encode_posting(lengths, values, deltas, bytes);
-    Some(bytes)
+    bytes
 }
 
 /// Buffers of the posting of one seed.
@@ -833,6 +901,64 @@ struct PostingScratch {
     values: Vec<u32>,
     deltas: Vec<u32>,
     bytes: Vec<u8>,
+}
+
+/// One distinct posting observed within a single Pass-1 unit, in first-seen key order.
+enum UnitPosting {
+    /// Seen once in this unit, absent from prior rounds, and rejected by `admits(1, _)`.
+    Once {
+        key: (u64, u64),
+        start: usize,
+        end: usize,
+    },
+    /// Repeated or single-use admitted; encoded bytes reside in `UnitOutput::arena`.
+    Promoted {
+        key: (u64, u64),
+        start: usize,
+        len: u32,
+        count: u32,
+    },
+}
+
+impl UnitPosting {
+    #[inline]
+    fn key(&self) -> (u64, u64) {
+        match *self {
+            Self::Once { key, .. } | Self::Promoted { key, .. } => key,
+        }
+    }
+}
+
+/// One promoted posting recorded by a `SeenSet` shard during Pass-1 round merge.
+#[derive(Clone, Copy)]
+struct ShardHit {
+    unit: u16,
+    order: u32,
+    start: usize,
+    len: u32,
+    add: u32,
+}
+
+/// Results of counting one spill partition, merged sequentially in unit order per round.
+struct UnitOutput {
+    tier: usize,
+    part: usize,
+    seeds: u64,
+    records: Vec<SpillRecord>,
+    events: Vec<UnitPosting>,
+    arena: Vec<u8>,
+}
+
+#[derive(Default)]
+struct CountScratch {
+    read: SpillReadScratch,
+    entries: Vec<u32>,
+    encoded: Vec<u8>,
+    local: LocalColorCounter,
+    entry_counts: Vec<u64>,
+    sparse: FastMap<u32, u64>,
+    posting: PostingScratch,
+    index: HashTable<u32>,
 }
 
 /// What the first pass over the spill counts.
@@ -856,31 +982,22 @@ fn count_color_sets(
     cache: Option<&SpillCache>,
 ) -> Result<Counted, IndexError> {
     let counter = ColorCounter::new();
-    // Half the budget for the table, half for the counters that wait to merge.
-    let postings = (
-        Mutex::new(OrderedPostings {
-            next: 0,
-            claimed: 0,
-            waiting: BTreeMap::new(),
-            queued: 0,
-            queue: budget / 2,
-            total: SetCounter::new(budget / 2),
-            stopped: false,
-        }),
-        Condvar::new(),
-    );
-    let entry_locations: Vec<AtomicU64> =
-        (0..entries as usize).map(|_| AtomicU64::new(0)).collect();
-    #[derive(Default)]
-    struct Pass1Scratch {
-        read: SpillReadScratch,
-        entries: Vec<u32>,
-        encoded: Vec<u8>,
-        local: LocalColorCounter,
-        entry_counts: Vec<u64>,
-        sparse: FastMap<u32, u64>,
-        posting: PostingScratch,
-    }
+    let (seen_budget, total_budget) = if budget == usize::MAX {
+        (usize::MAX, usize::MAX)
+    } else {
+        let seen_cap = (budget / 2).min(192 << 20);
+        let total_cap = (budget - seen_cap).min(512 << 20);
+        (seen_cap, total_cap)
+    };
+    let shard_budget = if seen_budget == usize::MAX {
+        usize::MAX
+    } else {
+        (seen_budget / SEEN_SHARDS).max(512)
+    };
+    let mut seen: Vec<SeenSet> = (0..SEEN_SHARDS)
+        .map(|_| SeenSet::new(shard_budget))
+        .collect();
+    let mut total = SetCounter::new(total_budget);
     let tiers = [
         (0, main_paths, main_split),
         (1, overflow_paths, overflow_split),
@@ -896,83 +1013,281 @@ fn count_color_sets(
     });
     let main_units = tiers[0].count();
     let units = main_units + tiers[1].count();
-    // Claim units in order of both tiers while keeping one counter per worker across them.
-    let count = || {
-        let _guard = ClaimGuard(&postings);
-        let mut scratch = Pass1Scratch::default();
-        if entries <= DENSE_ENTRIES {
-            scratch.entry_counts.resize(entries as usize, 0);
-        }
-        let mut counts = [0u64; 2];
-        let unit_budget = (budget / 2) / COUNT_WINDOW;
-        while let Some(unit) = OrderedPostings::claim(&postings, units) {
-            let tier = usize::from(unit >= main_units);
-            let part = unit - tier * main_units;
-            let seeds = &mut counts[tier];
-            tiers[tier].read_into(part, &mut scratch.read)?;
-            let mut counted = SetCounter::new(unit_budget);
-            for_each_key(
-                &scratch.read.records,
-                &mut scratch.entries,
-                |_, members, group| {
-                    *seeds += 1;
-                    if locators && let Some(posting) = posting_of(group, &mut scratch.posting) {
-                        counted.add(posting, 1);
+    let all_units: Vec<usize> = (0..units).collect();
+    let pool: Mutex<Vec<CountScratch>> = Mutex::new(Vec::new());
+    let mut seeds = [0u64; 2];
+    let mut shard_lists: [Vec<(u16, u32)>; SEEN_SHARDS] = std::array::from_fn(|_| Vec::new());
+    let chunk_size = (COUNT_ROUND / rayon::current_num_threads().max(1)).clamp(1, 8);
+    // Fixed rounds scan units lock-free, update `seen` across 16 shards in parallel, then merge
+    // only promoted postings into `total` in strict `(unit, event)` order.
+    for round in all_units.chunks(COUNT_ROUND) {
+        let batches = round
+            .par_chunks(chunk_size)
+            .map(|batch| {
+                let mut scratch = lock(&pool).pop().unwrap_or_else(|| {
+                    let mut s = CountScratch::default();
+                    if entries <= DENSE_ENTRIES {
+                        s.entry_counts.resize(entries as usize, 0);
                     }
-                    scratch
-                        .local
-                        .count(members, entries as u32, &mut scratch.encoded)?;
-                    if scratch.local.arena_bytes() >= LOCAL_FLUSH_BYTES {
-                        counter.merge_local(std::mem::take(&mut scratch.local));
-                    }
-                    for record in group {
-                        if let Some(count) = scratch.entry_counts.get_mut(record.entry as usize) {
-                            *count += 1;
-                        } else {
-                            *scratch.sparse.entry(record.entry).or_default() += 1;
+                    s
+                });
+                let mut out = Vec::with_capacity(batch.len());
+                let mut err = None;
+                for &unit in batch {
+                    match count_unit(
+                        (&tiers, main_units, unit),
+                        (entries, locators),
+                        &counter,
+                        &mut scratch,
+                    ) {
+                        Ok(item) => out.push(item),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
                         }
                     }
-                    Ok(())
-                },
-            )?;
-            if let Some(cache) = cache {
-                cache.put(tier, part, &mut scratch.read.records);
+                }
+                lock(&pool).push(scratch);
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            })
+            .collect::<Result<Vec<Vec<UnitOutput>>, IndexError>>()?;
+        let mut outputs: Vec<UnitOutput> = batches.into_iter().flatten().collect();
+        for (u, out) in outputs.iter().enumerate() {
+            seeds[out.tier] += out.seeds;
+            for (idx, event) in out.events.iter().enumerate() {
+                let s = (event.key().0 >> 60) as usize;
+                shard_lists[s].push((u as u16, idx as u32));
             }
-            lock(&postings.0).deposit(unit, counted);
-            postings.1.notify_all();
         }
-        counter.merge_local(scratch.local);
-        for (slot, count) in entry_locations.iter().zip(scratch.entry_counts) {
-            if count != 0 {
-                slot.fetch_add(count, Ordering::Relaxed);
+        if locators {
+            let total_events: usize = shard_lists.iter().map(Vec::len).sum();
+            if total_events > 0 {
+                let run_shard = |(list, shard): (&Vec<(u16, u32)>, &mut SeenSet)| {
+                    let mut scratch = PostingScratch::default();
+                    let mut hits = Vec::new();
+                    let mut arena = Vec::new();
+                    for &(unit, order) in list {
+                        let out = &outputs[unit as usize];
+                        match out.events[order as usize] {
+                            UnitPosting::Promoted {
+                                key,
+                                start,
+                                len,
+                                count,
+                            } => {
+                                let prior = shard.record_promoted(key);
+                                hits.push(ShardHit {
+                                    unit,
+                                    order,
+                                    start,
+                                    len,
+                                    add: count + u32::from(prior),
+                                });
+                            }
+                            UnitPosting::Once { key, start, end } => match shard.record_once(key) {
+                                SeenState::First => {}
+                                state => {
+                                    let add = if matches!(state, SeenState::Promote) {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    fill_posting(&out.records[start..end], &mut scratch);
+                                    let bytes = encode_scratch(&mut scratch);
+                                    let at = arena.len();
+                                    arena.extend_from_slice(bytes);
+                                    hits.push(ShardHit {
+                                        unit,
+                                        order,
+                                        start: at | (1 << (usize::BITS - 1)),
+                                        len: bytes.len() as u32,
+                                        add,
+                                    });
+                                }
+                            },
+                        }
+                    }
+                    (hits, arena)
+                };
+                let promoted: Vec<(Vec<ShardHit>, Vec<u8>)> = if total_events >= 4_096 {
+                    shard_lists
+                        .par_iter()
+                        .zip(seen.par_iter_mut())
+                        .map(run_shard)
+                        .collect()
+                } else {
+                    shard_lists
+                        .iter()
+                        .zip(seen.iter_mut())
+                        .map(run_shard)
+                        .collect()
+                };
+                let mut order: Vec<(u8, ShardHit)> = Vec::new();
+                for (s, (hits, _)) in promoted.iter().enumerate() {
+                    for &hit in hits {
+                        order.push((s as u8, hit));
+                    }
+                }
+                order.sort_unstable_by_key(|&(_, hit)| (hit.unit, hit.order));
+                let local_flag = 1usize << (usize::BITS - 1);
+                for (s, hit) in order {
+                    let bytes = if (hit.start & local_flag) != 0 {
+                        let at = hit.start & !local_flag;
+                        &promoted[s as usize].1[at..at + hit.len as usize]
+                    } else {
+                        &outputs[hit.unit as usize].arena[hit.start..hit.start + hit.len as usize]
+                    };
+                    total.add(bytes, hit.add);
+                }
+                for list in &mut shard_lists {
+                    list.clear();
+                }
             }
+        }
+        if let Some(cache) = cache {
+            for out in &mut outputs {
+                cache.put(out.tier, out.part, &mut out.records);
+            }
+        }
+    }
+    // Drop `seen` before `SetCounter::finish` rebuilds `SetTable`'s index so RAM does not stack.
+    drop(seen);
+    let mut per_entry = vec![0u64; entries as usize];
+    for scratch in pool.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        counter.merge_local(scratch.local);
+        for (slot, count) in per_entry.iter_mut().zip(scratch.entry_counts) {
+            *slot += count;
         }
         for (entry, count) in scratch.sparse {
-            if let Some(slot) = entry_locations.get(entry as usize) {
-                slot.fetch_add(count, Ordering::Relaxed);
+            if let Some(slot) = per_entry.get_mut(entry as usize) {
+                *slot += count;
             }
         }
-        Ok::<_, IndexError>(counts)
-    };
-    let totals = rayon::broadcast(|_| count().inspect_err(|_| OrderedPostings::stop(&postings)));
-    let (mut main_seeds, mut overflow_seeds) = (0, 0);
-    for total in totals {
-        let [main, overflow] = total?;
-        main_seeds += main;
-        overflow_seeds += overflow;
     }
-    let per_entry: Vec<u64> = entry_locations
-        .into_iter()
-        .map(AtomicU64::into_inner)
-        .collect();
-    let postings = (postings.0)
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+    let postings = if total.held_bytes() == 0 {
+        SetTable::default()
+    } else {
+        total.finish()
+    };
     Ok(Counted {
         colors: counter.finish(entries as u32)?,
-        postings: postings.total.finish(),
-        seeds: (main_seeds, overflow_seeds),
+        postings,
+        seeds: (seeds[0], seeds[1]),
         entry_locations: per_entry,
+    })
+}
+
+/// Scans one spill partition in parallel, deduplicating local postings without touching `seen`.
+fn count_unit(
+    (tiers, main_units, unit): (&[Units<'_>; 2], usize, usize),
+    (entries, locators): (u64, bool),
+    counter: &ColorCounter,
+    scratch: &mut CountScratch,
+) -> Result<UnitOutput, IndexError> {
+    let tier = usize::from(unit >= main_units);
+    let part = unit - tier * main_units;
+    tiers[tier].read_into(part, &mut scratch.read)?;
+    scratch.index.clear();
+    let mut events: Vec<UnitPosting> = Vec::new();
+    let mut arena: Vec<u8> = Vec::new();
+    let mut unit_seeds = 0u64;
+    let mut rec_start = 0usize;
+    for group in scratch.read.records.chunk_by(|a, b| a.key == b.key) {
+        let rec_end = rec_start + group.len();
+        unit_seeds += 1;
+        scratch.entries.clear();
+        if locators && group.len() > 1 {
+            scratch.posting.lengths.clear();
+            scratch.posting.values.clear();
+            let mut prev = u32::MAX;
+            for record in group {
+                if record.entry != prev {
+                    scratch.entries.push(record.entry);
+                    scratch.posting.lengths.push(1);
+                    prev = record.entry;
+                } else if let Some(last) = scratch.posting.lengths.last_mut() {
+                    *last += 1;
+                }
+                scratch.posting.values.push(record.location);
+            }
+            let key = posting_pair(&scratch.posting.lengths, &scratch.posting.values);
+            if let Some(&idx) = scratch
+                .index
+                .find(key.0, |&idx| events[idx as usize].key() == key)
+            {
+                let slot = &mut events[idx as usize];
+                match slot {
+                    UnitPosting::Promoted { count, .. } => {
+                        *count = count.saturating_add(1);
+                    }
+                    UnitPosting::Once { .. } => {
+                        let bytes = encode_scratch(&mut scratch.posting);
+                        let start = arena.len();
+                        arena.extend_from_slice(bytes);
+                        *slot = UnitPosting::Promoted {
+                            key,
+                            start,
+                            len: bytes.len() as u32,
+                            count: 2,
+                        };
+                    }
+                }
+            } else {
+                let single_ok = scratch.posting.lengths.len() >= 8
+                    && scratch.posting.values.len() >= 24
+                    && admits(1, encode_scratch(&mut scratch.posting));
+                let event = if single_ok {
+                    let start = arena.len();
+                    arena.extend_from_slice(&scratch.posting.bytes);
+                    UnitPosting::Promoted {
+                        key,
+                        start,
+                        len: scratch.posting.bytes.len() as u32,
+                        count: 1,
+                    }
+                } else {
+                    UnitPosting::Once {
+                        key,
+                        start: rec_start,
+                        end: rec_end,
+                    }
+                };
+                let idx = events.len() as u32;
+                events.push(event);
+                scratch
+                    .index
+                    .insert_unique(key.0, idx, |&i| events[i as usize].key().0);
+            }
+        } else {
+            scratch.entries.extend(group.iter().map(|r| r.entry));
+            scratch.entries.dedup();
+        }
+        scratch
+            .local
+            .count(&scratch.entries, entries as u32, &mut scratch.encoded)?;
+        if scratch.local.arena_bytes() >= LOCAL_FLUSH_BYTES {
+            counter.merge_local(std::mem::take(&mut scratch.local));
+        }
+        for record in group {
+            if let Some(count) = scratch.entry_counts.get_mut(record.entry as usize) {
+                *count += 1;
+            } else {
+                *scratch.sparse.entry(record.entry).or_default() += 1;
+            }
+        }
+        rec_start = rec_end;
+    }
+    let records = std::mem::take(&mut scratch.read.records);
+    Ok(UnitOutput {
+        tier,
+        part,
+        seeds: unit_seeds,
+        records,
+        events,
+        arena,
     })
 }
 
