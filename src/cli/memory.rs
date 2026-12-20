@@ -539,10 +539,10 @@ mod tests {
     #[test]
     fn held_within_tables() {
         let (mib, gib) = (1u64 << 20, 1u64 << 30);
-        // 16 GiB free: 1,600 MiB of tables, capped at 256 MiB for decoded blocks and a third for packs.
+        // 16 GiB free: 1,600 MiB of tables, capped at 128 MiB decoded blocks and 192 MiB packs.
         let plan = MemoryPlan::of(Some(16 * gib), 0, 1);
         assert_eq!(plan.tables, 1_600 * mib);
-        assert_eq!(plan.held(0), 256 * mib + 1_600 * mib / 3);
+        assert_eq!(plan.held(0), 128 * mib + 192 * mib);
         for pages in [0, 64 * mib, plan.tables - 1, plan.tables, 2 * plan.tables] {
             assert!(plan.held(pages) <= plan.joint(pages), "{pages}");
         }

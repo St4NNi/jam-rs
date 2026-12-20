@@ -94,6 +94,7 @@ impl ContigTables {
     }
 
     fn clear_postings(&self) {
+        self.postings_room.clear();
         let mut slots = crate::storage::lock(&self.postings);
         slots.retain(|(weak, blocks)| match weak.upgrade() {
             Some(slot) => {
@@ -263,11 +264,9 @@ fn table_weight(kept: &KeptTable) -> usize {
 /// Bytes of open cluster and slot pack directories that all shards opened without tables keep
 /// together; past them the least used close and open again on use. A directory larger than this
 /// is shared only while a reader holds it.
-pub(crate) const PACK_BYTES: usize = 256 << 20;
+pub(crate) const PACK_BYTES: usize = 192 << 20;
 
-/// The bytes of open directories beside tables of `bytes`. A query reaches most slot packs of a
-/// metagenome shard from every sample, so a pool that holds fewer opens each again per sample:
-/// 1,200 packs of 100 samples take about 230 MiB.
+/// The bytes of open directories beside tables of `bytes`.
 fn pool_bytes(bytes: usize) -> usize {
     (bytes / 3).max(bytes.min(PACK_BYTES))
 }
@@ -275,10 +274,12 @@ fn pool_bytes(bytes: usize) -> usize {
 /// The least bytes of open directories, and of decoded blocks, in a joint budget: with fewer,
 /// each sample opens its packs again. A budget below twice this halves between the two.
 pub(crate) const READER_FLOOR: usize = 32 << 20;
-/// Upper caps for joint budget shares so large hosts never bloat RSS with multi-GiB caches.
-const DECODED_CAP: usize = 256 << 20;
-const PACKS_CAP: usize = 768 << 20;
+/// Upper caps for joint budget shares: keep decoded/packs/postings tight while preserving a
+/// 512 MiB lazy cap for dense 95M-contig `ContigTable`+`Placement` shards.
+const DECODED_CAP: usize = 128 << 20;
+const PACKS_CAP: usize = 192 << 20;
 const TABLES_CAP: usize = 512 << 20;
+const POSTINGS_CAP: usize = POSTING_LIMIT as usize;
 
 /// One budget split among contig tables, open directories, decoded blocks and posting blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,7 +293,7 @@ pub(crate) struct Shares {
 impl Shares {
     /// The shares of `total` bytes: decoded blocks a quarter up to `DECODED_CAP`, open
     /// directories a third (or half of `PACK_BYTES`) up to `PACKS_CAP`, each at least `floor`,
-    /// postings a quarter of the rest up to `POSTING_LIMIT`, and tables the rest up to `TABLES_CAP`.
+    /// postings a quarter of the rest up to `POSTINGS_CAP`, and tables the rest up to `TABLES_CAP`.
     pub(crate) fn of(total: usize) -> Self {
         let floor = READER_FLOOR.min(total / 2);
         let decoded = (total / 4).max(floor).min(DECODED_CAP);
@@ -301,7 +302,7 @@ impl Shares {
             .max(floor)
             .min(PACKS_CAP);
         let rest = total.saturating_sub(decoded + packs);
-        let postings = (rest / 4).min(POSTING_LIMIT as usize);
+        let postings = (rest / 4).min(POSTINGS_CAP);
         let tables = (rest - postings).min(TABLES_CAP);
         Self {
             tables,
@@ -598,6 +599,8 @@ impl SlotPacks {
 
 /// Slot packs whose headers and directories one batch of reads asks for at once.
 const OPEN_BATCH: usize = 64;
+/// Tighter eager pack-open cap per hint batch on CephFS so sparse queries skip unused packs.
+const CEPH_OPEN_CAP: usize = 32;
 
 /// Bytes that an open slot pack takes, with margin: 4 KiB and 6 per stored byte of its
 /// directory. Compact 8,192-slot metagenome packs take ~4.0-4.4 per stored byte.
@@ -1137,7 +1140,7 @@ impl Shard {
                 Some(_) if can_mix => {
                     let ranges: Vec<_> = ranges.into_iter().collect();
                     if slow || !ranges.is_empty() {
-                        mixed_entries.push((entry, slow, ranges));
+                        mixed_entries.push((entry, ranges));
                     }
                 }
                 Some(_) => {}
@@ -1199,14 +1202,14 @@ impl Shard {
     /// the slots of all of them that the decoded cache lacks, joined across slots.
     fn mixed_hints(
         &self,
-        entries: Vec<(u32, bool, Vec<Range<u64>>)>,
+        entries: Vec<(u32, Vec<Range<u64>>)>,
         flank: u64,
     ) -> Vec<(usize, Vec<(u64, u64)>)> {
         let Some(packs) = self.packs.as_ref().filter(|_| !entries.is_empty()) else {
             return Vec::new();
         };
         // The tables and maps read here are kept for the search, as `packed` keeps them.
-        let view = |(entry, slow, ranges): (u32, bool, Vec<Range<u64>>)| {
+        let view = |(entry, ranges): (u32, Vec<Range<u64>>)| {
             let (_, sequence) = self.stored_record(entry).ok()?;
             let packed = self.mixed_view(entry).ok()??;
             let reads = if flank == 0 {
@@ -1228,49 +1231,50 @@ impl Shard {
                 }
                 packed.mixed_reads(&windows)?
             };
-            Some((sequence.file, sequence.offset, slow, reads))
+            Some((sequence.file, sequence.offset, reads))
         };
         let views: Vec<_> = match entries.len() {
             1 => entries.into_iter().filter_map(view).collect(),
             _ => entries.into_par_iter().filter_map(view).collect(),
         };
-        type SlotHint = (bool, Vec<(usize, Range<u64>)>);
+        type SlotHint = Vec<(usize, Range<u64>)>;
         let mut slots = BTreeMap::<u32, SlotHint>::new();
         let mut hints = Vec::new();
-        for (file, offset, slow, reads) in views {
+        for (file, offset, reads) in views {
             let frames = reads.frames.into_iter();
             hints.push((
                 file,
                 frames.map(|r| (offset + r.start, offset + r.end)).collect(),
             ));
             for (cluster, requests) in reads.slots {
-                let slot = slots.entry(cluster).or_insert_with(|| (false, Vec::new()));
-                slot.0 |= slow;
-                slot.1.extend(requests);
+                slots.entry(cluster).or_default().extend(requests);
             }
         }
-        // Slow storage opens all targeted packs within pool room; local NVMe bounds pre-opens
-        // per hint batch so whole-sample hints never stall opening every pack up front.
-        let mut local_opens = 0usize;
-        let to_open: Vec<u32> = slots
+        // Bound eager pack opens per hint batch (including CephFS) so broad queries do not
+        // over-fetch hundreds of unused packs; remaining packs still get metadata hints below.
+        let open_cap = if self.files.on_ceph {
+            CEPH_OPEN_CAP
+        } else {
+            OPEN_BATCH
+        };
+        let mut candidates: Vec<(usize, u32)> = slots
             .iter()
-            .filter_map(|(&cluster, &(slow, _))| {
-                if packs.open_already(cluster).is_some() {
-                    return None;
-                }
-                if slow {
-                    return Some(cluster);
-                }
-                if local_opens < OPEN_BATCH {
-                    local_opens += 1;
-                    Some(cluster)
-                } else {
-                    None
-                }
+            .filter_map(|(&cluster, requests)| {
+                packs
+                    .open_already(cluster)
+                    .is_none()
+                    .then_some((requests.len(), cluster))
             })
             .collect();
+        if candidates.len() > open_cap {
+            candidates
+                .select_nth_unstable_by(open_cap, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            candidates.truncate(open_cap);
+            candidates.sort_unstable_by_key(|&(_, cluster)| cluster);
+        }
+        let to_open: Vec<u32> = candidates.into_iter().map(|(_, c)| c).collect();
         packs.open_batch(&to_open);
-        let plan = |(cluster, (_, requests)): (u32, SlotHint)| {
+        let plan = |(cluster, requests): (u32, SlotHint)| {
             let record = &packs.slot(cluster).ok()?.record;
             let at = record.offset;
             if let Some(pack) = packs.open_already(cluster) {
@@ -2788,7 +2792,7 @@ mod tests {
     #[test]
     fn pool_follows_tables() {
         assert_eq!(
-            [0, 64 << 20, 600 << 20].map(pool_bytes),
+            [0, 64 << 20, 500 << 20].map(pool_bytes),
             [0, 64 << 20, PACK_BYTES]
         );
         assert!(pool_bytes(1_500 << 20) >= 2 * 1_200 * (200 << 10));
@@ -2796,9 +2800,9 @@ mod tests {
         assert_eq!(tables.packs.bytes(), 500 << 20);
     }
 
-    /// One joint budget holds the tables, open directories and decoded blocks together, each
-    /// reader at least its floor; the plan of a 16 GiB machine still keeps two metagenome
-    /// shards of 1,200 packs open, and a smaller budget leaves no larger share anywhere.
+    /// One joint budget holds the tables, open directories, decoded blocks and postings together,
+    /// each reader at least its floor, capped tightly for decoded/packs/postings while keeping
+    /// the 512 MiB lazy table cap.
     #[test]
     fn joint_budget_holds() {
         let (mib, gib) = (1usize << 20, 1usize << 30);
@@ -2811,13 +2815,14 @@ mod tests {
             assert!(shares.packs >= READER_FLOOR && shares.decoded >= READER_FLOOR);
         }
         let sixteen = Shares::of(1_600 * mib);
-        assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
-        assert_eq!(sixteen.decoded, 256 * mib);
+        assert_eq!(sixteen.packs, 192 * mib);
+        assert_eq!(sixteen.decoded, 128 * mib);
         assert_eq!(sixteen.tables, 512 * mib);
+        assert_eq!(sixteen.postings, 64 * mib);
         let capped = Shares::of(16 * gib);
         assert_eq!(
             (capped.decoded, capped.packs, capped.tables, capped.postings),
-            (256 * mib, 768 * mib, 512 * mib, POSTING_LIMIT as usize)
+            (128 * mib, 192 * mib, 512 * mib, POSTING_LIMIT as usize)
         );
         let held = ContigTables::held_share(1_600 * mib);
         assert_eq!(held, sixteen.decoded + sixteen.packs);
@@ -2827,8 +2832,8 @@ mod tests {
             tables.packs.bytes(),
             tables.postings_room.limit(),
         );
-        tables.share(gib);
-        let small = Shares::of(gib);
+        tables.share(256 * mib);
+        let small = Shares::of(256 * mib);
         assert_eq!(
             (
                 tables.bytes(),

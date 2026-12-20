@@ -665,7 +665,73 @@ impl ShardFiles {
     }
 }
 
-use super::packed::{PackedSequence, PackedSpan};
+use super::packed::{CleanPackedView, PackedSequence, PackedSpan};
+
+/// Phase-normalized stream of 32-base 2-bit words over a verified [`CleanPackedView`].
+struct ViewWords<'a>(&'a [&'a [u8]], usize, &'a [u8], u32, usize);
+
+impl<'a> ViewWords<'a> {
+    fn new(view: CleanPackedView<'a>) -> Self {
+        let data = if view.len == 0 {
+            &[][..]
+        } else {
+            &view.chunks[0][view.first_base_offset / 4..]
+        };
+        Self(
+            view.chunks,
+            0,
+            data,
+            ((view.first_base_offset & 3) * 2) as u32,
+            view.len,
+        )
+    }
+
+    fn take(&mut self, advance: bool) -> u8 {
+        while self.2.is_empty() {
+            self.1 += 1;
+            self.2 = self.0[self.1];
+        }
+        let byte = self.2[0];
+        if advance {
+            self.2 = &self.2[1..];
+        }
+        byte
+    }
+}
+
+impl Iterator for ViewWords<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let count = self.4.min(32);
+        if count == 0 {
+            return None;
+        }
+        self.4 -= count;
+        let need = (self.3 as usize + 2 * count).div_ceil(8);
+        let (low, extra) = if self.2.len() >= need.max(8) {
+            let low = u64::from_le_bytes(self.2[..8].try_into().unwrap());
+            let extra = if need == 9 { self.2[8] } else { 0 };
+            self.2 = &self.2[8..];
+            (low, extra)
+        } else {
+            let mut bytes = [0u8; 9];
+            for slot in &mut bytes[..need.min(8)] {
+                *slot = self.take(true);
+            }
+            if need == 9 {
+                bytes[8] = self.take(count < 32);
+            }
+            (u64::from_le_bytes(bytes[..8].try_into().unwrap()), bytes[8])
+        };
+        let raw = ((u128::from(low) | (u128::from(extra) << 64)) >> self.3) as u64;
+        Some(if count == 32 {
+            raw
+        } else {
+            raw & ((1u64 << (2 * count)) - 1)
+        })
+    }
+}
 
 /// Phase-normalized stream of 32-base 2-bit words over packed blocks, skipping 4-byte CRCs.
 struct PackedWords<'a>(&'a PackedSpan<'a>, usize, &'a [u8], u32, usize);
@@ -740,9 +806,20 @@ impl Iterator for PackedWords<'_> {
 
 impl PackedSequence {
     /// Phase-normalized 2-bit hash of a clean packed window, independent of `.jamseq` alignment.
+    /// Tries zero-copy `visit_clean_packed` first so compressed standalone entries skip ASCII
+    /// unpack and CRC repack.
     pub(crate) fn packed_window_hash(&self, contig: usize, range: Range<u64>) -> Option<u64> {
         use std::hash::Hasher;
         let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+        match self.visit_clean_packed(contig, range.clone(), |view| {
+            let mut hasher = crate::fast_hasher();
+            ViewWords::new(view).for_each(|word| hasher.write_u64(word));
+            hasher.finish()
+        }) {
+            Ok(Some(hash)) => return Some(hash),
+            Err(_) => return None,
+            Ok(None) => {}
+        }
         self.with_packed(contig, range, |offset, span| {
             let mut hasher = crate::fast_hasher();
             PackedWords::new(&span, offset, len).for_each(|word| hasher.write_u64(word));
@@ -762,6 +839,20 @@ impl PackedSequence {
             return Some(false);
         }
         let len = usize::try_from(len).ok()?;
+        match self.visit_clean_packed(left.0, left.1.clone(), |view_a| {
+            other.visit_clean_packed(right.0, right.1.clone(), |view_b| {
+                if view_a.first_base_offset == view_b.first_base_offset
+                    && view_a.chunks == view_b.chunks
+                {
+                    return true;
+                }
+                ViewWords::new(view_a).eq(ViewWords::new(view_b))
+            })
+        }) {
+            Ok(Some(Ok(Some(eq)))) => return Some(eq),
+            Err(_) | Ok(Some(Err(_))) => return Some(false),
+            Ok(None) | Ok(Some(Ok(None))) => {}
+        }
         self.with_packed(left.0, left.1, |offset_a, span_a| {
             other.with_packed(right.0, right.1.clone(), |offset_b, span_b| {
                 if offset_a == offset_b && span_a == span_b {
@@ -992,5 +1083,49 @@ mod tests {
         );
         assert_eq!(base.packed_window_hash(0, 0..17_038), None);
         assert_eq!(base.packed_window_hash(0, 17_037..u64::MAX), None);
+    }
+
+    #[test]
+    fn compressed_packed_matches() {
+        let (dir, mut prng) = (tempfile::tempdir().unwrap(), rng(9002));
+        // Single-entry repetitive > 64 KiB plasmid guarantees standalone compressed superblocks.
+        let core = b"AAAATTTTCCCCGGGG".repeat(4_500);
+        let open_one = |name: &str, seq: Vec<u8>| {
+            let sub = dir.path().join(name);
+            std::fs::create_dir_all(&sub).unwrap();
+            let _built = test_shard(&sub, &[vec![seq]]);
+            let options = ShardOptions {
+                tables: Some(Arc::new(ContigTables::joint(128 << 20))),
+                ..ShardOptions::default()
+            };
+            Shard::open_with(&Location::File(sub.join("shard.jam")), &options).unwrap()
+        };
+        let base_shard = open_one("base", core.clone());
+        let base = base_shard.packed(0).unwrap();
+        assert!(base.is_compressed());
+        let len = core.len() as u64;
+        let hash = base.packed_window_hash(0, 0..len).unwrap();
+        for pad in [1u64, 2, 3] {
+            let mut shifted = random_bases(&mut prng, pad as usize);
+            shifted.extend_from_slice(&core);
+            shifted.extend_from_slice(&[b'C'; 41]);
+            let other_shard = open_one(&format!("pad{pad}"), shifted);
+            let other = other_shard.packed(0).unwrap();
+            assert!(other.is_compressed());
+            assert_eq!(other.packed_window_hash(0, pad..pad + len), Some(hash));
+            assert_eq!(
+                other.packed_windows_equal((0, pad..pad + len), &base, (0, 0..len)),
+                Some(true)
+            );
+        }
+        let mut mutant = core;
+        mutant[69_500] = if mutant[69_500] == b'A' { b'G' } else { b'A' };
+        let diff_shard = open_one("diff", mutant);
+        let diff = diff_shard.packed(0).unwrap();
+        assert!(diff.is_compressed());
+        assert_eq!(
+            diff.packed_windows_equal((0, 0..len), &base, (0, 0..len)),
+            Some(false)
+        );
     }
 }
