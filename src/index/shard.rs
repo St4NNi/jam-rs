@@ -604,7 +604,7 @@ impl SlotPacks {
 
     /// Batch-reads and decodes missing `SlotPage`s across open packs so `plan_slot_reads` emits
     /// full data hints instead of stalling on per-page round trips.
-    fn warm_pages(&self, slots: &BTreeMap<u32, Vec<(usize, Range<u64>)>>) {
+    fn warm_pages(&self, slots: &BTreeMap<u32, Vec<(usize, Range<u64>)>>, advised_hint: bool) {
         if self.pool.is_paused() {
             return;
         }
@@ -612,30 +612,34 @@ impl SlotPacks {
         if budget == 0 {
             return;
         }
-        type PageJob = (u64, usize, Arc<ClusterSequence>, usize);
+        type PageJob = (u64, usize, (Arc<ClusterSequence>, usize));
         let mut by_file = BTreeMap::<usize, Vec<PageJob>>::new();
+        let mut claims = Vec::new();
+        let mut waits = Vec::new();
         let mut total_bytes = 0usize;
         for (&cluster, requests) in slots {
             let Ok(slot) = self.slot(cluster) else {
                 continue;
             };
+            let Some(source) = self.sources.get(slot.record.file).and_then(OnceLock::get) else {
+                continue;
+            };
+            if source.read_cost() == ReadCost::Request || source.is_memory_backed() {
+                continue;
+            }
             let Some(pack) = self.open_already(cluster) else {
                 continue;
             };
             let base = slot.record.offset;
-            for (page, range) in pack.missing_pages(requests) {
+            let (pages, claim, pending) = pack.claim_pages(requests, &mut total_bytes, budget);
+            claims.push(claim);
+            waits.extend(pending);
+            for (page, range) in pages {
                 let len = (range.end - range.start) as usize;
-                // Reserve ~2x stored size as decoded budget estimate so warming never thrashes.
-                let est = len.saturating_mul(2).max(4 << 10);
-                if total_bytes.saturating_add(est) > budget {
-                    break;
-                }
-                total_bytes += est;
                 by_file.entry(slot.record.file).or_default().push((
                     base + range.start,
                     len,
-                    Arc::clone(&pack),
-                    page,
+                    (Arc::clone(&pack), page),
                 ));
             }
         }
@@ -643,34 +647,31 @@ impl SlotPacks {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
             };
-            if source.read_cost() == ReadCost::Request || source.is_memory_backed() {
-                continue;
-            }
-            jobs.sort_unstable_by_key(|&(off, _, _, _)| off);
-            if source.kernel_advice() {
+            jobs.sort_unstable_by_key(|&(off, _, _)| off);
+            if advised_hint && source.kernel_advice() {
                 let mut ranges: Vec<(u64, u64)> = jobs
                     .iter()
-                    .map(|&(off, len, _, _)| (off, off.saturating_add(len as u64)))
+                    .map(|&(off, len, _)| (off, off.saturating_add(len as u64)))
                     .collect();
                 will_need_ranges(source.as_ref(), &mut ranges);
-                jobs.par_iter().for_each(|(_, _, pack, page)| {
-                    pack.warm_page(*page);
-                });
+                for (_, _, (pack, page)) in jobs {
+                    pack.warm_page(page);
+                }
                 continue;
             }
             let cost = source.read_cost();
-            let items: Vec<(u64, usize, (Arc<ClusterSequence>, usize))> = jobs
-                .into_iter()
-                .map(|(off, len, pack, page)| (off, len, (pack, page)))
-                .collect();
             read_coalesced(
                 source.as_ref(),
-                &items,
+                &jobs,
                 cost.join_gap(),
                 cost.join_limit(),
                 8 << 20,
                 |(pack, page), bytes| pack.install_page(*page, bytes),
             );
+        }
+        drop(claims);
+        for wait in waits {
+            wait.wait();
         }
     }
 
@@ -696,13 +697,15 @@ impl SlotPacks {
         if !to_open.is_empty() {
             self.open_batch(&to_open);
         }
-        self.warm_pages(slots);
+        self.warm_pages(slots, false);
         type SliceJob = (
             u64,
             usize,
             (Arc<ClusterSequence>, usize, usize, Option<usize>),
         );
         let mut by_file = BTreeMap::<usize, Vec<SliceJob>>::new();
+        let mut slice_claims = Vec::new();
+        let mut slice_waits = Vec::new();
         let mut slice_est = 0usize;
         let slice_cap = budget / 4;
         for (&cluster, requests) in slots {
@@ -713,13 +716,11 @@ impl SlotPacks {
                 continue;
             };
             let base = slot.record.offset;
-            for (tile, group, page_idx, range) in pack.missing_slices(requests) {
+            let (slices, claim, pending) = pack.claim_slices(requests, &mut slice_est, slice_cap);
+            slice_claims.push(claim);
+            slice_waits.extend(pending);
+            for (tile, group, page_idx, range) in slices {
                 let len = (range.end - range.start) as usize;
-                let est = len.saturating_mul(2).max(2 << 10);
-                if slice_est.saturating_add(est) > slice_cap {
-                    break;
-                }
-                slice_est += est;
                 by_file.entry(slot.record.file).or_default().push((
                     base + range.start,
                     len,
@@ -744,8 +745,14 @@ impl SlotPacks {
                 },
             );
         }
+        drop(slice_claims);
+        for wait in slice_waits {
+            wait.wait();
+        }
         type TileJob = (u64, usize, (Arc<ClusterSequence>, bool, usize));
         let mut tile_files = BTreeMap::<usize, Vec<TileJob>>::new();
+        let mut tile_claims = Vec::new();
+        let mut tile_waits = Vec::new();
         let mut lit_est = 0usize;
         for (&cluster, requests) in slots {
             let Ok(slot) = self.slot(cluster) else {
@@ -755,15 +762,13 @@ impl SlotPacks {
                 continue;
             };
             let base = slot.record.offset;
-            for (is_lit, tile, range) in pack.needed_tiles(requests) {
+            let (tiles, claim, pending) = pack.claim_tiles(requests, &mut lit_est, lit_cap);
+            tile_claims.push(claim);
+            for (is_lit, tile, wait) in pending {
+                tile_waits.push((pack.id(), is_lit, tile, wait));
+            }
+            for (is_lit, tile, range) in tiles {
                 let len = (range.end - range.start) as usize;
-                if is_lit {
-                    let est = len.max(8 << 10);
-                    if lit_est.saturating_add(est) > lit_cap {
-                        continue;
-                    }
-                    lit_est += est;
-                }
                 tile_files.entry(slot.record.file).or_default().push((
                     base + range.start,
                     len,
@@ -771,7 +776,7 @@ impl SlotPacks {
                 ));
             }
         }
-        let lits = Mutex::new(LitTiles::default());
+        let mut lits = LitTiles::default();
         for (file, mut jobs) in tile_files {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
@@ -786,24 +791,34 @@ impl SlotPacks {
                 16 << 20,
                 |(pack, is_lit, tile), bytes| {
                     if let Some(decoded) = pack.decode_tile_block(*is_lit, *tile, bytes) {
-                        lock(&lits).insert((pack.id(), *tile), decoded);
+                        lits.insert((pack.id(), *tile), decoded);
                     }
                 },
             );
         }
-        lits.into_inner().unwrap_or_else(|e| e.into_inner())
+        drop(tile_claims);
+        for (pack_id, is_lit, tile, wait) in tile_waits {
+            if is_lit {
+                if let Some(decoded) = wait.wait_tile() {
+                    lits.insert((pack_id, tile), decoded);
+                }
+            } else {
+                wait.wait();
+            }
+        }
+        lits
     }
 }
 
 /// Reads offset-sorted `items` in coalesced `read_ranges_at` waves (merging spans within `gap`
-/// up to `join_limit` per read and `wave_limit` bytes per wave), decoding each item in parallel.
-fn read_coalesced<T: Sync>(
+/// up to `join_limit` per read and `wave_limit` bytes per wave).
+fn read_coalesced<T>(
     source: &dyn ReadAt,
     items: &[(u64, usize, T)],
     gap: u64,
     join_limit: u64,
     wave_limit: usize,
-    visit: impl Fn(&T, &[u8]) + Sync,
+    mut visit: impl FnMut(&T, &[u8]),
 ) {
     let mut at = 0usize;
     while at < items.len() {
@@ -816,9 +831,11 @@ fn read_coalesced<T: Sync>(
             let extended = if let Some(last) = joined.last() {
                 let next_end = last.1.max(end);
                 let gap_len = off.saturating_sub(last.1);
-                let max_gap = gap
-                    .min(16 << 10)
-                    .min((*len as u64).saturating_mul(2).max(4096));
+                let max_gap = if gap >= (64 << 10) {
+                    gap
+                } else {
+                    gap.min((*len as u64).saturating_mul(2).max(4096))
+                };
                 gap_len <= max_gap && next_end.saturating_sub(last.0) <= join_limit
             } else {
                 false
@@ -861,14 +878,12 @@ fn read_coalesced<T: Sync>(
         if source.read_ranges_at(&mut reads).is_err() {
             continue;
         }
-        joined.par_iter().zip(span_starts.par_iter()).for_each(
-            |(&(j_start, _, lo, hi), &buf_at)| {
-                for (off, len, item) in &items[lo..hi] {
-                    let rel = (*off - j_start) as usize;
-                    visit(item, &raw[buf_at + rel..buf_at + rel + *len]);
-                }
-            },
-        );
+        for (&(j_start, _, lo, hi), &buf_at) in joined.iter().zip(span_starts.iter()) {
+            for (off, len, item) in &items[lo..hi] {
+                let rel = (*off - j_start) as usize;
+                visit(item, &raw[buf_at + rel..buf_at + rel + *len]);
+            }
+        }
     }
 }
 
@@ -1384,8 +1399,11 @@ impl Shard {
             let source = cluster.source();
             let cost = source.read_cost();
             type SliceItem = (u64, usize, (usize, usize, Option<usize>));
-            let mut slice_jobs: Vec<SliceItem> = cluster
-                .missing_slices(&reqs)
+            let mut slice_est = 0usize;
+            let slice_cap = self.decoded.limit_bytes() / 4;
+            let (slices, slice_claim, slice_waits) =
+                cluster.claim_slices(&reqs, &mut slice_est, slice_cap);
+            let mut slice_jobs: Vec<SliceItem> = slices
                 .into_iter()
                 .map(|(t, g, p, r)| (r.start, (r.end - r.start) as usize, (t, g, p)))
                 .collect();
@@ -1398,21 +1416,19 @@ impl Shard {
                 8 << 20,
                 |&(t, g, p), bytes| cluster.install_slice(t, g, p, bytes),
             );
-            let mut lit_est = 0usize;
-            let mut tile_jobs: Vec<(u64, usize, (bool, usize))> = Vec::new();
-            for (is_lit, tile, r) in cluster.needed_tiles(&reqs) {
-                let len = (r.end - r.start) as usize;
-                if is_lit {
-                    let est = len.max(8 << 10);
-                    if lit_est.saturating_add(est) > ENTRY_LIT_CAP {
-                        continue;
-                    }
-                    lit_est += est;
-                }
-                tile_jobs.push((r.start, len, (is_lit, tile)));
+            drop(slice_claim);
+            for wait in slice_waits {
+                wait.wait();
             }
+            let mut lit_est = 0usize;
+            let (tiles, tile_claim, tile_waits) =
+                cluster.claim_tiles(&reqs, &mut lit_est, ENTRY_LIT_CAP);
+            let mut tile_jobs: Vec<(u64, usize, (bool, usize))> = tiles
+                .into_iter()
+                .map(|(is_lit, tile, r)| (r.start, (r.end - r.start) as usize, (is_lit, tile)))
+                .collect();
             tile_jobs.sort_unstable_by_key(|&(off, _, _)| off);
-            let lits = Mutex::new(LitTiles::default());
+            let mut lits = LitTiles::default();
             read_coalesced(
                 source.as_ref(),
                 &tile_jobs,
@@ -1421,11 +1437,21 @@ impl Shard {
                 16 << 20,
                 |&(is_lit, tile), bytes| {
                     if let Some(decoded) = cluster.decode_tile_block(is_lit, tile, bytes) {
-                        lock(&lits).insert((cluster.id(), tile), decoded);
+                        lits.insert((cluster.id(), tile), decoded);
                     }
                 },
             );
-            packed.set_lits(lits.into_inner().unwrap_or_else(|e| e.into_inner()));
+            drop(tile_claim);
+            for (is_lit, tile, wait) in tile_waits {
+                if is_lit {
+                    if let Some(decoded) = wait.wait_tile() {
+                        lits.insert((cluster.id(), tile), decoded);
+                    }
+                } else {
+                    wait.wait();
+                }
+            }
+            packed.set_lits(lits);
             return;
         }
         packed.warm_own_network(windows, ENTRY_OWN_CAP);
@@ -1631,18 +1657,13 @@ impl Shard {
         }
         // Open all touched slot pack headers within the pack pool; two-level headers are tiny
         // (~1.2 KiB each), and warming their needed SlotPages enables full data read-ahead.
-        if self.is_network() {
-            let cap = (self.decoded.limit_bytes() / 4).min(32 << 20);
-            let _ = packs.warm_pack_blocks(&slots, cap);
-            return hints;
-        }
         let to_open: Vec<u32> = slots
             .keys()
             .copied()
             .filter(|&cluster| packs.open_already(cluster).is_none())
             .collect();
         packs.open_batch(&to_open);
-        packs.warm_pages(&slots);
+        packs.warm_pages(&slots, true);
         let plan = |(cluster, requests): (u32, SlotHint)| {
             let record = &packs.slot(cluster).ok()?.record;
             let at = record.offset;
