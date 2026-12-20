@@ -1885,11 +1885,22 @@ impl MixedSample {
 
 /// An entry stored in a cluster: the open cluster, the entry there, and the bases that `batch`
 /// read ahead, by their first base in entry coordinates.
-#[derive(Clone)]
 struct ClusterMember {
     cluster: Arc<ClusterSequence>,
     local: usize,
     spans: BTreeMap<u64, Arc<[u8]>>,
+    order: OnceLock<Box<[u32]>>,
+}
+
+impl Clone for ClusterMember {
+    fn clone(&self) -> Self {
+        Self {
+            cluster: self.cluster.clone(),
+            local: self.local,
+            spans: self.spans.clone(),
+            order: OnceLock::new(),
+        }
+    }
 }
 
 impl ClusterMember {
@@ -1983,6 +1994,7 @@ impl PackedSequence {
                 cluster,
                 local,
                 spans: BTreeMap::new(),
+                order: OnceLock::new(),
             }),
             mixed: None,
         })
@@ -1996,8 +2008,10 @@ impl PackedSequence {
     /// Input contig index of each stored contig when reordered; empty in input order.
     pub(crate) fn contig_order(&self) -> &[u32] {
         match &self.cluster {
-            Some(member) => member.cluster.contig_order(member.local),
-            None => &[],
+            Some(member) if member.cluster.has_order(member.local) => member
+                .order
+                .get_or_init(|| member.cluster.contig_order(member.local).into_boxed_slice()),
+            _ => &[],
         }
     }
 

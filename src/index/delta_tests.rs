@@ -32,7 +32,11 @@ fn round_trip(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> Cluster
     let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), options).unwrap();
     let total = encoded.bytes.len() as u64;
     let stats = encoded.stats;
-    let parts = stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    let parts = stats.directory_bytes
+        + stats.aux_bytes
+        + stats.rep_bytes
+        + stats.slice_bytes
+        + stats.literal_bytes;
     assert_eq!(parts, total);
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     assert_eq!(cluster.entry_count(), members.len() + 1);
@@ -587,8 +591,9 @@ fn shared_accessory_once() {
         ..DeltaOptions::default()
     };
     let separate = round_trip(&rep, &members, &literal);
-    let total =
-        |s: &ClusterStats| s.directory_bytes + s.rep_bytes + s.slice_bytes + s.literal_bytes;
+    let total = |s: &ClusterStats| {
+        s.directory_bytes + s.aux_bytes + s.rep_bytes + s.slice_bytes + s.literal_bytes
+    };
     eprintln!("accessory: shared {shared:?}, literal {separate:?}");
     assert!(shared.novel_bases <= 13_000, "{shared:?}");
     assert!(shared.literal_bases < 2_000, "{shared:?}");
@@ -692,7 +697,11 @@ fn encode_entries(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> Enc
 
 /// Stored bytes of a cluster file.
 fn total(stats: &ClusterStats) -> u64 {
-    stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes
+    stats.directory_bytes
+        + stats.aux_bytes
+        + stats.rep_bytes
+        + stats.slice_bytes
+        + stats.literal_bytes
 }
 
 /// The nonempty slices of an open cluster in file order: tile, group and stored bytes.
@@ -908,17 +917,25 @@ fn structure_damage_refused() {
     assert!(open(rewrite(&bytes, order(vec![0, 0, 1]), 0..0)).is_err());
     assert!(open(rewrite(&bytes, order(vec![0, 1]), 0..0)).is_err());
     assert!(open(rewrite_block(&bytes, |encoded| encoded.push(0), 0..0)).is_err());
-    // The last name keeps its newline.
-    let names = |lines: &'static [u8]| {
-        move |d: &mut Directory| {
-            if let Shapes::Contigs(metas) = &mut d.shapes {
-                metas[1].names = zstd::bulk::compress(lines, NAME_LEVEL).unwrap();
-            }
-        }
+    // The last name in a trailing name chunk keeps its newline.
+    let replace_chunk = |lines: &'static [u8]| {
+        let mut stored = Vec::new();
+        encode_block(lines, &mut stored).unwrap();
+        let chunk_idx = cluster.name_firsts.at(1) as usize;
+        let old = cluster.name_at.get(chunk_idx);
+        let mut out = rewrite(
+            &bytes,
+            |d| d.name_chunks[chunk_idx] = stored.len() as u32,
+            old.clone(),
+        );
+        let delta = out.len() as isize - bytes.len() as isize + (old.end - old.start) as isize;
+        let at = (old.start as isize + delta) as usize;
+        out.splice(at..at, stored);
+        out
     };
-    let named = open(rewrite(&bytes, names(b"m0\nm1\nm2\n"), 0..0)).unwrap();
+    let named = open(replace_chunk(b"m0\nm1\nm2\n")).unwrap();
     assert_eq!(named.contig_names(1).unwrap(), [&b"m0"[..], b"m1", b"m2"]);
-    let cut = open(rewrite(&bytes, names(b"m0\nm1\nm2"), 0..0)).unwrap();
+    let cut = open(replace_chunk(b"m0\nm1\nm2")).unwrap();
     assert!(cut.contig_names(1).is_err());
     // Slices: the stored slice of a tile where member 1 has two pieces, changed and re-stored.
     let t = (0..cluster.rep_at.len())
@@ -1014,8 +1031,7 @@ fn resident_directory_bytes() {
             + tables
             + 4 * cluster.lengths.len()
             + 2 * (cluster.index.tiles.len() + cluster.index.bounds.len())
-            + 8 * (cluster.rep_at.len() + cluster.literals.spans.len())
-            + cluster.names.iter().map(Vec::len).sum::<usize>();
+            + 8 * (cluster.rep_at.len() + cluster.literals.spans.len());
         let bytes = cluster.resident_bytes();
         eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
         assert!(
@@ -1848,6 +1864,8 @@ pub(crate) struct Anatomy {
     pub directory: u64,
     pub resident: u64,
     pub directory_raw: u64,
+    /// Trailing 64-contig name chunk bytes (whole-entry clusters) or slot pages (slot packs).
+    pub aux_bytes: u64,
     pub tile_lists: u64,
     pub placements: u64,
     pub shapes: u64,
@@ -1899,12 +1917,19 @@ impl Anatomy {
         self.directory_raw += raw.len() as u64;
         let lists = (
             &directory.rep_tiles,
+            &directory.raw_rep_bits,
             &directory.slice_counts,
             &directory.slice_groups,
             &directory.slice_bytes,
             &directory.literal_tiles,
+            &directory.name_chunks,
             &directory.markov_model,
         );
+        self.aux_bytes += directory
+            .name_chunks
+            .iter()
+            .map(|&n| u64::from(n))
+            .sum::<u64>();
         self.tile_lists += size(&lists);
         self.placements += size(&(
             &directory.row_counts,
@@ -2007,7 +2032,7 @@ impl Anatomy {
 
     /// The stored bytes of all files.
     pub(crate) fn stored(&self) -> u64 {
-        self.directory + self.rep_bytes + self.slice_bytes + self.literal_bytes
+        self.directory + self.aux_bytes + self.rep_bytes + self.slice_bytes + self.literal_bytes
     }
 
     /// Prints the parts, each with its share of the stored bytes, under `label`.
@@ -2635,16 +2660,98 @@ fn names_of_wanted() {
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let all = cluster.contig_names(1).unwrap();
     let picked = cluster.contig_names_of(1, &[3, 0, 3]).unwrap();
-    let expected = [(3, &all[3]), (0, &all[0]), (3, &all[3])];
-    assert!(
-        picked
-            .iter()
-            .map(|(contig, name)| (*contig, name))
-            .eq(expected)
+    assert_eq!(
+        picked,
+        vec![
+            (3, all[3].clone()),
+            (0, all[0].clone()),
+            (3, all[3].clone())
+        ]
     );
     assert!(cluster.contig_names_of(1, &[]).unwrap().is_empty());
     assert!(cluster.contig_names_of(1, &[5]).is_err());
     assert!(cluster.contig_names_of(9, &[0]).is_err());
+}
+
+/// 64-contig trailing name chunks read only the chunks touched by `contig_names_of`, and
+/// compact `u16` contig orders round-trip losslessly.
+#[test]
+fn chunked_names_selective() {
+    let mut random = rng(0x64ca);
+    let rep = random_bases(&mut random, 30_000);
+    let member: Entry = (0..200)
+        .map(|at| {
+            let start = (at * 150) % (rep.len() - 150);
+            (
+                format!("contig_{at:04}").into_bytes(),
+                rep[start..start + 150].to_vec(),
+            )
+        })
+        .collect();
+    struct Ordered<'a>(&'a [EntryContigs<'a>], Vec<u32>);
+    impl Members for Ordered<'_> {
+        fn count(&self) -> usize {
+            self.0.len()
+        }
+        fn bases(&self) -> u64 {
+            self.0.bases()
+        }
+        fn with_member<T>(
+            &self,
+            index: usize,
+            visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
+        ) -> Result<T, IndexError> {
+            self.0.with_member(index, visit)
+        }
+        fn member_order(&self, _index: usize) -> &[u32] {
+            &self.1
+        }
+    }
+    let rep_entry = one_contig("rep", rep);
+    let rep_view = borrowed(&rep_entry);
+    let mem_view = borrowed(&member);
+    let list = [mem_view.as_slice()];
+    let perm: Vec<u32> = (0..200u32).rev().collect();
+    let encoded = encode_cluster(
+        &rep_view,
+        &Ordered(&list, perm.clone()),
+        &seeder(),
+        &DeltaOptions::default(),
+    )
+    .unwrap();
+    let reads = Arc::new(Reads {
+        bytes: encoded.bytes.clone(),
+        reads: Default::default(),
+    });
+    let cluster = ClusterSequence::open_in(
+        reads.clone(),
+        encoded.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        DecodedCache::new(CACHE_BYTES),
+    )
+    .unwrap();
+    assert!(cluster.has_order(1) && cluster.contig_order(1) == perm);
+    assert!(matches!(cluster.order_vals, CompactU32::Small(_)));
+    reads.reads.lock().unwrap().clear();
+    // Asking for contigs in chunk 2 only reads chunk 2 (1 range read, not all 4 chunks).
+    let picked = cluster.contig_names_of(1, &[191, 130, 191]).unwrap();
+    assert_eq!(
+        picked,
+        vec![
+            (191, b"contig_0191".to_vec()),
+            (130, b"contig_0130".to_vec()),
+            (191, b"contig_0191".to_vec()),
+        ]
+    );
+    let read_bytes: u64 = reads
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.end - r.start)
+        .sum();
+    let ch2 = cluster.name_at.get(cluster.name_firsts.at(1) as usize + 2);
+    assert_eq!(read_bytes, ch2.end - ch2.start);
 }
 
 /// With `use_mmap` disabled (`SKIP_MMAP`), `open_in`, `read_bases`, `lend_copy_oriented` (single
@@ -2697,6 +2804,7 @@ fn delta_no_mmap() {
         }
         out
     };
+    // Single-tile and 3-tile raw rep lends work via pread without inserting Rep tiles into cache.
     let s1 = cluster
         .lend_copy_oriented(0, 1_000..3_000, None, |v, rev| (unpacked(v), rev))
         .unwrap()
