@@ -276,7 +276,7 @@ fn pool_bytes(bytes: usize) -> usize {
 pub(crate) const READER_FLOOR: usize = 32 << 20;
 /// Upper caps for joint budget shares: keep decoded/packs/postings tight while preserving a
 /// 512 MiB lazy cap for dense 95M-contig `ContigTable`+`Placement` shards.
-const DECODED_CAP: usize = 128 << 20;
+const DECODED_CAP: usize = 192 << 20;
 const PACKS_CAP: usize = 192 << 20;
 const TABLES_CAP: usize = 512 << 20;
 const POSTINGS_CAP: usize = POSTING_LIMIT as usize;
@@ -546,17 +546,19 @@ impl SlotPacks {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
             };
-            // On CLI CephFS and local NVMe, advise pack headers and open directly across threads
-            // so local files stay zero-copy through their mapping and coalesce with demand opens.
-            if source.kernel_advice() || source.read_cost() == ReadCost::Local {
+            // On CLI CephFS (`kernel_advice`) and tmpfs/RAM, advise headers (when disk/Ceph) and
+            // open directly across threads so demand opens coalesce via `get_or_open`.
+            if source.kernel_advice() || source.is_memory_backed() {
                 for batch in slots.chunks(OPEN_BATCH) {
-                    let mut ranges: Vec<(u64, u64)> = (batch.iter())
-                        .map(|slot| {
-                            let start = slot.record.offset;
-                            (start, start.saturating_add(slot.record.meta_bytes))
-                        })
-                        .collect();
-                    will_need_ranges(source.as_ref(), &mut ranges);
+                    if !source.is_memory_backed() {
+                        let mut ranges: Vec<(u64, u64)> = (batch.iter())
+                            .map(|slot| {
+                                let start = slot.record.offset;
+                                (start, start.saturating_add(slot.record.meta_bytes))
+                            })
+                            .collect();
+                        will_need_ranges(source.as_ref(), &mut ranges);
+                    }
                     batch.par_iter().for_each(|slot| {
                         let _ = slot.get_or_open(&self.pool, |record, id| {
                             open_slot_pack(source.clone(), record, id, self.decoded.clone())
@@ -570,6 +572,9 @@ impl SlotPacks {
                 let batch: Vec<&PackSlot> = (batch.iter().copied())
                     .filter(|slot| !slot.is_open(&self.pool))
                     .collect();
+                if batch.is_empty() {
+                    continue;
+                }
                 let mut metas: Vec<Vec<u8>> = (batch.iter())
                     .map(|slot| vec![0; slot.record.meta_bytes as usize])
                     .collect();
@@ -595,12 +600,107 @@ impl SlotPacks {
             }
         }
     }
+
+    /// Batch-reads and decodes missing `SlotPage`s across open packs so `plan_slot_reads` emits
+    /// full data hints instead of stalling on per-page round trips.
+    fn warm_pages(&self, slots: &BTreeMap<u32, Vec<(usize, Range<u64>)>>) {
+        if self.pool.is_paused() {
+            return;
+        }
+        let budget = self.decoded.limit_bytes() / 2;
+        if budget == 0 {
+            return;
+        }
+        type PageJob = (u64, usize, Arc<ClusterSequence>, usize);
+        let mut by_file = BTreeMap::<usize, Vec<PageJob>>::new();
+        let mut total_bytes = 0usize;
+        for (&cluster, requests) in slots {
+            let Ok(slot) = self.slot(cluster) else {
+                continue;
+            };
+            let Some(pack) = self.open_already(cluster) else {
+                continue;
+            };
+            let base = slot.record.offset;
+            for (page, range) in pack.missing_pages(requests) {
+                let len = (range.end - range.start) as usize;
+                // Reserve ~2x stored size as decoded budget estimate so warming never thrashes.
+                let est = len.saturating_mul(2).max(4 << 10);
+                if total_bytes.saturating_add(est) > budget {
+                    break;
+                }
+                total_bytes += est;
+                by_file.entry(slot.record.file).or_default().push((
+                    base + range.start,
+                    len,
+                    Arc::clone(&pack),
+                    page,
+                ));
+            }
+        }
+        for (file, mut jobs) in by_file {
+            let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
+                continue;
+            };
+            if source.read_cost() == ReadCost::Request || source.is_memory_backed() {
+                continue;
+            }
+            jobs.sort_unstable_by_key(|&(off, _, _, _)| off);
+            if source.kernel_advice() {
+                let mut ranges: Vec<(u64, u64)> = jobs
+                    .iter()
+                    .map(|&(off, len, _, _)| (off, off.saturating_add(len as u64)))
+                    .collect();
+                will_need_ranges(source.as_ref(), &mut ranges);
+                jobs.par_iter().for_each(|(_, _, pack, page)| {
+                    pack.warm_page(*page);
+                });
+                continue;
+            }
+            let mut at = 0usize;
+            while at < jobs.len() {
+                let start = at;
+                let mut wave_bytes = 0usize;
+                while at < jobs.len() {
+                    let len = jobs[at].1;
+                    if at > start
+                        && (at - start >= OPEN_BATCH || wave_bytes.saturating_add(len) > 4 << 20)
+                    {
+                        break;
+                    }
+                    wave_bytes += len;
+                    at += 1;
+                }
+                let wave = &jobs[start..at];
+                let mut raw = vec![0u8; wave_bytes];
+                let mut reads: Vec<(u64, &mut [u8])> = Vec::with_capacity(wave.len());
+                let mut rest = raw.as_mut_slice();
+                for &(off, len, _, _) in wave {
+                    let (part, tail) = rest.split_at_mut(len);
+                    rest = tail;
+                    reads.push((off, part));
+                }
+                if source.read_ranges_at(&mut reads).is_err() {
+                    continue;
+                }
+                let mut offsets = Vec::with_capacity(wave.len());
+                let mut cursor = 0usize;
+                for &(_, len, _, _) in wave {
+                    offsets.push(cursor..cursor + len);
+                    cursor += len;
+                }
+                wave.par_iter()
+                    .zip(offsets)
+                    .for_each(|((_, _, pack, page), span)| {
+                        pack.install_page(*page, &raw[span]);
+                    });
+            }
+        }
+    }
 }
 
 /// Slot packs whose headers and directories one batch of reads asks for at once.
-const OPEN_BATCH: usize = 64;
-/// Tighter eager pack-open cap per hint batch on CephFS so sparse queries skip unused packs.
-const CEPH_OPEN_CAP: usize = 32;
+const OPEN_BATCH: usize = 256;
 
 /// Bytes that an open slot pack takes, with margin: 4 KiB and 6 per stored byte of its
 /// directory. Compact 8,192-slot metagenome packs take ~4.0-4.4 per stored byte.
@@ -1007,7 +1107,7 @@ impl Shard {
         packed.mixed = mixed;
         packed.verified = checked;
         packed.advised = self.search_ceph();
-        if packed.is_compressed() {
+        if !self.is_remote() {
             packed.decoded = Some((self.decoded.clone(), self.uid, entry));
         }
         if let Some(blocks) = blocks {
@@ -1250,30 +1350,15 @@ impl Shard {
                 slots.entry(cluster).or_default().extend(requests);
             }
         }
-        // Bound eager pack opens per hint batch (including CephFS) so broad queries do not
-        // over-fetch hundreds of unused packs; remaining packs still get metadata hints below.
-        let open_cap = if self.files.on_ceph {
-            CEPH_OPEN_CAP
-        } else {
-            OPEN_BATCH
-        };
-        let mut candidates: Vec<(usize, u32)> = slots
-            .iter()
-            .filter_map(|(&cluster, requests)| {
-                packs
-                    .open_already(cluster)
-                    .is_none()
-                    .then_some((requests.len(), cluster))
-            })
+        // Open all touched slot pack headers within the pack pool; two-level headers are tiny
+        // (~1.2 KiB each), and warming their needed SlotPages enables full data read-ahead.
+        let to_open: Vec<u32> = slots
+            .keys()
+            .copied()
+            .filter(|&cluster| packs.open_already(cluster).is_none())
             .collect();
-        if candidates.len() > open_cap {
-            candidates
-                .select_nth_unstable_by(open_cap, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            candidates.truncate(open_cap);
-            candidates.sort_unstable_by_key(|&(_, cluster)| cluster);
-        }
-        let to_open: Vec<u32> = candidates.into_iter().map(|(_, c)| c).collect();
         packs.open_batch(&to_open);
+        packs.warm_pages(&slots);
         let plan = |(cluster, requests): (u32, SlotHint)| {
             let record = &packs.slot(cluster).ok()?.record;
             let at = record.offset;
@@ -1328,7 +1413,7 @@ impl Shard {
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
         packed.super_index = super_index;
         packed.mixed = Some(Arc::new(sample));
-        if packed.is_compressed() {
+        if !self.is_remote() {
             packed.decoded = Some((self.decoded.clone(), self.uid, entry));
         }
         Ok(Some(packed))
@@ -2816,13 +2901,13 @@ mod tests {
         }
         let sixteen = Shares::of(1_600 * mib);
         assert_eq!(sixteen.packs, 192 * mib);
-        assert_eq!(sixteen.decoded, 128 * mib);
+        assert_eq!(sixteen.decoded, 192 * mib);
         assert_eq!(sixteen.tables, 512 * mib);
-        assert_eq!(sixteen.postings, 64 * mib);
+        assert_eq!(sixteen.postings, 192 * mib);
         let capped = Shares::of(16 * gib);
         assert_eq!(
             (capped.decoded, capped.packs, capped.tables, capped.postings),
-            (128 * mib, 192 * mib, 512 * mib, POSTING_LIMIT as usize)
+            (192 * mib, 192 * mib, 512 * mib, POSTING_LIMIT as usize)
         );
         let held = ContigTables::held_share(1_600 * mib);
         assert_eq!(held, sixteen.decoded + sixteen.packs);

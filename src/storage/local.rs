@@ -705,8 +705,8 @@ struct CephPool(mpsc::SyncSender<ReadJob>);
 impl CephPool {
     fn shared() -> Option<&'static Self> {
         static POOL: OnceLock<Option<CephPool>> = OnceLock::new();
-        // Bound concurrent CephFS preads to 16 to hide OSD latency without client contention.
-        POOL.get_or_init(|| Self::start(16).ok()).as_ref()
+        // Bound concurrent CephFS preads to 32 to hide OSD latency without client contention.
+        POOL.get_or_init(|| Self::start(32).ok()).as_ref()
     }
 
     fn start(workers: usize) -> io::Result<Self> {

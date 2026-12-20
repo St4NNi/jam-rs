@@ -1626,25 +1626,17 @@ fn local_reps_lazy() {
             false => alone(1, all),
         };
         assert_eq!(take(), cold, "{backing:?}");
-        // Warm: local raw tiles stay uncached and read once via pread; remote stays cached.
+        // Warm: both local and remote rep tiles hit DecodedCache with zero reads.
         cluster.read_bases(1, window.clone(), &mut out).unwrap();
         assert!(out == expected);
-        let warm = match lazy {
-            true => alone(1, size(&Block::Rep(2))),
-            false => alone(0, 0),
-        };
-        assert_eq!(take(), warm, "{backing:?}");
-        // After reading entry 0: remote caches rep tiles, local raw tiles still read lazily.
+        assert_eq!(take(), alone(0, 0), "{backing:?}");
+        // After reading entry 0: cached rep tiles serve member 1 in one slice round.
         let cluster = ClusterSequence::open(source).unwrap();
         cluster.read_bases(0, 0..80_000, &mut out).unwrap();
         take();
         cluster.read_bases(1, window.clone(), &mut out).unwrap();
         assert!(out == expected);
-        let after_rep = match lazy {
-            true => alone(2, others + size(&Block::Rep(2))),
-            false => alone(1, others),
-        };
-        assert_eq!(take(), after_rep, "{backing:?}");
+        assert_eq!(take(), alone(1, others), "{backing:?}");
     }
 }
 

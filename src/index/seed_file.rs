@@ -128,7 +128,7 @@ const POSTING_WINDOW: u64 = 16 << 20;
 #[cfg(test)]
 const POSTING_WINDOW: u64 = 40 << 10;
 /// The most bytes of decoded posting blocks kept together by default (bounded LRU cache).
-pub(crate) const POSTING_LIMIT: u64 = 64 << 20;
+pub(crate) const POSTING_LIMIT: u64 = 192 << 20;
 static SHARED_ROOM: OnceLock<Arc<PostingRoom>> = OnceLock::new();
 static POSTING_FILES: AtomicU64 = AtomicU64::new(1);
 

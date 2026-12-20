@@ -2794,10 +2794,33 @@ impl ClusterSequence {
         }
     }
 
-    /// Borrows `BLOCK_RAW` reference tile `t` (mmap or `pread` scratch), verifying CRC-32 once.
+    /// Borrows `BLOCK_RAW` reference tile `t` (mmap or cached `pread`), verifying CRC-32 once.
     fn with_raw_rep(&self, tile: usize, visit: impl FnOnce(&[u8])) -> Result<bool, IndexError> {
         if !self.is_raw_rep(tile) {
             return Ok(false);
+        }
+        if !use_mmap(self.source.as_ref()) {
+            if let Some(entry) = self.decoded.get().get(&(self.id, Block::Rep(tile)))
+                && let Decoded::Tile(packed) = entry.value()
+            {
+                visit(packed);
+                return Ok(true);
+            }
+            let range = self.rep_at.get(tile);
+            let bases = self.tile_bases(tile) as usize;
+            let mut cached: Option<Arc<[u8]>> = None;
+            let mut visit = Some(visit);
+            let ok = self.with_raw_tile(range, bases, &self.verified_rep, tile, |payload| {
+                cached = Some(Arc::from(payload));
+                if let Some(f) = visit.take() {
+                    f(payload);
+                }
+            })?;
+            if let Some(packed) = cached {
+                self.decoded
+                    .insert((self.id, Block::Rep(tile)), Decoded::Tile(packed));
+            }
+            return Ok(ok);
         }
         let range = self.rep_at.get(tile);
         let bases = self.tile_bases(tile) as usize;
@@ -3393,6 +3416,8 @@ impl ClusterSequence {
                 if !verified {
                     mark_verified(&self.verified_rep, t);
                 }
+                self.decoded
+                    .insert((self.id, Block::Rep(t)), Decoded::Tile(Arc::from(payload)));
                 raw_spans[slot_i] = Some(cursor..cursor + payload.len());
                 cursor += rlen;
             }
@@ -3545,6 +3570,55 @@ impl ClusterSequence {
     /// The stored byte ranges that `read_slot` of these slot ranges needs, as for entries.
     pub(crate) fn plan_slot_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         self.plan_reads(requests)
+    }
+
+    /// Uncached `SlotPage` indices and stored pack-relative ranges touched by `requests`.
+    pub(crate) fn missing_pages(
+        &self,
+        requests: &[(usize, Range<u64>)],
+    ) -> Vec<(usize, Range<u64>)> {
+        let ClusterDir::Slots(s) = &self.dir else {
+            return Vec::new();
+        };
+        let mut pages = Vec::new();
+        for &(entry, ref range) in requests {
+            if entry == 0 || entry >= self.entry_count || range.is_empty() {
+                continue;
+            }
+            let p = (entry - 1) / SLOT_PAGE;
+            if p < s.page_at.len() && self.cached_page(p).is_none() {
+                pages.push(p);
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        pages.into_iter().map(|p| (p, s.page_at.get(p))).collect()
+    }
+
+    /// Decodes a pre-fetched `SlotPage` into `DecodedCache`; ignores errors for demand reads.
+    pub(crate) fn install_page(&self, page: usize, stored: &[u8]) {
+        if self.cached_page(page).is_some() {
+            return;
+        }
+        if let Ok(decoded) = self.decode_page(page, stored) {
+            self.decoded
+                .insert((self.id, Block::Page(page)), Decoded::Page(decoded));
+        }
+    }
+
+    /// Reads and caches `SlotPage` `page` via one positional read (for advised warm-ups).
+    pub(crate) fn warm_page(&self, page: usize) {
+        let ClusterDir::Slots(s) = &self.dir else {
+            return;
+        };
+        if page >= s.page_at.len() || self.cached_page(page).is_some() {
+            return;
+        }
+        let range = s.page_at.get(page);
+        let mut buf = vec![0u8; (range.end - range.start) as usize];
+        if self.source.read_exact_at(range.start, &mut buf).is_ok() {
+            self.install_page(page, &buf);
+        }
     }
 
     /// The blocks of one entry range, sorted, found in the resident directory alone.
@@ -4107,9 +4181,13 @@ impl DecodedCache {
         self.get().insert(key, data);
     }
 
+    pub(crate) fn limit_bytes(&self) -> usize {
+        self.limit.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        self.limit.load(Ordering::Relaxed)
+        self.limit_bytes()
     }
 
     #[cfg(test)]
