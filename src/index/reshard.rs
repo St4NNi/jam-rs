@@ -862,7 +862,7 @@ fn build_records(
     pool: &rayon::ThreadPool,
     gate: &Arc<PrefetchGate>,
 ) -> Result<Vec<ShardRecord>, IndexError> {
-    if shards.len() == 1 && groups.len() > 1 && !shards[0].seeds.has_locators() {
+    if shards.len() == 1 && groups.len() > 1 {
         return fanout_shards(
             shards,
             sources,
@@ -2129,9 +2129,11 @@ fn fanout_wave(
         .collect();
     let ov_bits: Vec<u8> = (ov_counts.iter())
         .map(|&n| {
-            (n > 0)
-                .then(|| choose_bucket_bits(n).min(widths.overflow as u8))
-                .unwrap_or(0)
+            if n == 0 {
+                0
+            } else {
+                choose_bucket_bits(n).min(widths.overflow as u8)
+            }
         })
         .collect();
     let mut writers: Vec<StreamingSeedWriter> = (0..wave_len)
@@ -2202,18 +2204,128 @@ fn fanout_wave(
         prefetch.clear_ready();
     }
     let mut records = Vec::with_capacity(wave_len);
-    for (idx, (writer, prep)) in writers.into_iter().zip(prepared).enumerate() {
-        let manifest = finish_manifest(
-            writer,
-            prep,
-            shards,
-            wave_parts[idx].sources,
-            parameters,
-            main_bits[idx],
-            written_main[idx] + written_ov[idx],
-            color_totals[idx],
+    if locators {
+        let local_spill = matches!(dest, ShardDestination::Local { .. }) && !input.is_s3();
+        let spill_dir = local_spill.then(|| options.temporary_directory.clone());
+        let per_budget = (count_budget() / 2 / wave_len).max(16 << 20);
+        let mut set_counters: Vec<SetCounter> = (0..wave_len)
+            .map(|_| SetCounter::with_seen(per_budget))
+            .collect();
+        let main_ram = if any_ov {
+            REPLAY_RAM_CAP * 3 / 4
+        } else {
+            REPLAY_RAM_CAP
+        };
+        let mut main_replays: Vec<ReplayStore> = (0..wave_len)
+            .map(|_| {
+                ReplayStore::new(
+                    1usize << main_slice_bits,
+                    main_ram / wave_len,
+                    spill_dir.clone(),
+                )
+            })
+            .collect();
+        if let Some(prefetch) = &input.prefetch {
+            prefetch.set_max_chunks(prefetch_chunks(1, LOCATOR_PREFETCH_CHUNKS));
+        }
+        fanout_locators(
+            ctx,
+            (false, widths.main, main_slice_bits),
+            &main_bits,
+            (&mut set_counters, per_budget),
+            &mut main_replays,
         )?;
-        records.push(shard_record(&wave_parts[idx], &names[idx], &manifest)?);
+        if let Some(prefetch) = &input.prefetch {
+            prefetch.clear_ready();
+        }
+        let mut ov_replays = if any_ov {
+            let mut stores: Vec<ReplayStore> = (0..wave_len)
+                .map(|_| {
+                    ReplayStore::new(
+                        1usize << ov_slice_bits,
+                        (REPLAY_RAM_CAP / 4) / wave_len,
+                        spill_dir.clone(),
+                    )
+                })
+                .collect();
+            fanout_locators(
+                ctx,
+                (true, widths.overflow, ov_slice_bits),
+                &ov_bits,
+                (&mut set_counters, per_budget),
+                &mut stores,
+            )?;
+            if let Some(prefetch) = &input.prefetch {
+                prefetch.clear_ready();
+            }
+            Some(stores.into_iter())
+        } else {
+            None
+        };
+        for (idx, (((mut writer, prep), counter), main_replay)) in writers
+            .into_iter()
+            .zip(prepared)
+            .zip(set_counters)
+            .zip(main_replays)
+            .enumerate()
+        {
+            let ov_replay = ov_replays.as_mut().and_then(Iterator::next);
+            let postings = counter.finish();
+            writer.write_postings(&postings)?;
+            let active_one = build_active_inputs(shards, wave_parts[idx].sources);
+            let tier = MergeTier {
+                overflow: false,
+                key_bits: widths.main,
+                bucket_bits: u32::from(main_bits[idx]),
+                slice_bits: main_slice_bits,
+            };
+            stream_replay(
+                &active_one,
+                tier,
+                &postings,
+                &main_replay,
+                &mut writer,
+                pool,
+            )?;
+            drop(main_replay);
+            if let Some(replay) = ov_replay
+                && ov_bits[idx] > 0
+            {
+                let ov_tier = MergeTier {
+                    overflow: true,
+                    key_bits: widths.overflow,
+                    bucket_bits: u32::from(ov_bits[idx]),
+                    slice_bits: ov_slice_bits,
+                };
+                stream_replay(&active_one, ov_tier, &postings, &replay, &mut writer, pool)?;
+            }
+            drop(postings);
+            let manifest = finish_manifest(
+                writer,
+                prep,
+                shards,
+                wave_parts[idx].sources,
+                parameters,
+                main_bits[idx],
+                written_main[idx] + written_ov[idx],
+                color_totals[idx],
+            )?;
+            records.push(shard_record(&wave_parts[idx], &names[idx], &manifest)?);
+        }
+    } else {
+        for (idx, (writer, prep)) in writers.into_iter().zip(prepared).enumerate() {
+            let manifest = finish_manifest(
+                writer,
+                prep,
+                shards,
+                wave_parts[idx].sources,
+                parameters,
+                main_bits[idx],
+                written_main[idx] + written_ov[idx],
+                color_totals[idx],
+            )?;
+            records.push(shard_record(&wave_parts[idx], &names[idx], &manifest)?);
+        }
     }
     drop(pinned);
     if is_last {
@@ -2508,6 +2620,131 @@ fn fanout_sketch(
         },
     )?;
     Ok(written)
+}
+
+#[derive(Default)]
+struct LocBuf {
+    cur: Option<usize>,
+    pairs: Vec<u32>,
+    locs: Vec<u32>,
+    vals: Vec<u32>,
+    raw: Vec<u8>,
+}
+
+impl LocBuf {
+    fn flush(&mut self, scratch: &mut (Vec<u32>, Vec<u8>), counter: &mut SetCounter) {
+        let Some(bucket) = self.cur.take() else {
+            return;
+        };
+        if self.pairs.is_empty() {
+            return;
+        }
+        append_replay(
+            bucket,
+            (&self.pairs, &self.locs, &self.vals),
+            scratch,
+            &mut self.raw,
+            |posting| counter.add(posting, 1),
+        );
+        self.pairs.clear();
+        self.locs.clear();
+        self.vals.clear();
+    }
+}
+
+fn fanout_locators(
+    ctx: FanoutCtx<'_>,
+    (overflow, key_bits, slice_bits): (bool, u32, u32),
+    out_bits: &[u8],
+    (counters, per_budget): (&mut [SetCounter], usize),
+    replays: &mut [ReplayStore],
+) -> Result<(), IndexError> {
+    let wave_len = counters.len();
+    let check_bits: Vec<u32> = (out_bits.iter())
+        .map(|&b| if b == 0 { 0 } else { key_bits - u32::from(b) })
+        .collect();
+    let slice_budget = (per_budget / LOCAL_SLICE_WINDOW).max(1 << 20);
+    run_sliding_slices(
+        1usize << slice_bits,
+        ctx.workers,
+        ctx.window,
+        |slice| {
+            let (mut spans, mut seed_offsets) = (Vec::new(), vec![0usize]);
+            let (mut seed_hits, mut mapped) = (Vec::<(u16, u32, u32, u32)>::new(), Vec::new());
+            let keys = slice_keys(slice, slice_bits, key_bits);
+            visit_fanout_seeds(ctx, overflow, keys, Some(&mut spans), |key, entries| {
+                partition_runs(entries, ctx.entry_owner, &mut mapped, |out, ranks, _| {
+                    if out_bits[out] == 0 {
+                        return Ok(());
+                    }
+                    let bucket = (key >> check_bits[out]) as u32;
+                    seed_hits.push((out as u16, bucket, ranks.start as u32, ranks.end as u32));
+                    Ok(())
+                })?;
+                seed_offsets.push(seed_hits.len());
+                Ok(())
+            })?;
+            let mut counted: Vec<_> = (0..wave_len)
+                .map(|_| SetCounter::new(slice_budget))
+                .collect();
+            if seed_hits.is_empty() {
+                return Ok((counted, vec![(Vec::new(), 0); wave_len]));
+            }
+            let loc = read_locator_spans(&ctx.input.seeds, overflow, &spans)?;
+            let num_seeds = seed_offsets.len() - 1;
+            if loc.seed_pairs.len() != num_seeds {
+                return Err(IndexError::format("seeds locator seed count mismatch"));
+            }
+            let mut bufs: Vec<LocBuf> = (0..wave_len).map(|_| LocBuf::default()).collect();
+            let mut scratch = (Vec::new(), Vec::new());
+            let mut pair_base = 0usize;
+            for seed in 0..num_seeds {
+                let total_pairs = loc.seed_pairs[seed] as usize;
+                for &(out_idx, bucket, r_start, r_end) in
+                    &seed_hits[seed_offsets[seed]..seed_offsets[seed + 1]]
+                {
+                    if (r_end as usize) > total_pairs {
+                        return Err(IndexError::format("seeds locator pair count mismatch"));
+                    }
+                    let (out, bucket) = (out_idx as usize, bucket as usize);
+                    if bufs[out].cur.is_some_and(|prev| prev != bucket) {
+                        bufs[out].flush(&mut scratch, &mut counted[out]);
+                    }
+                    bufs[out].cur = Some(bucket);
+                    bufs[out].pairs.push(r_end - r_start);
+                    for p in (pair_base + r_start as usize)..(pair_base + r_end as usize) {
+                        let range = loc.loc_pair_offsets[p]..loc.loc_pair_offsets[p + 1];
+                        bufs[out].locs.push((range.end - range.start) as u32);
+                        bufs[out].vals.extend_from_slice(&loc.loc_values[range]);
+                    }
+                }
+                pair_base += total_pairs;
+            }
+            let compressed = (bufs.into_iter().enumerate())
+                .map(|(out, mut buf)| {
+                    buf.flush(&mut scratch, &mut counted[out]);
+                    if buf.raw.is_empty() {
+                        Ok((Vec::new(), 0))
+                    } else {
+                        Ok((compress_replay(&buf.raw)?, buf.raw.len()))
+                    }
+                })
+                .collect::<Result<Vec<_>, IndexError>>()?;
+            Ok((counted, compressed))
+        },
+        |(counted, compressed)| {
+            let c_bytes: usize = counted.iter().map(SetCounter::held_bytes).sum();
+            let r_bytes: usize = compressed.iter().map(|(bytes, _)| bytes.capacity()).sum();
+            c_bytes + r_bytes
+        },
+        |slice, (counted, compressed)| {
+            for (out, (sub, (bytes, raw_len))) in counted.into_iter().zip(compressed).enumerate() {
+                counters[out].merge(&sub);
+                replays[out].store(slice, bytes, raw_len)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Drops the pinned color sets of the inputs of `active` that `release` picks, also in `shards`.
@@ -5291,6 +5528,131 @@ mod tests {
         let comp = compress_replay(&big).unwrap();
         s3_store.store(0, comp, big.len()).unwrap();
         assert_eq!(s3_store.take_raw(0).unwrap(), None);
+    }
+
+    #[test]
+    fn fanout_split_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = sample_entries(10);
+        let inputs = write_entries(directory.path(), &entries);
+        let whole = directory.path().join("whole.jam");
+        build_shard(&inputs, &whole, &build_options(directory.path(), 2)).unwrap();
+
+        // 1. Multi-wave split (10 outputs > FANOUT_WAVE = 8) with copy_sequences matches direct
+        // builds bit-for-bit on seeds_sha256, stored_seeds, color_sets, and seed_locations.
+        let out_multi = directory.path().join("split-10");
+        let idx_multi = reshard(
+            std::slice::from_ref(&whole),
+            &out_multi,
+            &ReshardOptions {
+                split: Split::Shards(10),
+                copy_sequences: true,
+                threads: 3,
+                temporary_directory: directory.path().to_path_buf(),
+            },
+        )
+        .unwrap();
+        assert_eq!(idx_multi.shards.len(), 10);
+        for (i, rec) in idx_multi.shards.iter().enumerate() {
+            let direct = directory.path().join(format!("direct-{i}.jam"));
+            let want =
+                build_shard(&inputs[i..=i], &direct, &build_options(directory.path(), 2)).unwrap();
+            let got = Shard::open(&out_multi.join(&rec.file))
+                .unwrap()
+                .manifest()
+                .clone();
+            assert_eq!(got.seeds_sha256, want.seeds_sha256, "shard {i}");
+            assert_eq!(got.stored_seeds, want.stored_seeds, "shard {i}");
+            assert_eq!(got.color_sets, want.color_sets, "shard {i}");
+            assert_eq!(got.seed_locations, want.seed_locations, "shard {i}");
+        }
+
+        // 2. Single-wave split (1 -> 4) matches both pinned and forced-unpinned execution, and
+        // matches single-thread execution byte-for-byte.
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _guard = GateGuard(Arc::clone(&gate));
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let opts = ReshardOptions {
+            split: Split::Shards(4),
+            copy_sequences: false,
+            threads: 4,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let pinned_out = directory.path().join("split-4-pinned");
+        let unpinned_out = directory.path().join("split-4-unpinned");
+        let one_thread_out = directory.path().join("split-4-t1");
+        let shards_pinned = pool4
+            .install(|| open_input_locations(&[Location::File(whole.clone())], &gate))
+            .unwrap();
+        let idx_pinned = reshard_opened_shards(
+            &shards_pinned,
+            OutputTarget::Local(&pinned_out),
+            &opts,
+            None,
+            &pool4,
+            &gate,
+        )
+        .unwrap();
+        let shards_unpinned = pool4
+            .install(|| open_input_locations(&[Location::File(whole.clone())], &gate))
+            .unwrap();
+        shards_unpinned[0].drop_pinned_colors();
+        let idx_unpinned = reshard_opened_shards(
+            &shards_unpinned,
+            OutputTarget::Local(&unpinned_out),
+            &opts,
+            None,
+            &pool4,
+            &gate,
+        )
+        .unwrap();
+        let shards_t1 = pool1
+            .install(|| open_input_locations(&[Location::File(whole)], &gate))
+            .unwrap();
+        let idx_t1 = reshard_opened_shards(
+            &shards_t1,
+            OutputTarget::Local(&one_thread_out),
+            &opts,
+            None,
+            &pool1,
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(idx_pinned, idx_unpinned);
+        assert_eq!(idx_pinned, idx_t1);
+        for rec in &idx_pinned.shards {
+            let a = std::fs::read(pinned_out.join(&rec.file)).unwrap();
+            let b = std::fs::read(unpinned_out.join(&rec.file)).unwrap();
+            let c = std::fs::read(one_thread_out.join(&rec.file)).unwrap();
+            assert_eq!(a, b, "pinned vs unpinned {}", rec.file);
+            assert_eq!(a, c, "4 threads vs 1 thread {}", rec.file);
+        }
+
+        // 3. Sketch-only fan-out (1 -> 4) matches direct sketch-only builds bit-for-bit.
+        let sketch_whole = directory.path().join("sketch-whole.jam");
+        let sketch_opts = BuildOptions {
+            sketch_only: true,
+            ..build_options(directory.path(), 2)
+        };
+        build_shard(&inputs[..4], &sketch_whole, &sketch_opts).unwrap();
+        let sketch_out = directory.path().join("sketch-split-4");
+        let sketch_idx = reshard(&[sketch_whole], &sketch_out, &opts).unwrap();
+        for (i, rec) in sketch_idx.shards.iter().enumerate() {
+            let direct = directory.path().join(format!("sketch-direct-{i}.jam"));
+            let want = build_shard(&inputs[i..=i], &direct, &sketch_opts).unwrap();
+            let got = Shard::open(&sketch_out.join(&rec.file))
+                .unwrap()
+                .manifest()
+                .clone();
+            assert_eq!(got.seeds_sha256, want.seeds_sha256, "sketch shard {i}");
+        }
     }
 
     #[test]
