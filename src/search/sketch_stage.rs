@@ -194,29 +194,51 @@ pub(super) fn sketch_stage_known(
     frequent_seeds.sort_unstable();
     work.frequent_seeds = frequent_seeds.len() as u64;
     work.expanded_seeds = expanded.len() as u64;
-    let seed_hits = expand(color_sets, &expanded, control)?;
+    let entries = seed_file.entry_count() as u32;
+    let seed_hits = expand(color_sets, &expanded, entries, control)?;
     work.seed_hits = seed_hits.len() as u64;
     control.check()?;
-    let entries = seed_file.entry_count() as u32;
     let (held, held_starts) = frequent_starts(color_sets, &frequent, query, entries);
     let frequent = Frequent { held, held_starts };
-    let mut candidates: Vec<(PossibleEntry, u64)> = seed_hits
-        .par_chunk_by(|a, b| a.0 == b.0)
-        .map_init(Vec::new, |positions, hits| {
-            possible_seeded_entry(hits, query, bound, &frequent, positions)
-        })
-        .flatten()
-        .collect();
+    let mut candidates: Vec<(PossibleEntry, u64)> = match &seed_hits {
+        ExpandedHits::Csr { offsets, seeds } => {
+            let active: Vec<u32> = (0..entries)
+                .filter(|&e| offsets[e as usize] < offsets[e as usize + 1])
+                .collect();
+            active
+                .par_iter()
+                .map_init(Vec::new, |positions, &entry| {
+                    let lo = offsets[entry as usize] as usize;
+                    let hi = offsets[entry as usize + 1] as usize;
+                    possible_seeded_seeds(entry, &seeds[lo..hi], query, bound, &frequent, positions)
+                })
+                .flatten()
+                .collect()
+        }
+        ExpandedHits::Pairs(pairs) => pairs
+            .par_chunk_by(|a, b| a.0 == b.0)
+            .map_init(Vec::new, |positions, hits| {
+                possible_seeded_entry(hits, query, bound, &frequent, positions)
+            })
+            .flatten()
+            .collect(),
+    };
     if frequent.is_empty() {
-        let seeded = seed_hits.chunk_by(|a, b| a.0 == b.0).count() as u64;
+        let seeded = seed_hits.seeded_count();
         work.seeded_entries = seeded;
         work.unseeded_entries = u64::from(entries) - seeded;
     } else {
-        let with_hits: Vec<u32> = seed_hits
-            .chunk_by(|a, b| a.0 == b.0)
-            .map(|h| h[0].0)
-            .collect();
-        work.seeded_entries = with_hits.len() as u64;
+        let seeded_count = match &seed_hits {
+            ExpandedHits::Csr { offsets, .. } => {
+                let mut count = 0u64;
+                for e in 0..entries as usize {
+                    count += u64::from(offsets[e] < offsets[e + 1]);
+                }
+                count
+            }
+            ExpandedHits::Pairs(pairs) => pairs.chunk_by(|a, b| a.0 == b.0).count() as u64,
+        };
+        work.seeded_entries = seeded_count;
         // Precompute the bound and estimate once per distinct frequent-start set rather than
         // recomputing them for every entry that shares the same frequent color sets.
         let frequent_eval: Vec<Option<(u64, f64, u64)>> = frequent
@@ -237,34 +259,61 @@ pub(super) fn sketch_stage_known(
         // An entry in a frequent color set without an expanded seed hit has only the frequent
         // seeds. Entries in neither are left out.
         let mut only_frequent = 0u64;
-        let mut hit_cursor = 0usize;
-        for (entry, &held_id) in frequent.held.iter().enumerate() {
-            let entry = entry as u32;
-            while hit_cursor < with_hits.len() && with_hits[hit_cursor] < entry {
-                hit_cursor += 1;
+        match &seed_hits {
+            ExpandedHits::Csr { offsets, .. } => {
+                for (entry, &held_id) in frequent.held.iter().enumerate() {
+                    if held_id == NOT_HELD || offsets[entry] < offsets[entry + 1] {
+                        continue;
+                    }
+                    only_frequent += 1;
+                    if let Some((coverage_bound, containment_estimate, hit_starts)) =
+                        frequent_eval[held_id as usize]
+                    {
+                        candidates.push((
+                            PossibleEntry {
+                                entry: entry as u32,
+                                coverage_bound,
+                                containment_estimate,
+                                seed_hits: Vec::new(),
+                            },
+                            hit_starts,
+                        ));
+                    }
+                }
             }
-            if held_id == NOT_HELD {
-                continue;
-            }
-            if hit_cursor < with_hits.len() && with_hits[hit_cursor] == entry {
-                continue;
-            }
-            only_frequent += 1;
-            if let Some((coverage_bound, containment_estimate, hit_starts)) =
-                frequent_eval[held_id as usize]
-            {
-                candidates.push((
-                    PossibleEntry {
-                        entry,
-                        coverage_bound,
-                        containment_estimate,
-                        seed_hits: Vec::new(),
-                    },
-                    hit_starts,
-                ));
+            ExpandedHits::Pairs(pairs) => {
+                let with_hits: Vec<u32> =
+                    pairs.chunk_by(|a, b| a.0 == b.0).map(|h| h[0].0).collect();
+                let mut hit_cursor = 0usize;
+                for (entry, &held_id) in frequent.held.iter().enumerate() {
+                    let entry = entry as u32;
+                    while hit_cursor < with_hits.len() && with_hits[hit_cursor] < entry {
+                        hit_cursor += 1;
+                    }
+                    if held_id == NOT_HELD {
+                        continue;
+                    }
+                    if hit_cursor < with_hits.len() && with_hits[hit_cursor] == entry {
+                        continue;
+                    }
+                    only_frequent += 1;
+                    if let Some((coverage_bound, containment_estimate, hit_starts)) =
+                        frequent_eval[held_id as usize]
+                    {
+                        candidates.push((
+                            PossibleEntry {
+                                entry,
+                                coverage_bound,
+                                containment_estimate,
+                                seed_hits: Vec::new(),
+                            },
+                            hit_starts,
+                        ));
+                    }
+                }
             }
         }
-        work.unseeded_entries = u64::from(entries) - with_hits.len() as u64 - only_frequent;
+        work.unseeded_entries = u64::from(entries) - seeded_count - only_frequent;
     }
     // The bound proves its miss chance with this hit minimum, so every shard applies it alike.
     let min_hits = bound.min_hits();
@@ -711,8 +760,121 @@ fn frequent_starts(
     (held, held_starts)
 }
 
-/// Expands the color sets of the seeds into seed hits, sorted by entry and then seed.
+/// Expanded seed hits grouped in ascending `(entry, seed)` order.
+enum ExpandedHits {
+    /// Per-entry CSR (`offsets[e]..offsets[e + 1]` holds strictly ascending seed indices).
+    Csr { offsets: Vec<u32>, seeds: Vec<u32> },
+    /// Sorted `(entry, seed)` tuple list fallback when `entries` is huge relative to hits.
+    Pairs(Vec<(u32, u32)>),
+}
+
+impl ExpandedHits {
+    fn len(&self) -> usize {
+        match self {
+            Self::Csr { seeds, .. } => seeds.len(),
+            Self::Pairs(pairs) => pairs.len(),
+        }
+    }
+
+    fn seeded_count(&self) -> u64 {
+        match self {
+            Self::Csr { offsets, .. } => {
+                offsets.windows(2).filter(|pair| pair[0] < pair[1]).count() as u64
+            }
+            Self::Pairs(pairs) => pairs.chunk_by(|a, b| a.0 == b.0).count() as u64,
+        }
+    }
+}
+
+/// Expands the color sets of `seeds` into ascending per-entry seed lists, using O(H) CSR prefix
+/// counting when `entries` is bounded and falling back to tuple sorting otherwise.
 fn expand(
+    color_sets: &ColorSets,
+    seeds: &[FoundSeed],
+    entries: u32,
+    control: SearchControl<'_>,
+) -> Result<ExpandedHits, SearchError> {
+    let total_hits: u64 = seeds.iter().map(|found| found.entries).sum();
+    let use_csr = entries > 0
+        && entries <= 4_000_000
+        && total_hits >= 4_096
+        && total_hits <= u64::from(u32::MAX)
+        && (entries <= 65_536 || total_hits >= u64::from(entries) / 4);
+    if use_csr
+        && let Some((offsets, csr_seeds)) =
+            expand_csr(color_sets, seeds, entries as usize, control)?
+    {
+        return Ok(ExpandedHits::Csr {
+            offsets,
+            seeds: csr_seeds,
+        });
+    }
+    expand_pairs(color_sets, seeds, control).map(ExpandedHits::Pairs)
+}
+
+/// Two-pass O(H) per-entry CSR expansion preserving exact ascending seed order per entry.
+fn expand_csr(
+    color_sets: &ColorSets,
+    seeds: &[FoundSeed],
+    entries: usize,
+    control: SearchControl<'_>,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>, SearchError> {
+    let mut by_seed: Vec<(u32, ColorSetId)> = seeds
+        .iter()
+        .map(|found| (found.seed, found.color_set))
+        .collect();
+    if by_seed.len() >= 4_096 && rayon::current_thread_index().is_some() {
+        by_seed.par_sort_unstable_by_key(|&(seed, _)| seed);
+    } else {
+        by_seed.sort_unstable_by_key(|&(seed, _)| seed);
+    }
+    let mut counts = vec![0u32; entries];
+    let mut total = 0usize;
+    for chunk in by_seed.chunks(CHUNK_SEEDS) {
+        control.check()?;
+        for &(_, color_set) in chunk {
+            let Some(members) = color_sets.entries(color_set) else {
+                continue;
+            };
+            for &entry in members {
+                let Some(slot) = counts.get_mut(entry as usize) else {
+                    return Ok(None);
+                };
+                *slot = slot.saturating_add(1);
+                total += 1;
+            }
+        }
+    }
+    if total > u32::MAX as usize {
+        return Ok(None);
+    }
+    let mut offsets = Vec::with_capacity(entries + 1);
+    let mut acc = 0u32;
+    offsets.push(0);
+    for count in &counts {
+        acc += *count;
+        offsets.push(acc);
+    }
+    let mut cursor = offsets[..entries].to_vec();
+    let mut out = vec![0u32; total];
+    for chunk in by_seed.chunks(CHUNK_SEEDS) {
+        control.check()?;
+        for &(seed, color_set) in chunk {
+            let Some(members) = color_sets.entries(color_set) else {
+                continue;
+            };
+            for &entry in members {
+                let slot = &mut cursor[entry as usize];
+                out[*slot as usize] = seed;
+                *slot += 1;
+            }
+        }
+    }
+    Ok(Some((offsets, out)))
+}
+
+/// Tuple-sort fallback for sparse shards where `entries` greatly exceeds `total_hits`.
+fn expand_pairs(
     color_sets: &ColorSets,
     seeds: &[FoundSeed],
     control: SearchControl<'_>,
@@ -734,6 +896,38 @@ fn expand(
     let mut hits = chunks.concat();
     hits.par_sort_unstable();
     Ok(hits)
+}
+
+/// The candidate entry for one seeded entry's ascending seed slice from CSR expansion.
+fn possible_seeded_seeds(
+    entry: u32,
+    seeds: &[u32],
+    query: &QueryKmers,
+    bound: &CoverageBound,
+    frequent: &Frequent,
+    positions: &mut Vec<u32>,
+) -> Option<(PossibleEntry, u64)> {
+    positions.clear();
+    for &seed in seeds {
+        positions.extend_from_slice(query.positions(seed));
+    }
+    if frequent.holds(entry) {
+        positions.extend_from_slice(frequent.starts(entry));
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    let hit_starts = positions.len() as u64;
+    let coverage_bound = bound.bound(positions);
+    if !bound.keeps(coverage_bound) {
+        return None;
+    }
+    let candidate = PossibleEntry {
+        entry,
+        coverage_bound,
+        containment_estimate: query.containment_estimate(hit_starts),
+        seed_hits: seeds.to_vec(),
+    };
+    Some((candidate, hit_starts))
 }
 
 /// The candidate entry for one seeded entry's `(entry, seed)` slice and its distinct hit starts,
@@ -913,5 +1107,54 @@ mod tests {
             assert!(found.is_sorted_by(|one, two| one.0 < two.0));
             assert_eq!(found.iter().filter(|found| found.0 == key).count(), 1);
         }
+    }
+
+    #[test]
+    fn csr_expand_parity() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0xc52_e1a4);
+        let shared = random_bases(&mut random, 12_000);
+        let entries: Vec<Vec<Vec<u8>>> = (0..12)
+            .map(|i| {
+                let mut seq = shared.clone();
+                seq.extend_from_slice(&random_bases(&mut random, 4_000 + i * 37));
+                vec![seq]
+            })
+            .collect();
+        let shard = gated_shard(directory.path(), &entries);
+        let file = shard.seed_file();
+        let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let kmers = QueryKmers::new(&seeder, &shared, false);
+        let found = find_query_seeds(file, &kmers, crate::test_support::no_stop()).unwrap();
+        let expanded: Vec<FoundSeed> = found
+            .seeds
+            .iter()
+            .rev()
+            .map(|&(seed, stored)| FoundSeed {
+                seed,
+                color_set: stored.color_set,
+                entries: found
+                    .color_sets
+                    .entries(stored.color_set)
+                    .map_or(0, <[u32]>::len) as u64,
+            })
+            .collect();
+        let (offsets, csr_seeds) = expand_csr(
+            &found.color_sets,
+            &expanded,
+            file.entry_count() as usize,
+            crate::test_support::no_stop(),
+        )
+        .unwrap()
+        .unwrap();
+        let pairs =
+            expand_pairs(&found.color_sets, &expanded, crate::test_support::no_stop()).unwrap();
+        let mut flat = Vec::with_capacity(csr_seeds.len());
+        for (entry, pair) in offsets.windows(2).enumerate() {
+            for &seed in &csr_seeds[pair[0] as usize..pair[1] as usize] {
+                flat.push((entry as u32, seed));
+            }
+        }
+        assert_eq!(flat, pairs);
     }
 }

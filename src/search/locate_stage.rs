@@ -1320,16 +1320,52 @@ fn append_windows(
     flank: u64,
     windows: &mut Vec<ContigWindows>,
 ) -> Result<(), SearchError> {
+    if bins.is_empty() {
+        return Ok(());
+    }
+    // Merge consecutive bins into disjoint strictly ascending coordinate runs.
+    let bin_width = 1u64 << bin_bits;
+    let mut runs: Vec<Range<u64>> = Vec::with_capacity(bins.len().min(64));
     for &bin in bins {
         let start = u64::from(bin) << bin_bits;
-        let end = start + (1u64 << bin_bits);
-        packed.contigs_overlapping(start..end, |contig, range| {
-            let window = start.saturating_sub(flank).max(range.start)..(end + flank).min(range.end);
-            if !window.is_empty() {
-                let local = window.start - range.start..window.end - range.start;
-                push_window(windows, contig, local);
-            }
-        })?;
+        let end = start + bin_width;
+        match runs.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => runs.push(start..end),
+        }
+    }
+    // Group nearby runs within ~1 checkpoint block and sweep each group in one cursor pass.
+    let gap_limit = (packed.bases() / (packed.contig_count() as u64).max(1))
+        .saturating_mul(256)
+        .max(65_536);
+    let mut g0 = 0usize;
+    while g0 < runs.len() {
+        let mut g1 = g0 + 1;
+        while g1 < runs.len() && runs[g1].start.saturating_sub(runs[g1 - 1].end) <= gap_limit {
+            g1 += 1;
+        }
+        let group = &runs[g0..g1];
+        let mut cursor = 0usize;
+        packed.contigs_overlapping(
+            group[0].start..group[group.len() - 1].end,
+            |contig, range| {
+                while cursor < group.len() && group[cursor].end <= range.start {
+                    cursor += 1;
+                }
+                let mut idx = cursor;
+                while idx < group.len() && group[idx].start < range.end {
+                    let run = &group[idx];
+                    let window = run.start.saturating_sub(flank).max(range.start)
+                        ..run.end.saturating_add(flank).min(range.end);
+                    if !window.is_empty() {
+                        let local = window.start - range.start..window.end - range.start;
+                        push_window(windows, contig, local);
+                    }
+                    idx += 1;
+                }
+            },
+        )?;
+        g0 = g1;
     }
     Ok(())
 }
@@ -1764,5 +1800,58 @@ mod unit_tests {
         let ledger = lock(&buckets.ledger);
         assert!((1..600_000).contains(&ledger.buckets.len()));
         assert!(allocated(&ledger) <= ledger.bytes() && ledger.bytes() <= budget);
+    }
+
+    #[test]
+    fn sweep_runs_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5bee_10ca);
+        // Entry 0: 1,100 short contigs (spans multiple checkpoint blocks); Entry 1: one huge contig.
+        let short_contigs: Vec<Vec<u8>> = (0..1_100)
+            .map(|i| crate::test_support::random_bases(&mut random, 120 + (i * 37) % 900))
+            .collect();
+        let huge = vec![crate::test_support::random_bases(&mut random, 260_000)];
+        let shard = crate::test_support::test_shard(dir.path(), &[short_contigs, huge]);
+        let naive = |packed: &PackedSequence, bins: &[u32], bits: u32, flank: u64| {
+            let mut out = Vec::new();
+            for &bin in bins {
+                let start = u64::from(bin) << bits;
+                let end = start + (1u64 << bits);
+                packed
+                    .contigs_overlapping(start..end, |contig, range| {
+                        let w = start.saturating_sub(flank).max(range.start)
+                            ..end.saturating_add(flank).min(range.end);
+                        if !w.is_empty() {
+                            push_window(
+                                &mut out,
+                                contig,
+                                w.start - range.start..w.end - range.start,
+                            );
+                        }
+                    })
+                    .unwrap();
+            }
+            out
+        };
+        for entry in [0u32, 1] {
+            let packed = shard.packed(entry).unwrap();
+            let bits = 10u32;
+            let max_bin = (packed.bases() >> bits) as u32;
+            let patterns = [
+                Vec::new(),
+                vec![0, max_bin],
+                (0..=max_bin).step_by(7).collect(),
+                (0..=max_bin).filter(|b| b % 5 < 3).collect(),
+                (0..=max_bin).collect(),
+            ];
+            for bins in &patterns {
+                for flank in [0u64, 512, 8_192] {
+                    let mut got = Vec::new();
+                    append_windows(&packed, bins, bits, flank, &mut got).unwrap();
+                    let exp = naive(&packed, bins, bits, flank);
+                    assert_eq!(got, exp, "entry={entry} bins={} flank={flank}", bins.len());
+                }
+            }
+        }
     }
 }
