@@ -27,6 +27,13 @@ pub(crate) const MAX_CONTIG: u64 = 4_000_000;
 const KEY_BASES: u32 = 21;
 /// Mixed values below this, one in 128, are the FracMinHash keys of a contig.
 const KEY_LIMIT: u64 = 1 << 57;
+/// Upper cutoff (one in 8) for tracking candidate dry-window minimizers; skips 87.5% of bases
+/// with zero memory writes while preserving exact 256-bp containment (`(7/8)^224 < 1e-13`).
+const DRY_CAP: u64 = 1 << 61;
+/// Window of consecutive k-mers whose minimum bridges dry gaps with no key below `KEY_LIMIT`.
+const DRY_WINDOW: usize = 224;
+const RING_CAP: usize = 256;
+const RING_MASK: usize = RING_CAP - 1;
 /// Contigs shorter than this keep three keys at least, longer ones eight, topped up with their
 /// smallest values past `KEY_LIMIT` when fewer than `floor` FracMinHash keys occur.
 const SHORT_CONTIG: u64 = 1_024;
@@ -612,10 +619,11 @@ fn sketch_samples(
                 (
                     std::array::from_fn::<Vec<[u64; 2]>, BUCKETS, _>(|_| Vec::new()),
                     Vec::new(),
+                    KeyRing::new(),
                     Vec::new(),
                 )
             },
-            |(local, keys, sort_scratch), sample| {
+            |(local, keys, ring, sort_scratch), sample| {
                 let start = starts[sample - first];
                 let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
                 let used_packed = samples.with_packed(sample, &mut |contig, length, feed| {
@@ -627,7 +635,7 @@ fn sketch_samples(
                         } else {
                             LONG_FLOOR
                         };
-                        let mut hasher = ContigHasher::new(k, floor, keys);
+                        let mut hasher = ContigHasher::new(k, floor, keys, ring);
                         feed(&mut hasher)?;
                         hasher.finish();
                         let ordinal = start + contig as u64;
@@ -653,7 +661,7 @@ fn sketch_samples(
                             } else {
                                 LONG_FLOOR
                             };
-                            fill_keys(sequence, k, floor, keys);
+                            fill_keys(sequence, k, floor, keys, ring);
                             let ordinal = start + contig as u64;
                             for &key in keys.iter() {
                                 let b = (key as usize) & (BUCKETS - 1);
@@ -696,6 +704,21 @@ fn sketch_samples(
     Ok((postings, lengths))
 }
 
+/// Fixed-size stack monotonic deque holding only dry-window keys below `DRY_CAP`.
+struct KeyRing {
+    pos: [usize; RING_CAP],
+    key: [u64; RING_CAP],
+}
+
+impl KeyRing {
+    fn new() -> Self {
+        Self {
+            pos: [0; RING_CAP],
+            key: [0; RING_CAP],
+        }
+    }
+}
+
 /// Inserts `key` into the sorted smallest-`floor` fallback buffer and returns the new threshold.
 #[cold]
 fn insert_spare(spare: &mut [u64; LONG_FLOOR], floor: usize, key: u64) -> u64 {
@@ -716,14 +739,21 @@ pub(crate) struct ContigHasher<'a> {
     floor: usize,
     spare: [u64; LONG_FLOOR],
     spare_max: u64,
+    cut: u64,
     forward: u64,
     reverse: u64,
     valid: u32,
+    pos: usize,
+    dry_start: usize,
+    last_dry: u64,
+    head: usize,
+    tail: usize,
     keys: &'a mut Vec<u64>,
+    ring: &'a mut KeyRing,
 }
 
 impl<'a> ContigHasher<'a> {
-    fn new(k: u32, floor: usize, keys: &'a mut Vec<u64>) -> Self {
+    fn new(k: u32, floor: usize, keys: &'a mut Vec<u64>, ring: &'a mut KeyRing) -> Self {
         keys.clear();
         Self {
             k,
@@ -732,17 +762,70 @@ impl<'a> ContigHasher<'a> {
             floor: floor.clamp(1, LONG_FLOOR),
             spare: [u64::MAX; LONG_FLOOR],
             spare_max: u64::MAX,
+            cut: u64::MAX,
             forward: 0,
             reverse: 0,
             valid: 0,
+            pos: 0,
+            dry_start: 0,
+            last_dry: u64::MAX,
+            head: 0,
+            tail: 0,
             keys,
+            ring,
         }
     }
 
-    /// Resets k-mer state across an ambiguity run, matching `base_code == None`.
+    /// Resets k-mer and dry-window state across an ambiguity run, matching `base_code == None`.
     #[inline]
     pub(crate) fn reset(&mut self) {
         self.valid = 0;
+        self.dry_start = self.pos;
+        self.head = 0;
+        self.tail = 0;
+        self.last_dry = u64::MAX;
+    }
+
+    #[cold]
+    fn on_small(&mut self, pos: usize, key: u64) {
+        if key < KEY_LIMIT {
+            self.keys.push(key);
+            self.dry_start = pos + 1;
+            self.head = 0;
+            self.tail = 0;
+            return;
+        }
+        if key < self.spare_max {
+            self.spare_max = insert_spare(&mut self.spare, self.floor, key);
+            self.cut = DRY_CAP.max(self.spare_max);
+        }
+        if key < DRY_CAP {
+            let mut t = self.tail;
+            let h = self.head;
+            while t != h && self.ring.key[(t - 1) & RING_MASK] >= key {
+                t -= 1;
+            }
+            self.ring.pos[t & RING_MASK] = pos;
+            self.ring.key[t & RING_MASK] = key;
+            self.tail = t + 1;
+        }
+        if pos - self.dry_start + 1 >= DRY_WINDOW {
+            self.emit_dry(pos);
+        }
+    }
+
+    #[cold]
+    fn emit_dry(&mut self, pos: usize) {
+        while self.head != self.tail && self.ring.pos[self.head & RING_MASK] + DRY_WINDOW <= pos {
+            self.head += 1;
+        }
+        if self.head != self.tail {
+            let min_h = self.ring.key[self.head & RING_MASK];
+            if min_h != self.last_dry {
+                self.keys.push(min_h);
+                self.last_dry = min_h;
+            }
+        }
     }
 
     #[inline(always)]
@@ -750,10 +833,12 @@ impl<'a> ContigHasher<'a> {
         self.forward = ((self.forward << 2) | code) & self.mask;
         self.reverse = (self.reverse >> 2) | ((3 - code) << self.rev_shift);
         let key = mix(self.forward.min(self.reverse));
-        if key < KEY_LIMIT {
-            self.keys.push(key);
-        } else if key < self.spare_max {
-            self.spare_max = insert_spare(&mut self.spare, self.floor, key);
+        let pos = self.pos;
+        self.pos = pos + 1;
+        if key < self.cut {
+            self.on_small(pos, key);
+        } else if pos - self.dry_start + 1 >= DRY_WINDOW {
+            self.emit_dry(pos);
         }
     }
 
@@ -823,62 +908,31 @@ impl<'a> ContigHasher<'a> {
     }
 }
 
-/// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT`,
-/// sorted, topping up to `floor` with the smallest hashes when fewer occur.
+/// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT` plus
+/// sparse `DRY_WINDOW`-minimizers below `DRY_CAP`, sorted and topped up to `floor`.
 #[cfg(test)]
 fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
-    fill_keys(bases, k, floor, keys);
+    let mut ring = KeyRing::new();
+    fill_keys(bases, k, floor, keys, &mut ring);
 }
 
-fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
-    keys.clear();
-    let mask = (1u64 << (2 * k)) - 1;
-    let rev_shift = 2 * (k - 1);
-    let mut spare = [u64::MAX; LONG_FLOOR];
-    let floor = floor.clamp(1, LONG_FLOOR);
-    let mut spare_max = u64::MAX;
-    let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
+fn fill_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>, ring: &mut KeyRing) {
+    let mut hasher = ContigHasher::new(k, floor, keys, ring);
     for &byte in bases {
         let Some(code) = base_code(byte) else {
-            valid = 0;
+            hasher.reset();
             continue;
         };
-        let code = u64::from(code);
-        forward = ((forward << 2) | code) & mask;
-        reverse = (reverse >> 2) | ((3 - code) << rev_shift);
-        if valid < k {
-            valid += 1;
-            if valid < k {
-                continue;
-            }
-        }
-        let key = mix(forward.min(reverse));
-        if key < KEY_LIMIT {
-            keys.push(key);
-        } else if key < spare_max {
-            spare_max = insert_spare(&mut spare, floor, key);
-        }
+        hasher.push_code(u64::from(code));
     }
-    keys.sort_unstable();
-    keys.dedup();
-    let existing = keys.len();
-    for key in spare.into_iter().filter(|&key| key != u64::MAX) {
-        if keys.len() >= floor {
-            break;
-        }
-        if keys[..existing].binary_search(&key).is_err() {
-            keys.push(key);
-        }
-    }
-    keys.sort_unstable();
+    hasher.finish();
 }
 
-/// A strong 64-bit mix of a k-mer, so the keys are a fair sample.
+/// A fast single-multiply 64-bit mix for 42-bit canonical 21-mers.
+#[inline(always)]
 fn mix(mut value: u64) -> u64 {
-    value ^= value >> 30;
+    value ^= value >> 21;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
 }
 
@@ -1631,14 +1685,15 @@ mod merge_tests {
     #[test]
     fn packed_matches_ascii() {
         let mut random = crate::test_support::rng(0x2b17_c0de);
+        let mut ring = KeyRing::new();
         let (mut got, mut want) = (Vec::new(), Vec::new());
-        let check = |seq: &[u8],
-                     floor: usize,
-                     lead: usize,
-                     chunk: usize,
-                     got: &mut Vec<u64>,
-                     want: &mut Vec<u64>| {
-            fill_keys(seq, KEY_BASES, floor, want);
+        let mut check = |seq: &[u8],
+                         floor: usize,
+                         lead: usize,
+                         chunk: usize,
+                         got: &mut Vec<u64>,
+                         want: &mut Vec<u64>| {
+            fill_keys(seq, KEY_BASES, floor, want, &mut ring);
             let mut packed = vec![0u8; (lead + seq.len()).div_ceil(4)];
             for (i, &b) in seq.iter().enumerate() {
                 if let Some(code) = base_code(b) {
@@ -1646,7 +1701,7 @@ mod merge_tests {
                     packed[at >> 2] |= code << (2 * (at & 3));
                 }
             }
-            let mut hasher = ContigHasher::new(KEY_BASES, floor, got);
+            let mut hasher = ContigHasher::new(KEY_BASES, floor, got, &mut ring);
             let mut pos = 0usize;
             while pos < seq.len() {
                 if base_code(seq[pos]).is_none() {

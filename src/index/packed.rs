@@ -974,7 +974,7 @@ impl MarkovModel {
                         recip,
                         start,
                         freq,
-                        shift: u32::from(shift),
+                        shift,
                     });
                 }
             }
@@ -3468,7 +3468,12 @@ impl PackedSequence {
             let inner = range.start.max(bounds.start) - bounds.start
                 ..range.end.min(bounds.end) - bounds.start;
             if let Some((pack, slot)) = mixed.slot_of(contig, bounds.end - bounds.start)? {
-                pack.read_slot_lits(slot, inner, self.lits.get().map(Arc::as_ref), &mut slot_bases)?;
+                pack.read_slot_lits(
+                    slot,
+                    inner,
+                    self.lits.get().map(Arc::as_ref),
+                    &mut slot_bases,
+                )?;
                 out.extend_from_slice(&slot_bases);
                 continue;
             }
