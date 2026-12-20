@@ -539,6 +539,258 @@ unsafe fn least_pass_avx2<T: Copy + Ord>(out: &mut [T], values: &[T], reach: usi
     least_pass(out, values, reach);
 }
 
+/// High bit in `scan_min_u16` output marking a tied window index `at` (else unique `best`).
+pub(super) const TIE_MARK: u32 = 1 << 31;
+
+/// Scans `mins[..count]` against `orders` (`len == count + span - 1`) in one pass, appending
+/// unique minimum positions (`best`) or tied window indices (`at | TIE_MARK`) into `out`.
+pub(super) fn scan_min_u16(
+    orders: &[u16],
+    mins: &[u16],
+    span: usize,
+    low_order: u16,
+    out: &mut Vec<u32>,
+    use_avx2: Avx2Flag,
+) {
+    out.clear();
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`.
+        unsafe { scan_min_avx2(orders, mins, span, low_order, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2.0;
+    scan_min_scalar(orders, mins, span, low_order, out);
+}
+
+fn scan_min_scalar(orders: &[u16], mins: &[u16], span: usize, low_order: u16, out: &mut Vec<u32>) {
+    let count = mins.len();
+    let mut at = 0usize;
+    let mut unique: Option<(usize, u16)> = None;
+    while at < count {
+        let least = mins[at];
+        if least == low_order {
+            unique = None;
+            at += mins[at..].iter().take_while(|&&v| v == low_order).count();
+            continue;
+        }
+        if let Some((best, prev_ord)) = unique {
+            if at <= best {
+                if least < prev_ord {
+                    let next_best = at + span - 1;
+                    unique = Some((next_best, least));
+                    out.push(next_best as u32);
+                    let limit = count.min(next_best + 1);
+                    let mut i = at + 1;
+                    while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                        i += 1;
+                    }
+                    at = i;
+                    continue;
+                }
+                if orders[at + span - 1] != least {
+                    let limit = count.min(best + 1);
+                    let mut i = at;
+                    while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                        i += 1;
+                    }
+                    at = i.max(at + 1);
+                    continue;
+                }
+                unique = None;
+                out.push((at as u32) | TIE_MARK);
+                at += 1;
+                continue;
+            }
+            unique = None;
+        }
+        let win = &orders[at..at + span];
+        let rel_first = win.iter().position(|&v| v == least).unwrap_or(0);
+        let rel_last = win.iter().rposition(|&v| v == least).unwrap_or(rel_first);
+        if rel_first == rel_last {
+            let left = at + rel_first;
+            unique = Some((left, least));
+            out.push(left as u32);
+            let limit = count.min(left + 1);
+            let mut i = at + 1;
+            while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                i += 1;
+            }
+            at = i;
+        } else {
+            out.push((at as u32) | TIE_MARK);
+            at += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_min_avx2(
+    orders: &[u16],
+    mins: &[u16],
+    span: usize,
+    low_order: u16,
+    out: &mut Vec<u32>,
+) {
+    use std::arch::x86_64::*;
+
+    let count = mins.len();
+    let po = orders.as_ptr();
+    let pm = mins.as_ptr();
+    let vlow = _mm256_set1_epi16(low_order as i16);
+    let mut at = 0usize;
+    let mut unique: Option<(usize, u16)> = None;
+    while at < count {
+        let least = mins[at];
+        if least == low_order {
+            unique = None;
+            while at + 16 <= count {
+                // SAFETY: `at + 16 <= count == mins.len()`.
+                let v = unsafe { _mm256_loadu_si256(pm.add(at).cast()) };
+                let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, vlow)) as u32;
+                if mask != u32::MAX {
+                    at += ((!mask).trailing_zeros() >> 1) as usize;
+                    break;
+                }
+                at += 16;
+            }
+            while at < count && mins[at] == low_order {
+                at += 1;
+            }
+            continue;
+        }
+        if let Some((best, prev_ord)) = unique {
+            if at <= best {
+                if least < prev_ord {
+                    let next_best = at + span - 1;
+                    unique = Some((next_best, least));
+                    out.push(next_best as u32);
+                    let limit = count.min(next_best + 1);
+                    let vt = _mm256_set1_epi16(least as i16);
+                    let mut i = at + 1;
+                    while i + 16 <= limit {
+                        // SAFETY: `i + 16 <= limit <= count`, `i + span - 1 + 16 <= orders.len()`.
+                        let (vm, ve) = unsafe {
+                            (
+                                _mm256_loadu_si256(pm.add(i).cast()),
+                                _mm256_loadu_si256(po.add(i + span - 1).cast()),
+                            )
+                        };
+                        let ok = _mm256_andnot_si256(
+                            _mm256_cmpeq_epi16(ve, vt),
+                            _mm256_cmpeq_epi16(vm, vt),
+                        );
+                        let mask = _mm256_movemask_epi8(ok) as u32;
+                        if mask != u32::MAX {
+                            i += ((!mask).trailing_zeros() >> 1) as usize;
+                            break;
+                        }
+                        i += 16;
+                    }
+                    while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                        i += 1;
+                    }
+                    at = i;
+                    continue;
+                }
+                if orders[at + span - 1] != least {
+                    let limit = count.min(best + 1);
+                    let vt = _mm256_set1_epi16(least as i16);
+                    let mut i = at;
+                    while i + 16 <= limit {
+                        // SAFETY: `i + 16 <= limit <= count`, `i + span - 1 + 16 <= orders.len()`.
+                        let (vm, ve) = unsafe {
+                            (
+                                _mm256_loadu_si256(pm.add(i).cast()),
+                                _mm256_loadu_si256(po.add(i + span - 1).cast()),
+                            )
+                        };
+                        let ok = _mm256_andnot_si256(
+                            _mm256_cmpeq_epi16(ve, vt),
+                            _mm256_cmpeq_epi16(vm, vt),
+                        );
+                        let mask = _mm256_movemask_epi8(ok) as u32;
+                        if mask != u32::MAX {
+                            i += ((!mask).trailing_zeros() >> 1) as usize;
+                            break;
+                        }
+                        i += 16;
+                    }
+                    while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                        i += 1;
+                    }
+                    at = i.max(at + 1);
+                    continue;
+                }
+                unique = None;
+                out.push((at as u32) | TIE_MARK);
+                at += 1;
+                continue;
+            }
+            unique = None;
+        }
+        let vt = _mm256_set1_epi16(least as i16);
+        let mut rel_first = usize::MAX;
+        let mut rel_last = 0usize;
+        let mut j = 0usize;
+        // SAFETY: `at + span <= orders.len()`.
+        let base = unsafe { po.add(at) };
+        while j + 16 <= span {
+            let v = unsafe { _mm256_loadu_si256(base.add(j).cast()) };
+            let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, vt)) as u32;
+            if mask != 0 {
+                if rel_first == usize::MAX {
+                    rel_first = j + (mask.trailing_zeros() >> 1) as usize;
+                }
+                rel_last = j + ((31 - mask.leading_zeros()) >> 1) as usize;
+            }
+            j += 16;
+        }
+        while j < span {
+            if orders[at + j] == least {
+                if rel_first == usize::MAX {
+                    rel_first = j;
+                }
+                rel_last = j;
+            }
+            j += 1;
+        }
+        if rel_first == rel_last {
+            let left = at + rel_first;
+            unique = Some((left, least));
+            out.push(left as u32);
+            let limit = count.min(left + 1);
+            let mut i = at + 1;
+            while i + 16 <= limit {
+                // SAFETY: `i + 16 <= limit <= count`, `i + span - 1 + 16 <= orders.len()`.
+                let (vm, ve) = unsafe {
+                    (
+                        _mm256_loadu_si256(pm.add(i).cast()),
+                        _mm256_loadu_si256(po.add(i + span - 1).cast()),
+                    )
+                };
+                let ok =
+                    _mm256_andnot_si256(_mm256_cmpeq_epi16(ve, vt), _mm256_cmpeq_epi16(vm, vt));
+                let mask = _mm256_movemask_epi8(ok) as u32;
+                if mask != u32::MAX {
+                    i += ((!mask).trailing_zeros() >> 1) as usize;
+                    break;
+                }
+                i += 16;
+            }
+            while i < limit && mins[i] == least && orders[i + span - 1] != least {
+                i += 1;
+            }
+            at = i;
+        } else {
+            out.push((at as u32) | TIE_MARK);
+            at += 1;
+        }
+    }
+}
+
 /// The order of every anchor of `half` 7-mers on each side of its middle one, from the 7-mer
 /// ranks and their least over `half` 7-mers in `sides`: its least rank, with bit 13 set when the
 /// anchor is closed (the least at an end, not alone at the middle) and bit 14 when neither.
@@ -1215,6 +1467,33 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_min_matches_scalar() {
+        let mut draws = rng(0x7711);
+        for &span in &[1usize, 7, 16, 32, 64] {
+            for &count in &[1usize, 15, 16, 17, 64, 200] {
+                let mut orders: Vec<u16> = (0..count + span - 1)
+                    .map(|_| draws.random_range(0u16..32))
+                    .collect();
+                if count > 40 {
+                    orders[10..10 + span + 5].fill(u16::MAX);
+                }
+                let mut mins = Vec::new();
+                let mut spare = Vec::new();
+                let mins_slice = if span == 1 {
+                    &orders[..count]
+                } else {
+                    sliding_least_from(&orders, span, &mut mins, &mut spare, has_avx2())
+                };
+                let mut fast = Vec::new();
+                let mut slow = Vec::new();
+                scan_min_u16(&orders, mins_slice, span, u16::MAX, &mut fast, has_avx2());
+                scan_min_scalar(&orders, mins_slice, span, u16::MAX, &mut slow);
+                assert_eq!(fast, slow, "span={span} count={count}");
             }
         }
     }

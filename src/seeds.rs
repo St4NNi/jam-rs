@@ -855,20 +855,24 @@ impl Seeder {
                     false => count,
                 };
                 self.low_kmers(scan, block_kmers, offset + first, low, use_avx2);
-                scan.window_keys(count, use_avx2);
-                for at in 0..count {
-                    let Some(best) = scan.window_kmer(at) else {
-                        continue;
-                    };
-                    let Some(best) = (scan.all_pass || scan.passes[best])
-                        .then_some(best)
-                        .or_else(|| scan.passing_kmer(at))
-                    else {
-                        continue;
-                    };
-                    if first + best != last {
-                        last = first + best;
-                        self.emit_kmer(scan, best, offset + first, emit);
+                if scan.anchor == scan.k {
+                    self.scan_same_anchor(scan, (first, count), &mut last, offset, emit, use_avx2);
+                } else {
+                    scan.window_keys(count, use_avx2);
+                    for at in 0..count {
+                        let Some(best) = scan.window_kmer(at) else {
+                            continue;
+                        };
+                        let Some(best) = (scan.all_pass || scan.passes[best])
+                            .then_some(best)
+                            .or_else(|| scan.passing_kmer(at))
+                        else {
+                            continue;
+                        };
+                        if first + best != last {
+                            last = first + best;
+                            self.emit_kmer(scan, best, offset + first, emit);
+                        }
                     }
                 }
                 first += count;
@@ -877,6 +881,60 @@ impl Seeder {
         let short = low.minimizer.finish();
         if !low.passing {
             low.seeds.extend(short);
+        }
+    }
+
+    /// Fast path when `anchor == k`: computes one `u16` sliding minimum over `orders` and scans
+    /// unique-minimum runs in one AVX2 pass instead of packing and reducing two `u32` arrays.
+    fn scan_same_anchor(
+        &self,
+        scan: &mut BlockScan,
+        (first, count): (usize, usize),
+        last: &mut usize,
+        offset: usize,
+        emit: &mut impl FnMut(Kmer),
+        use_avx2: simd::Avx2Flag,
+    ) {
+        let span = scan.span;
+        if span == 1 {
+            scan.win_mins.clear();
+            scan.win_mins.extend_from_slice(&scan.orders[..count]);
+        } else {
+            let _ = simd::sliding_least_from(
+                &scan.orders,
+                span,
+                &mut scan.win_mins,
+                &mut scan.spare_ranks,
+                use_avx2,
+            );
+        }
+        debug_assert_eq!(scan.win_mins.len(), count);
+        simd::scan_min_u16(
+            &scan.orders,
+            &scan.win_mins,
+            span,
+            LOW_ORDER,
+            &mut scan.win_picks,
+            use_avx2,
+        );
+        for idx in 0..scan.win_picks.len() {
+            let entry = scan.win_picks[idx];
+            let best = if entry & simd::TIE_MARK == 0 {
+                entry as usize
+            } else {
+                let at = (entry & !simd::TIE_MARK) as usize;
+                let least = scan.win_mins[at];
+                let left = at
+                    + scan.orders[at..at + span]
+                        .iter()
+                        .position(|&v| v == least)
+                        .unwrap_or(0);
+                scan.tied_kmer(at, left, least)
+            };
+            if first + best != *last {
+                *last = first + best;
+                self.emit_kmer(scan, best, offset + first, emit);
+            }
         }
     }
 
@@ -2307,6 +2365,10 @@ pub(crate) struct BlockScan {
     sides: Vec<u16>,
     /// Class and least rank of each anchor, as `simd::anchor_orders` gives them.
     orders: Vec<u16>,
+    /// Least order of each window when `anchor == k`.
+    win_mins: Vec<u16>,
+    /// Selected unique positions or marked tied windows from `simd::scan_min_u16`.
+    win_picks: Vec<u32>,
     /// The least order of each window with its leftmost, and with its rightmost anchor.
     lefts: Vec<u32>,
     rights: Vec<u32>,
@@ -2339,6 +2401,8 @@ impl BlockScan {
             ranks: Vec::new(),
             sides: Vec::new(),
             orders: Vec::new(),
+            win_mins: Vec::new(),
+            win_picks: Vec::new(),
             lefts: Vec::new(),
             rights: Vec::new(),
             spare_ranks: Vec::new(),
@@ -2445,7 +2509,7 @@ impl BlockScan {
     fn tied_kmer(&mut self, at: usize, left: usize, least: u16) -> usize {
         let last = at + self.span - 1;
         let from = match self.tie_run {
-            Some(run) if run.order == least => run.end + 1,
+            Some(run) if run.order == least && run.end + 1 == last => run.end + 1,
             _ => {
                 self.ties.clear();
                 left
