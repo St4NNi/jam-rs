@@ -1107,6 +1107,7 @@ enum Block {
     Slice(usize, usize),
     Literal(usize),
     Whole(usize),
+    Super(u32, usize),
 }
 
 /// A decoded block: the packed codes of a reference or literal tile, a slice, or the bases of a
@@ -2379,7 +2380,7 @@ impl ClusterSequence {
                 (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
             }
             Block::Literal(at) => self.literals.tile_range(at),
-            Block::Whole(_) => 0..0,
+            Block::Whole(_) | Block::Super(_, _) => 0..0,
         }
     }
 
@@ -2527,7 +2528,7 @@ impl ClusterSequence {
             Block::Slice(t, group) => {
                 return SliceIndex::decode(self, (t, group), stored).map(Decoded::Slice);
             }
-            Block::Whole(_) => return Err(layout_wrong()),
+            Block::Whole(_) | Block::Super(_, _) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
             Block::Literal(at) => {
                 (self.literals.total_bases - at as u64 * self.tile).min(self.tile)
@@ -2709,6 +2710,20 @@ impl DecodedCache {
                 let _ = cache.resize(built);
             }
         }
+    }
+
+    /// Returns a cached decoded superblock of `entry` on `shard`, if resident.
+    pub(super) fn get_super(&self, shard: u64, entry: u32, sb: usize) -> Option<Arc<[u8]>> {
+        let found = self.cache.get()?.get(&(shard, Block::Super(entry, sb)))?;
+        match found.value() {
+            Decoded::Tile(packed) => Some(packed.clone()),
+            _ => None,
+        }
+    }
+
+    /// Inserts a decoded superblock of `entry` on `shard` into the cache if it fits.
+    pub(super) fn put_super(&self, shard: u64, entry: u32, sb: usize, data: Arc<[u8]>) {
+        self.insert((shard, Block::Super(entry, sb)), Decoded::Tile(data));
     }
 
     fn insert(&self, key: (u64, Block), data: Decoded) {

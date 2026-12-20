@@ -6,7 +6,7 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::{ClusterSequence, ExactKey};
+use super::delta::{ClusterSequence, DecodedCache, ExactKey};
 use super::placement::Placement;
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
@@ -1654,10 +1654,17 @@ static UNPACKED: [[u8; 4]; 256] = {
 };
 
 /// Decoded superblock directory and shared Markov model of a compressed packed sequence.
-struct SuperIndex {
+pub(super) struct SuperIndex {
     model: MarkovModel,
     /// Cumulative byte offsets of superblocks `0..=blocks`, relative to `bases_at`.
     offsets: Vec<u64>,
+}
+
+impl SuperIndex {
+    /// Approximate heap bytes held by this superblock directory and its Markov model.
+    pub(super) fn memory_bytes(&self) -> usize {
+        size_of::<Self>() + self.model.memory_bytes() + self.offsets.capacity() * size_of::<u64>()
+    }
 }
 
 /// An open packed sequence with the contig table of its entry. Opening only hints the header,
@@ -1666,8 +1673,12 @@ pub struct PackedSequence {
     source: Arc<dyn ReadAt>,
     table: Arc<ContigTable>,
     pub(super) names: OnceLock<NameBlocks>,
-    super_index: OnceLock<Arc<SuperIndex>>,
+    /// Shared superblock index slot from `ContigTables`, when cached across queries.
+    pub(super) super_index: Option<Arc<OnceLock<Arc<SuperIndex>>>>,
+    local_super: OnceLock<Arc<SuperIndex>>,
     pub(super) cache: Option<(std::sync::Weak<Blocks>, u64, u32)>,
+    /// Decoded superblock cache shared with clusters on local storage: `(cache, shard_uid, entry)`.
+    pub(super) decoded: Option<(Arc<DecodedCache>, u64, u32)>,
     windows: BTreeMap<u64, Arc<[u8]>>,
     pub(super) network: Option<(Arc<dyn ReadAt>, u64)>,
     pub(super) verified: Option<(Arc<[AtomicU16]>, u64)>,
@@ -1816,8 +1827,10 @@ impl PackedSequence {
             source,
             table: table.into(),
             names: OnceLock::new(),
-            super_index: OnceLock::new(),
+            super_index: None,
+            local_super: OnceLock::new(),
             cache: None,
+            decoded: None,
             windows: BTreeMap::new(),
             network: None,
             verified: None,
@@ -1837,8 +1850,10 @@ impl PackedSequence {
             source,
             table,
             names: OnceLock::from(names),
-            super_index: OnceLock::new(),
+            super_index: None,
+            local_super: OnceLock::new(),
             cache: None,
+            decoded: None,
             windows: BTreeMap::new(),
             network: None,
             verified: None,
@@ -1858,8 +1873,10 @@ impl PackedSequence {
             source: cluster.source().clone(),
             table,
             names: OnceLock::new(),
-            super_index: OnceLock::new(),
+            super_index: None,
+            local_super: OnceLock::new(),
             cache: None,
+            decoded: None,
             windows: BTreeMap::new(),
             network: None,
             verified: None,
@@ -2193,7 +2210,9 @@ impl PackedSequence {
             table: self.table.clone(),
             names: self.names.clone(),
             super_index: self.super_index.clone(),
+            local_super: self.local_super.clone(),
             cache: self.cache.clone(),
+            decoded: self.decoded.clone(),
             windows,
             network: self.network.clone(),
             verified: self.verified.clone(),
@@ -2400,16 +2419,33 @@ impl PackedSequence {
         if self.is_compressed() {
             let first_sb = (absolute.start / SUPER_BASES) as usize;
             let last_sb = ((absolute.end - 1) / SUPER_BASES) as usize;
-            let held: Option<Vec<Arc<[u8]>>> = (first_sb..=last_sb)
-                .map(|sb| {
-                    let key_off = (sb as u64) | SUPER_KEY;
-                    self.windows.get(&key_off).cloned().or_else(|| {
-                        let (cache, key) = self.cached(key_off)?;
-                        cache.bases.get(&key).map(|data| data.value().clone())
-                    })
-                })
-                .collect();
-            let Some(held) = held else {
+            let count = last_sb - first_sb + 1;
+            let can_decode = self.decoded.is_some()
+                && count <= 4
+                && self.source.read_cost_at(0, self.source.size()) == ReadCost::Local;
+            if count <= 4 {
+                let mut held: [Option<Arc<[u8]>>; 4] = Default::default();
+                for (slot, sb) in held[..count].iter_mut().zip(first_sb..=last_sb) {
+                    *slot = match self.cached_super(sb) {
+                        Some(data) => Some(data),
+                        None if can_decode => Some(self.decode_super_one(sb)?),
+                        None => return Ok(None),
+                    };
+                }
+                let mut chunks: [&[u8]; 4] = [&[]; 4];
+                for i in 0..count {
+                    chunks[i] = held[i].as_deref().unwrap_or_default();
+                }
+                return Ok(Some(visit(CleanPackedView {
+                    first_base_offset: (absolute.start % SUPER_BASES) as usize,
+                    len: (absolute.end - absolute.start) as usize,
+                    chunks: &chunks[..count],
+                })));
+            }
+            let Some(held) = (first_sb..=last_sb)
+                .map(|sb| self.cached_super(sb))
+                .collect::<Option<Vec<_>>>()
+            else {
                 return Ok(None);
             };
             let chunks: Vec<&[u8]> = held.iter().map(|b| &b[..]).collect();
@@ -2742,14 +2778,22 @@ impl PackedSequence {
         Ok(())
     }
 
-    fn is_compressed(&self) -> bool {
+    pub(super) fn is_compressed(&self) -> bool {
         self.names
             .get()
             .is_some_and(|names| names.base_bytes.is_some())
     }
 
+    fn super_slot(&self) -> &OnceLock<Arc<SuperIndex>> {
+        match &self.super_index {
+            Some(shared) => shared.as_ref(),
+            None => &self.local_super,
+        }
+    }
+
     fn load_super(&self) -> Result<&Arc<SuperIndex>, IndexError> {
-        if let Some(index) = self.super_index.get() {
+        let slot = self.super_slot();
+        if let Some(index) = slot.get() {
             return Ok(index);
         }
         let wrong = || IndexError::format("packed sequence layout");
@@ -2809,12 +2853,51 @@ impl PackedSequence {
                 Ok(Arc::new(SuperIndex { model, offsets }))
             },
         )?;
-        Ok(self.super_index.get_or_init(|| index))
+        Ok(slot.get_or_init(|| index))
     }
 
     fn super_bases(&self, sb: usize) -> usize {
         let first = sb as u64 * SUPER_BASES;
         (self.frame_bases() - first).min(SUPER_BASES) as usize
+    }
+
+    fn cached_super(&self, sb: usize) -> Option<Arc<[u8]>> {
+        let key_off = (sb as u64) | SUPER_KEY;
+        if let Some(data) = self.windows.get(&key_off) {
+            return Some(data.clone());
+        }
+        if let Some((cache, key)) = self.cached(key_off)
+            && let Some(data) = cache.bases.get(&key)
+        {
+            return Some(data.value().clone());
+        }
+        if let Some((decoded, shard, entry)) = &self.decoded {
+            return decoded.get_super(*shard, *entry, sb);
+        }
+        None
+    }
+
+    fn keep_super(&self, sb: usize, data: &Arc<[u8]>) {
+        let key_off = (sb as u64) | SUPER_KEY;
+        if let Some((cache, key)) = self.cached(key_off) {
+            cache.bases.insert(key, data.clone());
+        }
+        if let Some((decoded, shard, entry)) = &self.decoded {
+            decoded.put_super(*shard, *entry, sb, data.clone());
+        }
+    }
+
+    fn decode_super_one(&self, sb: usize) -> Result<Arc<[u8]>, IndexError> {
+        let index = self.load_super()?;
+        let bases_at = self.bases_at();
+        let span = bases_at + index.offsets[sb]..bases_at + index.offsets[sb + 1];
+        let sb_bases = self.super_bases(sb);
+        let data: Arc<[u8]> = with_bytes(self.source.as_ref(), span, &[], |bytes| {
+            let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
+            Ok(Arc::from(decoded.as_ref()))
+        })?;
+        self.keep_super(sb, &data);
+        Ok(data)
     }
 
     fn read_super_blocks(
@@ -2827,14 +2910,8 @@ impl PackedSequence {
         let mut missing = Vec::new();
         for sb in sbs {
             let key_off = (sb as u64) | SUPER_KEY;
-            if let Some(data) = self.windows.get(&key_off) {
-                found.insert(key_off, data.clone());
-                continue;
-            }
-            if let Some((cache, key)) = self.cached(key_off)
-                && let Some(data) = cache.bases.get(&key)
-            {
-                found.insert(key_off, data.value().clone());
+            if let Some(data) = self.cached_super(sb) {
+                found.insert(key_off, data);
                 continue;
             }
             missing.push(sb);
@@ -2850,11 +2927,8 @@ impl PackedSequence {
         for (sb, bytes) in missing.into_iter().zip(buffers) {
             let decoded = decode_tile_model(&bytes, self.super_bases(sb), Some(&index.model))?;
             let data: Arc<[u8]> = Arc::from(decoded.as_ref());
-            let key_off = (sb as u64) | SUPER_KEY;
-            if let Some((cache, key)) = self.cached(key_off) {
-                cache.bases.insert(key, data.clone());
-            }
-            found.insert(key_off, data);
+            self.keep_super(sb, &data);
+            found.insert((sb as u64) | SUPER_KEY, data);
         }
         Ok(found)
     }
@@ -2863,22 +2937,41 @@ impl PackedSequence {
         let first = (range.start / SUPER_BASES) as usize;
         let last = ((range.end - 1) / SUPER_BASES) as usize;
         out.reserve((range.end - range.start) as usize);
-        if first == last && self.windows.is_empty() && self.cache.is_none() {
-            let index = self.load_super()?;
-            let bases_at = self.bases_at();
-            let span = bases_at + index.offsets[first]..bases_at + index.offsets[first + 1];
+        if first == last {
             let sb_start = first as u64 * SUPER_BASES;
-            let sb_bases = self.super_bases(first);
-            return with_bytes(self.source.as_ref(), span, &[], |bytes| {
-                let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
+            if let Some(packed) = self.cached_super(first) {
                 unpack_2bit_slice(
-                    &decoded,
+                    &packed,
                     0,
                     range.start - sb_start..range.end - sb_start,
                     out,
                 );
-                Ok(())
-            });
+                return Ok(());
+            }
+            if self.windows.is_empty() && self.cache.is_none() && self.decoded.is_none() {
+                let index = self.load_super()?;
+                let bases_at = self.bases_at();
+                let span = bases_at + index.offsets[first]..bases_at + index.offsets[first + 1];
+                let sb_bases = self.super_bases(first);
+                return with_bytes(self.source.as_ref(), span, &[], |bytes| {
+                    let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
+                    unpack_2bit_slice(
+                        &decoded,
+                        0,
+                        range.start - sb_start..range.end - sb_start,
+                        out,
+                    );
+                    Ok(())
+                });
+            }
+            let packed = self.decode_super_one(first)?;
+            unpack_2bit_slice(
+                &packed,
+                0,
+                range.start - sb_start..range.end - sb_start,
+                out,
+            );
+            return Ok(());
         }
         let blocks = self.read_super_blocks(first..=last)?;
         for sb in first..=last {
@@ -2966,7 +3059,7 @@ impl PackedSequence {
             if range.is_empty() {
                 return None;
             }
-            let index = self.super_index.get()?;
+            let index = self.super_slot().get()?;
             let first = (range.start / SUPER_BASES) as usize;
             let last = ((range.end - 1) / SUPER_BASES) as usize;
             let start = self.bases_at().checked_add(*index.offsets.get(first)?)?;

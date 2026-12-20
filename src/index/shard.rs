@@ -224,6 +224,14 @@ struct KeptTable {
     table: Arc<ContigTable>,
     names: packed::NameBlocks,
     header: Option<[u8; META_HEADER]>,
+    super_index: Option<Arc<OnceLock<Arc<packed::SuperIndex>>>>,
+}
+
+fn super_slot(names: &packed::NameBlocks) -> Option<Arc<OnceLock<Arc<packed::SuperIndex>>>> {
+    names
+        .base_bytes
+        .is_some()
+        .then(|| Arc::new(OnceLock::new()))
 }
 
 struct TableCache {
@@ -246,6 +254,10 @@ fn table_weight(kept: &KeptTable) -> usize {
             .placement
             .as_ref()
             .map_or(0, |map| map.memory_bytes())
+        + kept
+            .super_index
+            .as_ref()
+            .map_or(0, |slot| slot.get().map_or(4_096, |s| s.memory_bytes()))
 }
 
 /// Bytes of open cluster and slot pack directories that all shards opened without tables keep
@@ -263,6 +275,10 @@ fn pool_bytes(bytes: usize) -> usize {
 /// The least bytes of open directories, and of decoded blocks, in a joint budget: with fewer,
 /// each sample opens its packs again. A budget below twice this halves between the two.
 pub(crate) const READER_FLOOR: usize = 32 << 20;
+/// Upper caps for joint budget shares so large hosts never bloat RSS with multi-GiB caches.
+const DECODED_CAP: usize = 256 << 20;
+const PACKS_CAP: usize = 768 << 20;
+const TABLES_CAP: usize = 512 << 20;
 
 /// One budget split among contig tables, open directories, decoded blocks and posting blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,20 +290,21 @@ pub(crate) struct Shares {
 }
 
 impl Shares {
-    /// The shares of `total` bytes: decoded blocks a quarter, open directories a third or half
-    /// of `PACK_BYTES`, each at least `READER_FLOOR` or half of `total`, postings a quarter of
-    /// the rest up to `POSTING_LIMIT`, and the tables the rest.
+    /// The shares of `total` bytes: decoded blocks a quarter up to `DECODED_CAP`, open
+    /// directories a third (or half of `PACK_BYTES`) up to `PACKS_CAP`, each at least `floor`,
+    /// postings a quarter of the rest up to `POSTING_LIMIT`, and tables the rest up to `TABLES_CAP`.
     pub(crate) fn of(total: usize) -> Self {
         let floor = READER_FLOOR.min(total / 2);
-        // No cap: queries decode again the pack tiles that left the cache, while a table and
-        // map of a metagenome of 300,000 contigs take about 1 MB of the rest.
-        let decoded = (total / 4).max(floor);
-        let packs = (total / 3).max(total.min(PACK_BYTES) / 2);
-        let packs = packs.max(floor);
+        let decoded = (total / 4).max(floor).min(DECODED_CAP);
+        let packs = (total / 3)
+            .max(total.min(PACK_BYTES) / 2)
+            .max(floor)
+            .min(PACKS_CAP);
         let rest = total.saturating_sub(decoded + packs);
         let postings = (rest / 4).min(POSTING_LIMIT as usize);
+        let tables = (rest - postings).min(TABLES_CAP);
         Self {
-            tables: rest - postings,
+            tables,
             packs,
             decoded,
             postings,
@@ -715,6 +732,8 @@ pub struct Shard {
     tables: Option<Arc<ContigTables>>,
     /// The number of the shard in `tables`.
     number: u64,
+    /// Process-unique key for decoded superblock cache entries of this open shard.
+    uid: u64,
     /// Each cluster and slot pack, opened on use and shared by all its entries.
     clusters: Arc<[PackSlot]>,
     /// The open directories that this shard keeps with others.
@@ -835,6 +854,7 @@ impl Shard {
             open_reported: AtomicBool::new(false),
             tables: options.tables.clone(),
             number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
+            uid: ClusterSequence::next_id(),
             clusters,
             pool,
             decoded,
@@ -950,27 +970,29 @@ impl Shard {
             .map(|bits| (bits.clone(), sequence.offset));
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
         let blocks = tables.filter(|_| network).and_then(ContigTables::blocks);
-        let (table, names) = match kept {
+        let (table, names, super_index) = match kept {
             Some(kept) => {
                 if !network && !self.is_remote() && checked.is_none() {
                     verify_header(file.clone(), sequence, kept.header.as_ref())?;
                 }
-                (kept.table, kept.names)
+                (kept.table, kept.names, kept.super_index)
             }
             None => {
                 let (table, names) = checked_table(file.clone(), record, sequence)?;
                 let header = (!network && !self.is_remote() && checked.is_none())
                     .then(|| meta_header(file.as_ref(), sequence.meta_offset))
                     .transpose()?;
+                let super_index = super_slot(&names);
                 let kept = KeptTable {
                     table: Arc::new(table),
                     names,
                     header,
+                    super_index,
                 };
                 if let Some(tables) = tables {
                     tables.keep(self.number, entry, &kept);
                 }
-                (kept.table, kept.names)
+                (kept.table, kept.names, kept.super_index)
             }
         };
         let mixed = match record.mixed.as_deref() {
@@ -978,9 +1000,13 @@ impl Shard {
             None => None,
         };
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
+        packed.super_index = super_index;
         packed.mixed = mixed;
         packed.verified = checked;
         packed.advised = self.search_ceph();
+        if packed.is_compressed() {
+            packed.decoded = Some((self.decoded.clone(), self.uid, entry));
+        }
         if let Some(blocks) = blocks {
             packed.cache = Some((blocks, self.number, entry));
             packed.network = Some((file, sequence.offset));
@@ -1272,8 +1298,8 @@ impl Shard {
             return Ok(None);
         };
         let file = self.files.sequence(sequence.file)?;
-        let (table, names) = match tables.get(self.number, entry) {
-            Some(kept) => (kept.table, kept.names),
+        let (table, names, super_index) = match tables.get(self.number, entry) {
+            Some(kept) => (kept.table, kept.names, kept.super_index),
             None => {
                 let (table, names) = checked_table(file.clone(), record, sequence)?;
                 let local = !self.is_remote()
@@ -1282,19 +1308,25 @@ impl Shard {
                 let header = local
                     .then(|| meta_header(file.as_ref(), sequence.meta_offset))
                     .transpose()?;
+                let super_index = super_slot(&names);
                 let kept = KeptTable {
                     table: Arc::new(table),
                     names,
                     header,
+                    super_index,
                 };
                 tables.keep(self.number, entry, &kept);
-                (kept.table, kept.names)
+                (kept.table, kept.names, kept.super_index)
             }
         };
         let sample = self.mixed_sample(mixed, names.placement.clone())?;
         let source = SliceSource::new(file, sequence.range())?;
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
+        packed.super_index = super_index;
         packed.mixed = Some(Arc::new(sample));
+        if packed.is_compressed() {
+            packed.decoded = Some((self.decoded.clone(), self.uid, entry));
+        }
         Ok(Some(packed))
     }
 
@@ -1348,6 +1380,7 @@ impl Shard {
                 && table.bases() == record.bases
                 && table.encoded_bytes() == sequence.table_bytes
             {
+                let super_index = super_slot(&ends);
                 tables.keep(
                     self.number,
                     entry,
@@ -1355,6 +1388,7 @@ impl Shard {
                         table: Arc::new(table),
                         names: ends,
                         header: data.get(..META_HEADER).and_then(|b| b.try_into().ok()),
+                        super_index,
                     },
                 );
             }
@@ -2741,6 +2775,7 @@ mod tests {
             table,
             names: packed::NameBlocks::default(),
             header: None,
+            super_index: None,
         };
         tables.keep(0, 0, &entry);
         assert!(blocks.ptr_eq(&tables.blocks().unwrap()));
@@ -2777,8 +2812,13 @@ mod tests {
         }
         let sixteen = Shares::of(1_600 * mib);
         assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
-        assert_eq!(sixteen.decoded, 400 * mib);
-        assert!(sixteen.decoded > crate::index::delta::CACHE_BYTES && sixteen.tables >= 500 * mib);
+        assert_eq!(sixteen.decoded, 256 * mib);
+        assert_eq!(sixteen.tables, 512 * mib);
+        let capped = Shares::of(16 * gib);
+        assert_eq!(
+            (capped.decoded, capped.packs, capped.tables, capped.postings),
+            (256 * mib, 768 * mib, 512 * mib, POSTING_LIMIT as usize)
+        );
         let held = ContigTables::held_share(1_600 * mib);
         assert_eq!(held, sixteen.decoded + sixteen.packs);
         let tables = ContigTables::joint(16 * gib);
@@ -2928,6 +2968,7 @@ mod tests {
             table: huge,
             names: packed::NameBlocks::default(),
             header: None,
+            super_index: None,
         };
         tables.keep(1, 0, &huge);
         tables.keep(2, 0, &huge);
@@ -2939,6 +2980,7 @@ mod tests {
             table: small,
             names: packed::NameBlocks::default(),
             header: None,
+            super_index: None,
         };
         tables.keep(1, 1, &small);
         assert!(tables.usage() > 0 && tables.usage() <= budget);
@@ -3128,5 +3170,82 @@ mod tests {
         packs.open_batch(&[0, 1]);
         assert!(packs.open_already(0).is_none());
         assert!(packs.open_already(1).is_some());
+    }
+
+    /// Local compressed `PackedSequence` entries cache `SuperIndex` in `KeptTable` across queries
+    /// and decode+cache+lend superblocks directly through `visit_clean_packed`.
+    #[test]
+    fn local_compressed_superblocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let seq = b"AAAATTTT".repeat(8_000);
+        let built = test_shard(directory.path(), &[vec![seq.clone()]]);
+        let seq_path = built.sequence_path(0).unwrap();
+        let bytes = std::fs::read(&seq_path).unwrap();
+        struct Counted {
+            bytes: Vec<u8>,
+            reads: AtomicUsize,
+        }
+        impl ReadAt for Counted {
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Local
+            }
+            fn size(&self) -> u64 {
+                self.bytes.len() as u64
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.bytes.read_exact_at(at, buffer)
+            }
+        }
+        let spy = Arc::new(Counted {
+            bytes,
+            reads: AtomicUsize::new(0),
+        });
+        let tables = Arc::new(ContigTables::joint(128 << 20));
+        let options = ShardOptions {
+            tables: Some(tables),
+            ..ShardOptions::default()
+        };
+        let shard = Shard::open_with(
+            &Location::File(directory.path().join("shard.jam")),
+            &options,
+        )
+        .unwrap();
+        shard.files.set_sequence(0, spy.clone());
+        let first = shard.packed(0).unwrap();
+        assert!(first.is_compressed());
+        let unpack = |view: packed::CleanPackedView<'_>| {
+            let mut out = Vec::with_capacity(view.len);
+            let mut left = view.len;
+            let mut off = view.first_base_offset;
+            for &chunk in view.chunks {
+                let take = left.min((chunk.len() * 4).saturating_sub(off));
+                for pos in off..off + take {
+                    out.push(b"ACGT"[usize::from((chunk[pos / 4] >> (2 * (pos % 4))) & 3)]);
+                }
+                left -= take;
+                off = 0;
+            }
+            out
+        };
+        let got = first
+            .visit_clean_packed(0, 1_000..3_000, unpack)
+            .unwrap()
+            .expect("local compressed superblock lends directly");
+        assert_eq!(got, &seq[1_000..3_000]);
+        assert!(shard.decoded.usage() > 0);
+        // Second query reuses both the cached SuperIndex and the decoded superblock with no reads.
+        let second = shard.packed(0).unwrap();
+        assert!(Arc::ptr_eq(
+            first.super_index.as_ref().unwrap(),
+            second.super_index.as_ref().unwrap(),
+        ));
+        spy.reads.store(0, Ordering::Relaxed);
+        let again = second
+            .visit_clean_packed(0, 2_000..4_000, unpack)
+            .unwrap()
+            .expect("cached superblock lends with zero reads");
+        assert_eq!(again, &seq[2_000..4_000]);
+        assert_eq!(spy.reads.load(Ordering::Relaxed), 0);
     }
 }
