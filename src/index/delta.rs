@@ -64,6 +64,8 @@ fn use_mmap(source: &dyn ReadAt) -> bool {
 const MIN_PIECE: u64 = 48;
 /// Higher piece floor for slot packs where directory, tile-index and slice records outweigh short copies.
 const MIN_SLOT_PIECE: u64 = 80;
+/// Maximum estimated follower byte cost as a percent of 2-bit raw size before pruning from a pack.
+const PRUNE_PCT: u64 = 85;
 /// Most member or representative bases between two anchors that one segment bridges.
 const MAX_GAP: u64 = 2_048;
 /// Most diagonal shift (one indel) between two anchors that one segment bridges.
@@ -668,7 +670,7 @@ fn encode<M: Members + ?Sized>(
             }
             let raw = len.div_ceil(4);
             let cost = len.saturating_sub(mapped).div_ceil(4) + edit_bytes + 10;
-            if mapped == 0 || cost * 10 > raw * 7 {
+            if mapped == 0 || cost * 100 > raw * PRUNE_PCT {
                 keep_flags[at] = false;
                 draft.pieces.clear();
                 release_stash(draft);

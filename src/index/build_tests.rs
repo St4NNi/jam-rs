@@ -1389,8 +1389,10 @@ fn declined_sample_repaired() {
     let mut random = rng(0x5e7);
     let frame = 4 * (BLOCK_BYTES as usize - 4);
     let [x, y, z]: [Vec<u8>; 3] = std::array::from_fn(|_| random_bases(&mut random, 20_000));
-    let mut other = random_bases(&mut random, 20_000);
-    other[5_000..6_500].copy_from_slice(&z[5_000..6_500]);
+    let mut others: [Vec<u8>; 2] = std::array::from_fn(|_| random_bases(&mut random, 20_000));
+    for other in &mut others {
+        other[5_000..6_500].copy_from_slice(&z[5_000..6_500]);
+    }
     let mut samples: Vec<Vec<Vec<u8>>> = Vec::new();
     for shared in [&x, &x, &x, &x, &x, &x, &x, &x, &y, &y, &y] {
         let variant = with_substitutions(&mut random, shared, 0.995);
@@ -1400,7 +1402,9 @@ fn declined_sample_repaired() {
     let variant = with_substitutions(&mut random, &y, 0.995);
     let unique = random_bases(&mut random, 4 * frame + 10_000 - 40_000);
     samples.push(vec![variant, z.clone(), unique]);
-    samples.push(vec![other, random_bases(&mut random, 30_000)]);
+    for other in others {
+        samples.push(vec![other, random_bases(&mut random, 30_000)]);
+    }
     let declining = 11;
     let pieces = directory.path().join("pieces");
     std::fs::create_dir(&pieces).unwrap();
@@ -1435,7 +1439,7 @@ fn declined_sample_repaired() {
     assert_eq!(files, ["slots0", "slots1", "slots2-1"]);
     let mixed: Vec<usize> = shared.samples.iter().map(|(sample, ..)| *sample).collect();
     assert_eq!(mixed, (0..11).collect::<Vec<_>>());
-    assert!(piece_path(declining).exists() && piece_path(12).exists());
+    assert!(piece_path(declining).exists() && piece_path(12).exists() && piece_path(13).exists());
     assert!(!piece_path(0).exists());
     let anchors: Vec<usize> = shared.packs.iter().map(|(.., first)| *first).collect();
     assert_eq!(anchors, [0, 4, 8]);

@@ -17,9 +17,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Contigs shorter than this stay in their sample: the delta coder keeps shorter novel stretches
-/// as literals, so they would share no reference.
-pub(crate) const MIN_CONTIG: u64 = 256;
+/// Contigs shorter than this stay in their sample so cold searches avoid pack fan-out on
+/// low-return fragments.
+pub(crate) const MIN_CONTIG: u64 = 768;
+/// Minimum members of a leader group packed into a slot pack; 2-contig pairs rarely repay
+/// pack and placement overhead on cold reads.
+pub(crate) const MIN_GROUP: usize = 3;
 /// Contigs longer than this stay in their sample, so a pack holds many of them.
 pub(crate) const MAX_CONTIG: u64 = 4_000_000;
 /// Bases of one key, a canonical 21-mer: keeps chance collisions negligible while raising 95%
@@ -458,9 +461,8 @@ fn route_unit(
     Ok(())
 }
 
-/// Packs the groups of `routes` into slot packs within `caps`, keeping dense groups
-/// (`len >= 3`) separate from 2-contig pairs (`len == 2`). Inside each pack, all group leaders
-/// come first (longest first) followed by all followers in group order.
+/// Packs dense groups (`len >= MIN_GROUP`) of `routes` into slot packs within `caps`. Inside
+/// each pack, all group leaders come first (longest first) followed by followers in group order.
 #[cfg(test)]
 pub(crate) fn pack_groups(routes: &Routes, caps: PackCaps) -> Vec<Vec<Owner>> {
     pack_group_lists(routes, caps)
@@ -469,54 +471,50 @@ pub(crate) fn pack_groups(routes: &Routes, caps: PackCaps) -> Vec<Vec<Owner>> {
         .collect()
 }
 
-/// Groups the routes into tier-separated packs (dense `len >= 3`, then pairs `len == 2`)
-/// within `caps`, preserving each pack's constituent groups for leader-first GC ordering.
+/// Groups dense routes (`len >= MIN_GROUP`) into slot packs within `caps`, preserving each
+/// pack's constituent groups for leader-first GC ordering.
 pub(crate) fn pack_group_lists(routes: &Routes, caps: PackCaps) -> Vec<Vec<Vec<Owner>>> {
     let mut packs = Vec::new();
-    for dense in [true, false] {
-        let mut pending: Vec<Vec<Owner>> = Vec::new();
-        let (mut slots, mut bases) = (0usize, 0u64);
-        let mut close = |pending: &mut Vec<Vec<Owner>>, slots: &mut usize, bases: &mut u64| {
-            if *slots > 1 {
-                packs.push(std::mem::take(pending));
+    let mut pending: Vec<Vec<Owner>> = Vec::new();
+    let (mut slots, mut bases) = (0usize, 0u64);
+    let mut close = |pending: &mut Vec<Vec<Owner>>, slots: &mut usize, bases: &mut u64| {
+        if *slots > 1 {
+            packs.push(std::mem::take(pending));
+        }
+        pending.clear();
+        *slots = 0;
+        *bases = 0;
+    };
+    for group in routes.groups() {
+        if group.len() < MIN_GROUP {
+            continue;
+        }
+        let mut part = Vec::new();
+        let mut part_bases = 0u64;
+        let mut parts = Vec::new();
+        for &member in group {
+            let length = routes.length(member);
+            if !part.is_empty() && (part.len() == caps.slots || part_bases + length > caps.bases) {
+                parts.push((std::mem::take(&mut part), part_bases));
+                part_bases = 0;
             }
-            pending.clear();
-            *slots = 0;
-            *bases = 0;
-        };
-        for group in routes.groups() {
-            if group.len() < 2 || (group.len() >= 3) != dense {
+            part.push(member);
+            part_bases += length;
+        }
+        parts.push((part, part_bases));
+        for (part, part_bases) in parts {
+            if part.len() < 2 {
                 continue;
             }
-            let mut part = Vec::new();
-            let mut part_bases = 0u64;
-            let mut parts = Vec::new();
-            for &member in group {
-                let length = routes.length(member);
-                if !part.is_empty()
-                    && (part.len() == caps.slots || part_bases + length > caps.bases)
-                {
-                    parts.push((std::mem::take(&mut part), part_bases));
-                    part_bases = 0;
-                }
-                part.push(member);
-                part_bases += length;
+            if slots + part.len() > caps.slots || bases + part_bases > caps.bases {
+                close(&mut pending, &mut slots, &mut bases);
             }
-            parts.push((part, part_bases));
-            for (part, part_bases) in parts {
-                if part.len() < 2 {
-                    continue;
-                }
-                if slots + part.len() > caps.slots || bases + part_bases > caps.bases {
-                    close(&mut pending, &mut slots, &mut bases);
-                }
-                slots += part.len();
-                bases += part_bases;
-                pending.push(part);
-            }
+            slots += part.len();
+            bases += part_bases;
+            pending.push(part);
         }
-        close(&mut pending, &mut slots, &mut bases);
     }
+    close(&mut pending, &mut slots, &mut bases);
     packs
 }
 

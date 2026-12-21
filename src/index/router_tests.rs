@@ -267,8 +267,8 @@ fn shared_contigs_grouped() {
     assert_eq!((counts.followers, counts.hot_keys, counts.deep), (4, 0, 0));
 }
 
-/// Short copies of 300 to 1,000 bases at 99% identity inside one long contig of another sample
-/// follow it, and their group lists the longer followers first.
+/// Contained copies of 800 to 1,500 bases at 99% identity inside one long contig of another
+/// sample follow it, and their group lists the longer followers first.
 #[test]
 fn contained_contigs_follow() {
     let mut random = rng(0x5e4);
@@ -276,7 +276,7 @@ fn contained_contigs_follow() {
     let mut samples = vec![vec![random_bases(&mut random, 4_000), long.clone()]];
     let mut spans = Vec::new();
     for at in 0..24 {
-        let span = [300, 600, 1_000][at % 3];
+        let span = [800, 1_000, 1_500][at % 3];
         let start = random.random_range(0..long.len() - span);
         let piece = with_substitutions(&mut random, &long[start..start + span], 0.99);
         samples.push(vec![random_bases(&mut random, 3_000), piece]);
@@ -532,9 +532,8 @@ fn packs_capped() {
     assert_eq!(groups[0].len(), 50);
 }
 
-/// Dense groups (`len >= 3`) never mix with 2-contig pairs (`len == 2`) in the same pack, even
-/// when interleaved after sample drops, and each pack emits leaders longest-first then followers
-/// grouped by their original group order.
+/// Dense groups (`len >= MIN_GROUP`) pack with leaders longest-first then followers in group
+/// order, while 2-contig pairs (`len < MIN_GROUP`) are skipped.
 #[test]
 fn packs_tiers_ordered() {
     // Interleaved groups: pair (0,1), dense (2,3,4), pair (5,6), dense (7,8,9,10).
@@ -565,8 +564,8 @@ fn packs_tiers_ordered() {
         counts: RouteCounts::default(),
     };
     let packs = pack_groups(&routes, PACK_CAPS);
-    assert_eq!(packs.len(), 2);
-    // Pack 0: dense tier only, leaders longest-first [7, 2], then followers [3, 4, 8, 9, 10].
+    assert_eq!(packs.len(), 1);
+    // Dense groups only: leaders longest-first [7, 2], then followers [3, 4, 8, 9, 10].
     assert_eq!(
         packs[0],
         vec![
@@ -578,10 +577,5 @@ fn packs_tiers_ordered() {
             owner(0, 9),
             owner(0, 10),
         ]
-    );
-    // Pack 1: pair tier only, leaders longest-first [5, 0], then followers [1, 6].
-    assert_eq!(
-        packs[1],
-        vec![owner(0, 5), owner(0, 0), owner(0, 1), owner(0, 6)]
     );
 }

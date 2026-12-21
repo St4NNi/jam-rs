@@ -27,8 +27,8 @@ use super::packed::{
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
-    ContigVisit, Extent, KeysVisit, Owner, PACK_CAPS, PackCaps, PackedVisit, RouteCounts,
-    RoutePick, Routes, Samples, owner, pack_group_lists, parts, route,
+    ContigVisit, Extent, KeysVisit, MIN_GROUP, Owner, PACK_CAPS, PackCaps, PackedVisit,
+    RouteCounts, RoutePick, Routes, Samples, owner, pack_group_lists, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -660,12 +660,13 @@ const TABLE_BYTES: u64 = 256 << 20;
 /// Slots whose pieces share one delta slice; keeps slice decode fast and slice RAM lean.
 const SLOT_GROUP: u32 = 24;
 
-/// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
+/// A slot pack that its encode kept: its record, file, contigs (leaders first), and leader count.
 struct KeptPack {
     record: ClusterRecord,
     stats: ClusterStats,
     path: PathBuf,
     owners: Vec<Owner>,
+    leaders: usize,
 }
 
 /// What the encodes of slot packs read: the routes, the pieces and the seeder of anchors.
@@ -719,9 +720,9 @@ fn share_contigs(
     Ok(shared)
 }
 
-/// Drops from `routes` the samples that could not shrink even if every routed contig of theirs
-/// went into a pack for one placement: as others leave, theirs shrink too, so this repeats until
-/// none is left. Marks them `out` and gives their number.
+/// Drops from `routes` the samples that could not shrink even if every packable routed contig
+/// of theirs went into one pack: as others leave, groups shrink too, so this repeats until none
+/// is left. Marks them `out` and gives their number.
 fn drop_hopeless(
     routes: &mut Routes,
     pieces: &Pieces<'_>,
@@ -730,16 +731,20 @@ fn drop_hopeless(
 ) -> Result<u64, IndexError> {
     let mut dropped = 0;
     loop {
-        let mut routed = vec![0u64; records.len()];
-        for &member in routes.groups().flatten() {
-            routed[parts(member).0] += routes.length(member);
+        let mut routed = vec![(0u64, 0usize); records.len()];
+        for group in routes.groups().filter(|g| g.len() >= MIN_GROUP) {
+            for &member in group {
+                let sample = parts(member).0;
+                routed[sample].0 += routes.length(member);
+                routed[sample].1 += 1;
+            }
         }
         let mut hopeless = false;
-        for (sample, &routed) in routed.iter().enumerate() {
-            if routed == 0 {
+        for (sample, &(bases, contigs)) in routed.iter().enumerate() {
+            if bases == 0 {
                 continue;
             }
-            let best = own_size(sample, (routed, 1, 1), routes, pieces, records[sample])?;
+            let best = own_size(sample, (bases, contigs, 1), routes, pieces, records[sample])?;
             if !shrinks(&best, records[sample]) {
                 (out[sample], hopeless, dropped) = (true, true, dropped + 1);
             }
@@ -801,16 +806,32 @@ fn settle_samples(
             };
             std::fs::remove_file(&pack.path).at(&pack.path)?;
             let mut owners = pack.owners;
+            let orig_leaders = pack.leaders.min(owners.len());
             let leader = owners[0];
-            owners.retain(|&owner| !out[parts(owner).0]);
+            let mut leaders = 0usize;
+            let mut write = 0usize;
+            for read in 0..owners.len() {
+                let owner = owners[read];
+                if !out[parts(owner).0] {
+                    owners[write] = owner;
+                    write += 1;
+                    if read < orig_leaders {
+                        leaders += 1;
+                    }
+                }
+            }
+            owners.truncate(write);
             if owners.len() < 2 || round > REPAIR_ROUNDS {
                 counts.declined_packs += 1;
                 continue;
             }
             if owners[0] != leader {
-                lead_longest(&mut owners, routes);
+                let promoted = lead_longest(&mut owners, routes);
+                if promoted >= leaders && leaders > 0 {
+                    leaders += 1;
+                }
             }
-            again.push((at, PackInput::Ordered(owners)));
+            again.push((at, PackInput::Ordered(owners, leaders)));
         }
         counts.repairs += again.len() as u64;
         for (at, pack) in encode_packs(again, sources, (directory, round), counts)? {
@@ -819,12 +840,14 @@ fn settle_samples(
     }
 }
 
-/// Moves the longest of `owners`, the lowest on ties, to the front, keeping the others' order.
-fn lead_longest(owners: &mut [Owner], routes: &Routes) {
+/// Moves the longest of `owners`, the lowest on ties, to the front, keeping the others' order,
+/// and returns its prior index.
+fn lead_longest(owners: &mut [Owner], routes: &Routes) -> usize {
     let longest = (0..owners.len())
         .max_by_key(|&at| (routes.length(owners[at]), std::cmp::Reverse(owners[at])))
         .unwrap_or(0);
     owners[..=longest].rotate_right(1);
+    longest
 }
 
 /// The contigs that `packs` place, by sample of `samples`: (contig, pack, slot), sorted.
@@ -921,24 +944,24 @@ fn remove_packs(kept: &[KeptPack]) -> Result<(), IndexError> {
 }
 
 /// One pack queued for encoding: constituent leader groups on round 0 or an ordered slot list
-/// on repair rounds.
+/// with its leading leader count on repair rounds.
 enum PackInput {
     Grouped(Vec<Vec<Owner>>),
-    Ordered(Vec<Owner>),
+    Ordered(Vec<Owner>, usize),
 }
 
 impl PackInput {
     fn bases(&self, routes: &Routes) -> u64 {
         match self {
             Self::Grouped(groups) => groups.iter().flatten().map(|&o| routes.length(o)).sum(),
-            Self::Ordered(owners) => owners.iter().map(|&o| routes.length(o)).sum(),
+            Self::Ordered(owners, _) => owners.iter().map(|&o| routes.length(o)).sum(),
         }
     }
 
     fn extend_owners(&self, out: &mut Vec<Owner>) {
         match self {
             Self::Grouped(groups) => out.extend(groups.iter().flatten().copied()),
-            Self::Ordered(owners) => out.extend_from_slice(owners),
+            Self::Ordered(owners, _) => out.extend_from_slice(owners),
         }
     }
 }
@@ -1213,7 +1236,7 @@ fn encode_packs(
                     PackInput::Grouped(groups) => {
                         (order_gc_pack(groups, held, routes), groups.len())
                     }
-                    PackInput::Ordered(owners) => (owners.clone(), 0),
+                    PackInput::Ordered(owners, leaders) => (owners.clone(), *leaders),
                 };
                 encode_pack(&owners, held, (routes, &path), dense, &stash_left, leaders)
                     .map(|guard| (guard, path))
@@ -1248,11 +1271,12 @@ fn encode_packs(
         );
     }
     let kept = (packs.into_iter().zip(encoded)).map(|((at, _), (guard, path))| {
-        let pack = guard.kept.map(|(record, stats, owners)| KeptPack {
+        let pack = guard.kept.map(|(record, stats, owners, leaders)| KeptPack {
             record,
             stats,
             path,
             owners,
+            leaders,
         });
         (at, pack)
     });
@@ -1414,7 +1438,7 @@ fn gather_contigs(
 /// What the guard of `encode_pack` made of one pack: its record and stats when kept, the bytes
 /// it would store and the bytes of its contigs at two bits each.
 struct Guarded {
-    kept: Option<(ClusterRecord, ClusterStats, Vec<Owner>)>,
+    kept: Option<(ClusterRecord, ClusterStats, Vec<Owner>, usize)>,
     bytes: u64,
     raw: u64,
 }
@@ -1464,8 +1488,12 @@ fn encode_pack(
     };
     let mut kept_owners = Vec::with_capacity(1 + kept_slots.len());
     kept_owners.push(pack[0]);
+    let mut kept_leaders = usize::from(leaders > 0);
     for idx in kept_slots {
         kept_owners.push(pack[1 + idx]);
+        if idx + 1 < leaders {
+            kept_leaders += 1;
+        }
     }
     let raw: u64 = kept_owners
         .iter()
@@ -1481,6 +1509,7 @@ fn encode_pack(
             write_encoded(path, &encoded, kept_owners.len() as u32)?,
             encoded.stats,
             kept_owners,
+            kept_leaders,
         )),
     };
     Ok(Guarded { kept, bytes, raw })
@@ -1618,7 +1647,7 @@ fn write_mixed(
         slots[contig] = Some(Slot { pack, slot });
     }
     let mut lengths = Vec::with_capacity(table.contig_count());
-    let mut own_ranges = Vec::new();
+    let mut own_ranges: Vec<Range<u64>> = Vec::new();
     let mut own_bases = 0u64;
     for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
         table.block_contigs(block, |contig, range| {
@@ -1626,7 +1655,15 @@ fn write_mixed(
             lengths.push(len);
             if slots[contig].is_none() {
                 own_bases += len;
-                own_ranges.push(range);
+                if len > 0 {
+                    if let Some(last) = own_ranges.last_mut()
+                        && last.end == range.start
+                    {
+                        last.end = range.end;
+                    } else {
+                        own_ranges.push(range);
+                    }
+                }
             }
         })?;
     }
