@@ -1177,11 +1177,26 @@ fn plan_sketch_values(seeds: &[(u64, u32)], scratch: &mut Vec<u32>) -> ValueSpec
         plan_pair(&by_bits, n, max, full, extra0, &mut best, &mut best_bits);
     }
     let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
-    let try_m2 = allow_classes
-        && count >= 8
-        && full >= 3
-        && triple_can_win(&by_bits, n, max, full, extra0, true, best_bits);
-    if !try_m0 && !try_m2 {
+    let w0_mask = if allow_classes && count >= 8 && full >= 3 {
+        triple_candidates(&by_bits, n, max, full, extra0, true, best_bits)
+    } else {
+        0
+    };
+    if !try_m0 && w0_mask == 0 {
+        return best;
+    }
+    if !try_m0 {
+        plan_triple_bits(
+            seeds.iter().map(|&(_, id)| id),
+            &by_bits,
+            w0_mask,
+            n,
+            max,
+            extra0,
+            true,
+            &mut best,
+            &mut best_bits,
+        );
         return best;
     }
     scratch.clear();
@@ -1193,7 +1208,7 @@ fn plan_sketch_values(seeds: &[(u64, u32)], scratch: &mut Vec<u32>) -> ValueSpec
         full,
         extra0,
         true,
-        (try_m0, try_m2),
+        (try_m0, w0_mask),
         best,
         best_bits,
     )
@@ -1226,11 +1241,12 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
         plan_pair(&by_bits, n, max, full, extra0, &mut best, &mut best_bits);
     }
     let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
-    let try_m2 = allow_classes
-        && count >= 8
-        && full >= 3
-        && triple_can_win(&by_bits, n, max, full, extra0, is_sketch, best_bits);
-    if !try_m0 && !try_m2 {
+    let w0_mask = if allow_classes && count >= 8 && full >= 3 {
+        triple_candidates(&by_bits, n, max, full, extra0, is_sketch, best_bits)
+    } else {
+        0
+    };
+    if !try_m0 && w0_mask == 0 {
         return best;
     }
     finish_plan_values(
@@ -1240,7 +1256,7 @@ fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
         full,
         extra0,
         is_sketch,
-        (try_m0, try_m2),
+        (try_m0, w0_mask),
         best,
         best_bits,
     )
@@ -1251,74 +1267,60 @@ fn finish_plan_values(
     values: &mut [u32],
     by_bits: &[u32; 33],
     maximum: u32,
-    full: u32,
+    _full: u32,
     extra0: u64,
     is_sketch: bool,
-    (try_m0, try_m2): (bool, bool),
+    (try_m0, w0_mask): (bool, u32),
     mut best: ValueSpec,
     mut best_bits: u64,
 ) -> ValueSpec {
     let count = values.len();
     let max = u64::from(maximum);
     let n = count as u64;
-    if (maximum as usize) < HISTOGRAM_SIZE && count <= u32::MAX as usize {
-        let used = maximum as usize + 1;
-        let mut histogram = [MaybeUninit::uninit(); HISTOGRAM_SIZE];
-        let suffix = histogram[..used].write_copy_of_slice(&[0u32; HISTOGRAM_SIZE][..used]);
-        for &value in values.iter() {
-            suffix[value as usize] += 1;
-        }
-        for value in (1..used).rev() {
-            suffix[value - 1] += suffix[value];
-        }
-        if try_m0 {
+    if try_m0 {
+        if (maximum as usize) < HISTOGRAM_SIZE && count <= u32::MAX as usize {
+            let used = maximum as usize + 1;
+            let mut histogram = [MaybeUninit::uninit(); HISTOGRAM_SIZE];
+            let suffix = histogram[..used].write_copy_of_slice(&[0u32; HISTOGRAM_SIZE][..used]);
+            for &value in values.iter() {
+                suffix[value as usize] += 1;
+            }
+            for value in (1..used).rev() {
+                suffix[value - 1] += suffix[value];
+            }
             let m0 = best_width(count, maximum, |direct, _| suffix[direct as usize] as usize);
             let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
             if m0_bits < best_bits {
                 best_bits = m0_bits;
                 best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
             }
-        }
-        if try_m2 {
-            plan_triple_hist(
-                suffix,
-                n,
-                max,
-                full,
-                extra0,
-                is_sketch,
-                &mut best,
-                &mut best_bits,
-            );
-        }
-        return best;
-    }
-    values.sort_unstable();
-    if try_m0 {
-        let m0 = best_width(count, maximum, |direct, escapes| {
-            let remaining = &values[..count - escapes];
-            if remaining
-                .last()
-                .is_none_or(|&value| u64::from(value) < direct)
-            {
-                escapes
-            } else {
-                count - remaining.partition_point(|&value| u64::from(value) < direct)
+        } else {
+            values.sort_unstable();
+            let m0 = best_width(count, maximum, |direct, escapes| {
+                let remaining = &values[..count - escapes];
+                if remaining
+                    .last()
+                    .is_none_or(|&value| u64::from(value) < direct)
+                {
+                    escapes
+                } else {
+                    count - remaining.partition_point(|&value| u64::from(value) < direct)
+                }
+            });
+            let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
+            if m0_bits < best_bits {
+                best_bits = m0_bits;
+                best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
             }
-        });
-        let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
-        if m0_bits < best_bits {
-            best_bits = m0_bits;
-            best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
         }
     }
-    if try_m2 {
-        plan_triple_sorted(
-            values,
+    if w0_mask != 0 {
+        plan_triple_bits(
+            values.iter().copied(),
             by_bits,
+            w0_mask,
             n,
             max,
-            full,
             extra0,
             is_sketch,
             &mut best,
@@ -1328,8 +1330,9 @@ fn finish_plan_values(
     best
 }
 
-/// Fast O(32x32) lower bound checking whether Mode 2 can beat `best_bits` by >= 1.5% and >= 8 B.
-fn triple_can_win(
+/// Returns bitmask of `w0` widths that can beat `best_bits`, or `0` if none beats `best_bits` by
+/// >= 1.5% and >= 8 B.
+fn triple_candidates(
     by_bits: &[u32; 33],
     n: u64,
     max: u64,
@@ -1337,13 +1340,15 @@ fn triple_can_win(
     extra0: u64,
     is_sketch: bool,
     best_bits: u64,
-) -> bool {
+) -> u32 {
     let margin = (best_bits >> 6).max(64);
     let target = best_bits.saturating_sub(margin);
     let mut prefix = [0u64; 34];
     for b in 0..33 {
         prefix[b + 1] = prefix[b] + u64::from(by_bits[b]);
     }
+    let mut mask = 0u32;
+    let mut beats_target = false;
     for w0 in 0..full.min(32) {
         let n0 = prefix[w0 as usize + 1];
         let n_hi = n - n0;
@@ -1356,7 +1361,7 @@ fn triple_can_win(
             0
         };
         let base = 48 + extra0 + extra1 + n + n_hi + n0 * u64::from(w0);
-        if base >= target {
+        if base >= best_bits {
             continue;
         }
         let split0 = 1u64 << w0;
@@ -1379,12 +1384,15 @@ fn triple_can_win(
             let n_amb = n_hi - n1_def - n2_def;
             let lb =
                 base + n1_def * u64::from(w1) + n2_def * u64::from(w2) + n_amb * u64::from(w_min);
-            if lb < target {
-                return true;
+            if lb < best_bits {
+                mask |= 1u32 << w0;
+                if lb < target {
+                    beats_target = true;
+                }
             }
         }
     }
-    false
+    if beats_target { mask } else { 0 }
 }
 
 /// Fast O(32) lower bound checking whether any Mode-0 escaped width can beat `best_bits`.
@@ -1435,73 +1443,28 @@ fn plan_pair(
     }
 }
 
-/// Evaluates all 3-class splits using the dense suffix histogram (`max < HISTOGRAM_SIZE`).
+/// Evaluates candidate 3-class splits in `w0_mask` via one 33-bin bit-width pass per `w0`,
+/// matching exact sorted planning with zero sorting and zero allocation.
 #[allow(clippy::too_many_arguments)]
-fn plan_triple_hist(
-    suffix: &[u32],
-    n: u64,
-    max: u64,
-    full: u32,
-    extra0: u64,
-    is_sketch: bool,
-    best: &mut ValueSpec,
-    best_bits: &mut u64,
-) {
-    for w0 in 0..full.min(32) {
-        let split0 = 1u64 << w0;
-        let n_hi = u64::from(suffix[split0 as usize]);
-        let n0 = n - n_hi;
-        if n0 == 0 || n_hi < 2 {
-            continue;
-        }
-        let extra1 = if is_sketch {
-            (flag_block_bytes(n_hi as u32) * 8) as u64 - n_hi
-        } else {
-            0
-        };
-        let base = 48 + extra0 + extra1 + n + n_hi + n0 * u64::from(w0);
-        if base >= *best_bits {
-            continue;
-        }
-        let max_w1 = bits_needed(max - split0).min(32);
-        for w1 in 0..max_w1 {
-            let split1 = split0 + (1u64 << w1);
-            if split1 > max {
-                break;
-            }
-            let n2 = u64::from(suffix[split1 as usize]);
-            let n1 = n_hi - n2;
-            if n1 == 0 || n2 == 0 || n1 > MAX_MID as u64 || n2 > MAX_RARE as u64 {
-                continue;
-            }
-            let w2 = bits_needed(max - split1);
-            let bits = base + n1 * u64::from(w1) + n2 * u64::from(w2);
-            if bits < *best_bits {
-                *best_bits = bits;
-                *best = ValueSpec::triple(w0, w1, w2, n1 as u32, n2 as u32);
-            }
-        }
-    }
-}
-
-/// Evaluates all 3-class splits on a sorted slice using fast monotonic boundary scans.
-#[allow(clippy::too_many_arguments)]
-fn plan_triple_sorted(
-    sorted: &[u32],
+fn plan_triple_bits(
+    values: impl Iterator<Item = u32> + Clone,
     by_bits: &[u32; 33],
+    mut w0_mask: u32,
     n: u64,
     max: u64,
-    full: u32,
     extra0: u64,
     is_sketch: bool,
     best: &mut ValueSpec,
     best_bits: &mut u64,
 ) {
-    let mut tail_start = 0usize;
-    for w0 in 0..full.min(32) {
-        tail_start += by_bits[w0 as usize] as usize;
-        let split0 = 1u64 << w0;
-        let n0 = tail_start as u64;
+    let mut prefix = [0u64; 34];
+    for b in 0..33 {
+        prefix[b + 1] = prefix[b] + u64::from(by_bits[b]);
+    }
+    while w0_mask != 0 {
+        let w0 = w0_mask.trailing_zeros();
+        w0_mask &= w0_mask - 1;
+        let n0 = prefix[w0 as usize + 1];
         let n_hi = n - n0;
         if n0 == 0 || n_hi < 2 {
             continue;
@@ -1515,19 +1478,22 @@ fn plan_triple_sorted(
         if base >= *best_bits {
             continue;
         }
-        let tail = &sorted[tail_start..];
+        let split0 = 1u64 << w0;
         let max_w1 = bits_needed(max - split0).min(32);
-        let mut mid_end = 0usize;
-        let mut w1 = bits_needed(u64::from(tail[0]) - split0);
-        while w1 < max_w1 {
+        let mut sub = [0u32; 33];
+        for v in values.clone() {
+            let v = u64::from(v);
+            if v >= split0 {
+                sub[bits_needed(v - split0) as usize] += 1;
+            }
+        }
+        let mut n1 = 0u64;
+        for w1 in 0..max_w1 {
             let split1 = split0 + (1u64 << w1);
             if split1 > u64::from(u32::MAX) || split1 > max {
                 break;
             }
-            if mid_end < tail.len() && u64::from(tail[mid_end]) < split1 {
-                mid_end += gallop_below(&tail[mid_end..], split1);
-            }
-            let n1 = mid_end as u64;
+            n1 += u64::from(sub[w1 as usize]);
             let n2 = n_hi - n1;
             if n2 == 0 {
                 break;
@@ -1540,28 +1506,8 @@ fn plan_triple_sorted(
                     *best = ValueSpec::triple(w0, w1, w2, n1 as u32, n2 as u32);
                 }
             }
-            // Jump directly to the next `w1` that covers `tail[mid_end]` (strictly increasing).
-            let next_w1 = bits_needed(u64::from(tail[mid_end]) - split0);
-            w1 = if next_w1 > w1 + 1 {
-                next_w1.min(max_w1 - 1)
-            } else {
-                w1 + 1
-            };
         }
     }
-}
-
-/// First index in sorted `slice` with value `>= limit`, using exponential gallop from index 0.
-#[inline]
-fn gallop_below(slice: &[u32], limit: u64) -> usize {
-    let mut step = 1usize;
-    let mut lo = 0usize;
-    while step < slice.len() && u64::from(slice[step]) < limit {
-        lo = step;
-        step <<= 1;
-    }
-    let hi = step.min(slice.len());
-    lo + slice[lo..hi].partition_point(|&v| u64::from(v) < limit)
 }
 
 /// The id width, escape count, and escaped-delta bit width (0 when no escapes, else 1..=32) with
