@@ -1875,18 +1875,6 @@ pub(crate) fn posting_end(bytes: &[u8], at: usize) -> Option<usize> {
     skip_varints(bytes, values_at, usize::try_from(values).ok()?)
 }
 
-/// Returns `(pairs, values, delta_bytes)` for a valid encoded posting, or `None` if malformed.
-pub(crate) fn posting_stats(bytes: &[u8]) -> Option<(u32, u64, usize)> {
-    let mut codes = Varints {
-        stream: bytes,
-        at: 0,
-    };
-    let count = codes.next().filter(|&count| count > 0)?;
-    let (values, values_at) = sum_lengths(bytes, codes.at, count as usize)?;
-    let delta_bytes = bytes.len().checked_sub(values_at)?;
-    Some((count, values, delta_bytes))
-}
-
 /// Appends the locator bucket of one sketch bucket's seeds in order: evaluates the uncompressed
 /// bit-packed size of plain, layered and named without zstd, picks the smallest layout, and runs
 /// zstd at most once on the winner. Returns `true` when the bucket references Section 9 postings.

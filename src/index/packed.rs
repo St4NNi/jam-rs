@@ -6,8 +6,11 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::{ClusterSequence, DecodedCache, ExactKey, LitTiles};
+use super::delta::{ClusterSequence, DecodedCache, DirPage, ExactKey, LitTiles, TileBytes};
 use super::placement::Placement;
+#[cfg(test)]
+use super::scratch::SKIP_MMAP;
+use super::scratch::{use_mmap, with_bytes};
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
@@ -38,23 +41,6 @@ const SUB_PACKED: usize = (SUB_BASES / 4) as usize;
 /// Cache key bit distinguishing decoded compressed sub-chunks from raw 4 KiB frame offsets.
 const SUPER_KEY: u64 = 1 << 63;
 
-#[cfg(test)]
-thread_local! {
-    static SKIP_MMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
-    static IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
-fn use_mmap(source: &dyn ReadAt) -> bool {
-    #[cfg(test)]
-    let allow = !SKIP_MMAP.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let allow = true;
-    allow && source.read_cost() == ReadCost::Local
-}
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
 /// The zstd level of name blocks: level 1 compresses ~2.5x faster with near-identical ratio.
@@ -281,18 +267,7 @@ impl PackedWriter {
     /// Tries Markov-rANS superblock compression on `self.packed`; returns `None` when the entry
     /// is too short or saves less than `1/16` against raw 4 KiB frames.
     fn build_compressed(&self) -> Result<Option<Vec<u8>>, IndexError> {
-        if self.bases < 16_384 {
-            return Ok(None);
-        }
-        let order = if self.bases >= 262_144 { 5 } else { 4 };
-        let chunks = self.bases.div_ceil(SUB_BASES) as usize;
-        let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 40 * chunks;
-        let Some(model) =
-            MarkovModel::train_packed(&self.packed, self.bases as usize, order, overhead)
-        else {
-            return Ok(None);
-        };
-        encode_superblocks(&self.packed, self.bases, &model)
+        compress_packed(&self.packed, self.bases)
     }
 
     /// Adds one byte other than A, C, G or T, extending the last run when it continues it.
@@ -342,6 +317,33 @@ impl PackedFile {
         parts.extend(blocks.flat_map(|(block, crc)| [block, &crc[..]]));
         parts.push(&self.names);
         parts
+    }
+}
+
+/// Bases of the shortest standalone sequence that may pay for a model of its own.
+pub(crate) const MIN_COMPRESSED: u64 = 16_384;
+
+/// The model order of a standalone sequence of `bases` bases, and the bytes that its superblocks
+/// take beyond their coded bases: the model, and the states, tag, CRC and length of each
+/// sub-chunk. `None` for one too short to pay for a model.
+fn superblock_shape(bases: u64) -> Option<(u8, usize)> {
+    let (order, model) = match bases {
+        ..MIN_COMPRESSED => return None,
+        MIN_COMPRESSED..262_144 => (4, 450),
+        _ => (5, 1_400),
+    };
+    Some((order, model + 16 + 40 * bases.div_ceil(SUB_BASES) as usize))
+}
+
+/// The superblocks of `bases` contiguous 2-bit bases, or `None` when a sample or the encoded
+/// bytes save less than `1/16` against raw frames.
+pub(crate) fn compress_packed(packed: &[u8], bases: u64) -> Result<Option<Vec<u8>>, IndexError> {
+    let Some((order, overhead)) = superblock_shape(bases) else {
+        return Ok(None);
+    };
+    match MarkovModel::train_packed(packed, bases as usize, order, overhead) {
+        Some((model, _)) => encode_superblocks(packed, bases, &model),
+        None => Ok(None),
     }
 }
 
@@ -401,19 +403,17 @@ pub(crate) fn encode_superblocks(
     Ok(Some(out))
 }
 
-/// Fast-samples up to 1 Mbp from raw 4 KiB frames at `frames_at` and trains a `MarkovModel`;
-/// returns `None` without reading the full file when the entry cannot pass the `1/16` gate.
+/// Fast-samples up to 1 Mbp from raw 4 KiB frames at `frames_at`, trains a `MarkovModel` and
+/// estimates the bytes of all superblocks with it; returns `None` without reading the full file
+/// when the entry cannot pass the `1/16` gate.
 pub(crate) fn train_raw_frames(
     source: &dyn ReadAt,
     frames_at: u64,
     bases: u64,
-) -> Result<Option<MarkovModel>, IndexError> {
-    if bases < 16_384 {
+) -> Result<Option<(MarkovModel, u64)>, IndexError> {
+    let Some((order, overhead)) = superblock_shape(bases) else {
         return Ok(None);
-    }
-    let order = if bases >= 262_144 { 5 } else { 4 };
-    let chunks = bases.div_ceil(SUB_BASES) as usize;
-    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 40 * chunks;
+    };
     if bases <= TRAIN_SAMPLE as u64 {
         let packed = unpack_raw_frames(source, frames_at, bases)?;
         return Ok(MarkovModel::train_packed(
@@ -453,10 +453,8 @@ pub(crate) fn train_raw_frames(
         );
     }
     let sampled = (sample_blocks * block_bases) as u64;
-    Ok(
-        MarkovModel::from_counts(&counts, sampled, bases, order, overhead, BLOCK_SAVING)
-            .map(|(model, _)| model),
-    )
+    let trained = MarkovModel::from_counts(&counts, sampled, bases, order, overhead, BLOCK_SAVING);
+    Ok(trained.map(|(model, bytes)| (model, bytes.ceil() as u64)))
 }
 
 /// Reads and CRC-checks raw 4 KiB frames at `frames_at` into contiguous 2-bit packed bytes.
@@ -564,6 +562,9 @@ pub(crate) const BLOCK_RAW: u8 = 0;
 const BLOCK_ZSTD: u8 = 1;
 /// The zstd level of stored blocks, as for name blocks.
 const BLOCK_LEVEL: i32 = 1;
+/// The zstd level of directories, edit slices and names in clusters: read often and written once,
+/// they take the densest level, which decodes as fast as the others.
+const META_LEVEL: i32 = 19;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
 /// Delta tiles must save at least 1/20 (5.0%) so balanced-GC tiles stay zero-decode raw 2-bit.
@@ -772,13 +773,14 @@ impl MarkovModel {
     }
 
     /// Trains an order `order` (`3..=5`) model directly from 2-bit packed bytes of `bases` bases,
-    /// sampling evenly spaced 8 KiB windows totaling 1 Mbp for longer inputs.
+    /// sampling evenly spaced 8 KiB windows totaling 1 Mbp for longer inputs, and estimates the
+    /// bytes of all of them.
     pub(crate) fn train_packed(
         packed: &[u8],
         bases: usize,
         order: u8,
         overhead: usize,
-    ) -> Option<Self> {
+    ) -> Option<(Self, u64)> {
         debug_assert!((3..=5).contains(&order));
         let mask = (1usize << (2 * usize::from(order))) - 1;
         let mut counts = vec![[0u32; 4]; mask + 1];
@@ -803,7 +805,7 @@ impl MarkovModel {
             overhead,
             BLOCK_SAVING,
         )
-        .map(|(model, _)| model)
+        .map(|(model, bytes)| (model, bytes.ceil() as u64))
     }
 
     /// Smooths empirical context counts with hierarchical backoff, quantizes to `M = 256`, and
@@ -1845,7 +1847,9 @@ fn pack_codes_into(codes: &[u8], out: &mut Vec<u8>) {
 /// frame, a tag byte, then the CRC-32 of both. Raw blocks keep their bytes at offset 0.
 pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
     let start = out.len();
-    let compressed = zstd_compress(bytes, BLOCK_LEVEL)?;
+    // The densest level takes memory in step with its input, for each encoding thread.
+    let level = if bytes.len() > 1 << 20 { 9 } else { META_LEVEL };
+    let compressed = zstd_compress(bytes, level)?;
     if compressed.len() + bytes.len() / BLOCK_SAVING < bytes.len() {
         out.extend_from_slice(&compressed);
         out.push(BLOCK_ZSTD);
@@ -1936,7 +1940,7 @@ pub struct PackedSequence {
     pub(super) cache: Option<(std::sync::Weak<Blocks>, u64, u32)>,
     /// Decoded superblock cache shared with clusters on local storage: `(cache, shard_uid, entry)`.
     pub(super) decoded: Option<(Arc<DecodedCache>, u64, u32)>,
-    windows: BTreeMap<u64, Arc<[u8]>>,
+    windows: BTreeMap<u64, TileBytes>,
     pub(super) network: Option<(Arc<dyn ReadAt>, u64)>,
     pub(super) verified: Option<(Arc<[AtomicU16]>, u64)>,
     /// CLI search on CephFS: window hints reach the kernel as read-ahead advice.
@@ -2046,22 +2050,15 @@ impl MixedSample {
 
 /// An entry stored in a cluster: the open cluster, the entry there, and the bases that `batch`
 /// read ahead, by their first base in entry coordinates.
+#[derive(Clone)]
 struct ClusterMember {
     cluster: Arc<ClusterSequence>,
     local: usize,
     spans: BTreeMap<u64, Arc<[u8]>>,
-    order: OnceLock<Box<[u32]>>,
-}
-
-impl Clone for ClusterMember {
-    fn clone(&self) -> Self {
-        Self {
-            cluster: self.cluster.clone(),
-            local: self.local,
-            spans: self.spans.clone(),
-            order: OnceLock::new(),
-        }
-    }
+    order: Box<[u32]>,
+    /// Keeps the directory page of the entry decoded while the entry is open, also when the
+    /// decoded cache has no room for it.
+    _page: Arc<DirPage>,
 }
 
 impl ClusterMember {
@@ -2145,7 +2142,7 @@ impl PackedSequence {
         cluster: Arc<ClusterSequence>,
         local: usize,
     ) -> Result<Self, IndexError> {
-        let table = cluster.table(local)?.clone();
+        let (table, order, page) = cluster.open_entry(local)?;
         Ok(Self {
             source: cluster.source().clone(),
             table,
@@ -2162,7 +2159,8 @@ impl PackedSequence {
                 cluster,
                 local,
                 spans: BTreeMap::new(),
-                order: OnceLock::new(),
+                order,
+                _page: page,
             }),
             mixed: None,
             lits: OnceLock::new(),
@@ -2176,12 +2174,7 @@ impl PackedSequence {
 
     /// Input contig index of each stored contig when reordered; empty in input order.
     pub(crate) fn contig_order(&self) -> &[u32] {
-        match &self.cluster {
-            Some(member) if member.cluster.has_order(member.local) => member
-                .order
-                .get_or_init(|| member.cluster.contig_order(member.local).into_boxed_slice()),
-            _ => &[],
-        }
+        self.cluster.as_ref().map_or(&[], |member| &member.order)
     }
 
     /// Contigs of the entry.
@@ -2602,7 +2595,7 @@ impl PackedSequence {
     fn read_blocks(
         &self,
         ranges: impl Iterator<Item = Range<u64>>,
-    ) -> Result<BTreeMap<u64, Arc<[u8]>>, IndexError> {
+    ) -> Result<BTreeMap<u64, TileBytes>, IndexError> {
         let mut blocks = BTreeMap::new();
         let mut missing: Vec<Range<u64>> = Vec::new();
         for range in ranges {
@@ -2631,7 +2624,7 @@ impl PackedSequence {
             for (index, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
                 let at = range.start + index as u64 * BLOCK_BYTES;
                 self.verify_stored(at, block)?;
-                let data = Arc::<[u8]>::from(block);
+                let data = TileBytes::from(block);
                 if let Some((cache, key)) = self.cached(at) {
                     cache.bases.insert(key, data.clone());
                 }
@@ -2776,9 +2769,9 @@ impl PackedSequence {
         let mut buf = vec![0u8; len];
         self.source.read_exact_at(stored.start, &mut buf).ok()?;
         self.verify_stored(stored.start, &buf).ok()?;
-        let blocks: Vec<Arc<[u8]>> = buf
+        let blocks: Vec<TileBytes> = buf
             .chunks(BLOCK_BYTES as usize)
-            .map(Arc::<[u8]>::from)
+            .map(TileBytes::from)
             .collect();
         Some(visit(offset, PackedSpan::Cached(blocks)))
     }
@@ -2827,7 +2820,7 @@ impl PackedSequence {
                 && count <= 4
                 && self.source.read_cost_at(0, self.source.size()) == ReadCost::Local;
             if count <= 4 {
-                let mut held: [Option<Arc<[u8]>>; 4] = Default::default();
+                let mut held: [Option<TileBytes>; 4] = Default::default();
                 let mut stack = [[0u8; SUB_PACKED]; 4];
                 let mut stack_lens = [0usize; 4];
                 for i in 0..count {
@@ -2840,7 +2833,7 @@ impl PackedSequence {
                         if let Some((decoded, shard, entry)) = &self.decoded
                             && (decoded.touch_super(*shard, *entry, sb) || decoded.is_cold_empty())
                         {
-                            let data: Arc<[u8]> = Arc::from(&stack[i][..used]);
+                            let data: TileBytes = TileBytes::from(&stack[i][..used]);
                             self.keep_super(sb, &data);
                         }
                     } else {
@@ -2895,7 +2888,7 @@ impl PackedSequence {
         };
         let mut visit = Some(visit);
         if count <= VIEW_FRAMES {
-            let mut held: [Option<Arc<[u8]>>; VIEW_FRAMES] = Default::default();
+            let mut held: [Option<TileBytes>; VIEW_FRAMES] = Default::default();
             for (slot, at) in held.iter_mut().zip(frames.clone()) {
                 *slot = resident(at);
             }
@@ -2940,7 +2933,7 @@ impl PackedSequence {
                 for (i, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
                     let frame = first_frame + i;
                     if decoded.touch_super(*shard, *entry, frame) {
-                        decoded.put_super(*shard, *entry, frame, Arc::from(block));
+                        decoded.put_super(*shard, *entry, frame, TileBytes::from(block));
                     }
                 }
             }
@@ -3137,7 +3130,7 @@ impl PackedSequence {
         &self,
         contig: usize,
         tile: usize,
-    ) -> Option<(u64, u64, usize, Arc<[u8]>)> {
+    ) -> Option<(u64, u64, usize, TileBytes)> {
         let pack = match (&self.cluster, &self.mixed) {
             (Some(member), _) => member.cluster.clone(),
             (None, Some(mixed)) => {
@@ -3412,7 +3405,7 @@ impl PackedSequence {
         (self.frame_bases() - first).min(SUB_BASES) as usize
     }
 
-    fn cached_super(&self, sb: usize) -> Option<Arc<[u8]>> {
+    fn cached_super(&self, sb: usize) -> Option<TileBytes> {
         let key_off = (sb as u64) | SUPER_KEY;
         if let Some(data) = self.windows.get(&key_off) {
             return Some(data.clone());
@@ -3428,7 +3421,7 @@ impl PackedSequence {
         None
     }
 
-    fn keep_super(&self, sb: usize, data: &Arc<[u8]>) {
+    fn keep_super(&self, sb: usize, data: &TileBytes) {
         let key_off = (sb as u64) | SUPER_KEY;
         if let Some((cache, key)) = self.cached(key_off) {
             cache.bases.insert(key, data.clone());
@@ -3448,10 +3441,10 @@ impl PackedSequence {
         })
     }
 
-    fn decode_super_one(&self, sb: usize) -> Result<Arc<[u8]>, IndexError> {
+    fn decode_super_one(&self, sb: usize) -> Result<TileBytes, IndexError> {
         let mut buf = [0u8; SUB_PACKED];
         let used = self.decode_super_into(sb, &mut buf)?;
-        let data: Arc<[u8]> = Arc::from(&buf[..used]);
+        let data: TileBytes = TileBytes::from(&buf[..used]);
         self.keep_super(sb, &data);
         Ok(data)
     }
@@ -3459,7 +3452,7 @@ impl PackedSequence {
     fn read_super_blocks(
         &self,
         sbs: impl Iterator<Item = usize>,
-    ) -> Result<BTreeMap<u64, Arc<[u8]>>, IndexError> {
+    ) -> Result<BTreeMap<u64, TileBytes>, IndexError> {
         let index = self.load_super()?;
         let bases_at = self.bases_at();
         let mut found = BTreeMap::new();
@@ -3482,7 +3475,7 @@ impl PackedSequence {
         let buffers = self.read_ranges(ranges.into_iter(), false)?;
         for (sb, bytes) in missing.into_iter().zip(buffers) {
             let decoded = decode_tile_model(&bytes, self.super_bases(sb), Some(&index.model))?;
-            let data: Arc<[u8]> = Arc::from(decoded.as_ref());
+            let data: TileBytes = TileBytes::from(decoded.as_ref());
             self.keep_super(sb, &data);
             found.insert((sb as u64) | SUPER_KEY, data);
         }
@@ -3769,7 +3762,7 @@ impl PackedSequence {
 type BlockKey = (u64, u32, u64);
 
 pub(super) struct Blocks {
-    bases: foyer::Cache<BlockKey, Arc<[u8]>>,
+    bases: foyer::Cache<BlockKey, TileBytes>,
     names: foyer::Cache<BlockKey, Arc<[Vec<u8>]>>,
     name_shards: usize,
 }
@@ -3781,7 +3774,7 @@ impl Blocks {
 
     pub(super) fn keep(&self, key: (u64, u32, u64), data: &[u8]) {
         if verify_blocks(data).is_ok() {
-            self.bases.insert(key, Arc::from(data));
+            self.bases.insert(key, TileBytes::from(data));
         }
     }
 
@@ -3792,7 +3785,7 @@ impl Blocks {
             bases: foyer::CacheBuilder::new(bytes - names)
                 .with_shards(if bytes - names >= 1 << 20 { 16 } else { 1 })
                 .with_eviction_config(foyer::SieveConfig {})
-                .with_weighter(|_: &BlockKey, data: &Arc<[u8]>| data.len() + 64)
+                .with_weighter(|_: &BlockKey, data: &TileBytes| data.len() + 64)
                 .build(),
             names: foyer::CacheBuilder::new(names)
                 .with_shards(name_shards)
@@ -3852,7 +3845,7 @@ fn lend_frames<'a, T>(
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum PackedSpan<'a> {
     Mapped(&'a [u8]),
-    Cached(Vec<Arc<[u8]>>),
+    Cached(Vec<TileBytes>),
 }
 
 impl PackedSpan<'_> {
@@ -3906,7 +3899,7 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
             let data = &buffers[slot][start..start + block.len as usize];
             verify_blocks(data)?;
             if let Some((cache, key)) = block.packed.cached(block.key.2) {
-                cache.bases.insert(key, Arc::from(data));
+                cache.bases.insert(key, TileBytes::from(data));
             }
         }
     }
@@ -3915,7 +3908,7 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
 
 /// Bases packed four per byte (other bytes as A) into blocks of a packed sequence, each with its
 /// CRC-32, so a cluster entry lends its windows to the same 2-bit comparisons.
-pub(crate) fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
+pub(crate) fn packed_blocks(bases: &[u8]) -> Vec<TileBytes> {
     let mut packed = Vec::with_capacity(bases.len().div_ceil(4));
     let mut at = 0;
     #[cfg(target_arch = "x86_64")]
@@ -3954,62 +3947,6 @@ impl NameBlocks {
     pub(crate) fn stored_base_bytes(&self, frame_bases: u64) -> u64 {
         self.base_bytes.unwrap_or_else(|| frame_bytes(frame_bases))
     }
-}
-
-/// Borrow a mapped range or read it once, reusing any prefix already read from the source.
-fn with_bytes<T>(
-    source: &dyn ReadAt,
-    range: Range<u64>,
-    prefix: &[u8],
-    mut visit: impl FnMut(&[u8]) -> Result<T, IndexError>,
-) -> Result<T, IndexError> {
-    let length = range.end - range.start;
-    if use_mmap(source) {
-        let mut mapped = None;
-        if source.with_mapped(range.start, length, &mut |bytes| {
-            mapped = Some(visit(bytes))
-        }) && let Some(result) = mapped
-        {
-            return result;
-        }
-    }
-    let damaged = || IndexError::format("packed sequence bytes");
-    let length = usize::try_from(length).map_err(|_| damaged())?;
-    if length <= 4 * BLOCK_BYTES as usize {
-        let mut page = [0u8; 4 * BLOCK_BYTES as usize];
-        let bytes = &mut page[..length];
-        bytes[..prefix.len()].copy_from_slice(prefix);
-        source.read_exact_at(
-            range.start + prefix.len() as u64,
-            &mut bytes[prefix.len()..],
-        )?;
-        return visit(bytes);
-    }
-    IO_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            if scratch.len() < length {
-                let extra = length - scratch.len();
-                scratch.try_reserve_exact(extra).map_err(|_| damaged())?;
-                scratch.resize(length, 0);
-            }
-            let bytes = &mut scratch[..length];
-            bytes[..prefix.len()].copy_from_slice(prefix);
-            source.read_exact_at(
-                range.start + prefix.len() as u64,
-                &mut bytes[prefix.len()..],
-            )?;
-            return visit(bytes);
-        }
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(length).map_err(|_| damaged())?;
-        buffer.resize(length, 0);
-        buffer[..prefix.len()].copy_from_slice(prefix);
-        source.read_exact_at(
-            range.start + prefix.len() as u64,
-            &mut buffer[prefix.len()..],
-        )?;
-        visit(&buffer)
-    })
 }
 
 pub(super) fn table_from_bytes(
@@ -4155,7 +4092,7 @@ fn unpack_stored(
         && let Some((decoded, shard, entry)) = &packed.decoded
     {
         let first_frame = ((stored.start - bases_at) / BLOCK_BYTES) as usize;
-        let mut held: [Option<Arc<[u8]>>; VIEW_FRAMES] = Default::default();
+        let mut held: [Option<TileBytes>; VIEW_FRAMES] = Default::default();
         let mut all = true;
         for (i, slot) in held[..count].iter_mut().enumerate() {
             if let Some(block) = decoded.get_super(*shard, *entry, first_frame + i) {
@@ -4190,7 +4127,7 @@ fn unpack_stored(
             for (i, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
                 let frame = first_frame + i;
                 if decoded.touch_super(*shard, *entry, frame) {
-                    decoded.put_super(*shard, *entry, frame, Arc::from(block));
+                    decoded.put_super(*shard, *entry, frame, TileBytes::from(block));
                 }
             }
         }
@@ -4212,7 +4149,7 @@ fn verify_blocks(bytes: &[u8]) -> Result<(), IndexError> {
 
 /// Appends bases `range` as ASCII from the blocks of a packed sequence that start at base 0,
 /// each with its CRC-32.
-pub(crate) fn unpack_blocks(blocks: &[Arc<[u8]>], range: Range<u64>, out: &mut Vec<u8>) {
+pub(crate) fn unpack_blocks(blocks: &[TileBytes], range: Range<u64>, out: &mut Vec<u8>) {
     let frame = 4 * BLOCK_DATA;
     for at in range.start / frame..range.end.div_ceil(frame) {
         let Some(block) = blocks.get(at as usize) else {

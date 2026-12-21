@@ -261,7 +261,7 @@ fn shared_contigs_grouped() {
     ];
     assert_eq!(groups, expected);
     assert_eq!(routes.length(owner(2, 1)), 200);
-    assert_eq!((routes.contigs(0), routes.bases[3]), (4, 6_000));
+    assert_eq!(routes.contigs(0), 4);
     let counts = routes.counts;
     assert_eq!((counts.units, counts.contigs, counts.groups), (1, 13, 4));
     assert_eq!((counts.followers, counts.hot_keys, counts.deep), (4, 0, 0));
@@ -506,7 +506,6 @@ fn packs_capped() {
         bounds,
         starts: vec![0, 39_000, 39_050],
         lengths,
-        bases: vec![39_000_000, 150_000_000],
         counts: RouteCounts::default(),
     };
     let packs = pack_groups(&routes, PACK_CAPS);
@@ -560,7 +559,6 @@ fn packs_tiers_ordered() {
         bounds,
         starts: vec![0, 11],
         lengths,
-        bases: vec![31_500],
         counts: RouteCounts::default(),
     };
     let packs = pack_groups(&routes, PACK_CAPS);

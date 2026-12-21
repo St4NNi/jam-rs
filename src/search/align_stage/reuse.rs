@@ -6,7 +6,7 @@
 use super::{AlignStageConfig, AlignWork, PreparedQuery};
 use crate::align::{Interval, TileAnchors};
 use crate::decide::Fragment;
-use crate::index::ExactKey;
+use crate::index::{ExactKey, TileBytes};
 use hashbrown::HashTable;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
@@ -367,9 +367,14 @@ pub(crate) struct ExactReuse {
 /// keys that lead to it, so that forgetting the class removes them.
 struct Class {
     input: Arc<ContigInput>,
+    /// The cluster of the contig that led it, or `NO_CLUSTER`.
+    owner: u64,
     done: Option<Arc<Reused>>,
     copies: Vec<u64>,
 }
+
+/// The owner of classes whose leader lies in no cluster.
+pub(super) const NO_CLUSTER: u64 = u64::MAX;
 
 /// A copy key of a class, with the hash of the key, the input hash and the input of the class.
 struct Learned {
@@ -705,6 +710,53 @@ impl ExactReuse {
         self.has_regions.store(false, Ordering::Relaxed);
     }
 
+    /// Lets go of all that was kept for members of cluster `cluster` once a search has decided
+    /// the last of them: other clusters copy no reference of it, and get its share of the budget.
+    pub(crate) fn forget_cluster(&self, cluster: u64) {
+        let mut freed = 0;
+        for shard in self.classes.get().into_iter().flatten() {
+            write_lock(shard).retain(|_, list| {
+                list.retain(|class| {
+                    if class.owner != cluster {
+                        return true;
+                    }
+                    freed += class_bytes(&class.input);
+                    freed += class.done.as_ref().map_or(0, |done| done.bytes());
+                    false
+                });
+                !list.is_empty()
+            });
+        }
+        for shard in self.copies.get().into_iter().flatten() {
+            let mut copies = write_lock(shard);
+            let owned = copies.extract_if(|learned| learned.copy.key.cluster == cluster);
+            freed += owned.map(|learned| learned.copy.bytes()).sum::<usize>();
+        }
+        for shard in self.empties.get().into_iter().flatten() {
+            let mut empties = write_lock(shard);
+            freed += EMPTY_BYTES * empties.extract_if(|e| e.span.cluster == cluster).count();
+        }
+        let mut tiles = 0;
+        for shard in self.tiles.get().into_iter().flatten() {
+            let mut kept = write_lock(shard);
+            let owned = kept.extract_if(|entry| entry.cluster == cluster);
+            tiles += (owned.map(|entry| TILE_OVERHEAD + entry.anchors.bytes())).sum::<usize>();
+        }
+        self.tile_held.fetch_sub(tiles, Ordering::Relaxed);
+        let mut regions = 0;
+        for shard in self.regions.get().into_iter().flatten() {
+            write_lock(shard).retain(|key, list| {
+                let owned = key.cluster == cluster;
+                if owned {
+                    regions += list.iter().map(|entry| entry.bytes()).sum::<usize>();
+                }
+                !owned
+            });
+        }
+        self.region_held.fetch_sub(regions, Ordering::Relaxed);
+        self.free(freed + tiles + regions);
+    }
+
     /// Checks an already-cached `TileAnchors` index for `(cluster, tile)` without incrementing
     /// miss counters or decoding tile bytes.
     pub(super) fn prove_cached_tile(
@@ -751,7 +803,7 @@ impl ExactReuse {
         config: &AlignStageConfig,
         range: Range<usize>,
         reverse: bool,
-        load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        load: impl FnOnce() -> Option<(u64, u64, usize, TileBytes)>,
     ) -> TileProbe {
         if self.tile_held.load(Ordering::Relaxed) >= self.tile_budget {
             return TileProbe::Missed;
@@ -802,7 +854,7 @@ impl ExactReuse {
         config: &AlignStageConfig,
         len: u64,
         bump_single: bool,
-        load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, TileBytes)>,
     ) -> Option<usize> {
         if tiles.is_empty() {
             return None;
@@ -860,7 +912,7 @@ impl ExactReuse {
         query: &PreparedQuery,
         config: &AlignStageConfig,
         len: u64,
-        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, TileBytes)>,
     ) -> Option<usize> {
         if super::window::proofs_disabled()
             || tiles.is_empty()
@@ -1057,7 +1109,7 @@ impl ExactReuse {
         query: &PreparedQuery,
         config: &AlignStageConfig,
         width: u64,
-        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        mut load_tile: impl FnMut(usize) -> Option<(u64, u64, usize, TileBytes)>,
     ) -> Option<Arc<Reused>> {
         if super::window::proofs_disabled()
             || !self.has_regions.load(Ordering::Acquire)
@@ -1212,7 +1264,7 @@ impl ExactReuse {
         width: u64,
         query: &PreparedQuery,
         config: &AlignStageConfig,
-        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, TileBytes)>,
     ) -> bool {
         let a = u64::from(config.anchors.a);
         let stride = u64::from(config.anchors.stride);
@@ -1337,7 +1389,7 @@ impl ExactReuse {
         seam_k: usize,
         (width, stride, max_ref): (u64, u64, u64),
         query: &PreparedQuery,
-        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        load_tile: &mut impl FnMut(usize) -> Option<(u64, u64, usize, TileBytes)>,
     ) -> bool {
         let low = query.low.as_ref();
         let mask = stride - 1;
@@ -1454,7 +1506,7 @@ impl ExactReuse {
         config: &AlignStageConfig,
         range: Range<usize>,
         reverse: bool,
-        load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
+        load: impl FnOnce() -> Option<(u64, u64, usize, TileBytes)>,
     ) -> Option<usize> {
         let probe =
             match self.prove_cached_tile(cluster, tile, query, config, range.clone(), reverse) {
@@ -1511,9 +1563,15 @@ impl ExactReuse {
     }
 
     /// Claims the class of `input`: its result when done, the lead when new, else nothing.
+    #[cfg(test)]
     pub(super) fn claim(&self, input: ContigInput) -> Claim<'_> {
+        self.claim_in(NO_CLUSTER, input)
+    }
+
+    /// As `claim`, for a contig in cluster `owner`, with which a new class is forgotten.
+    pub(super) fn claim_in(&self, owner: u64, input: ContigInput) -> Claim<'_> {
         let key = hash_of(&input);
-        self.claim_owned(key, input).0
+        self.claim_owned(key, input, owner).0
     }
 
     /// The input hash and the input of the class that `copy` leads to, when known.
@@ -1575,7 +1633,7 @@ impl ExactReuse {
     /// when `copy` has not been learned yet.
     pub(super) fn claim_known(&self, copy: &CopyInput) -> Option<Claim<'_>> {
         let (key, input) = self.known(copy)?;
-        Some(self.claim_arc(key, input).0)
+        Some(self.claim_arc(key, input, copy.key.cluster).0)
     }
 
     /// Claims as `claim` does for a contig whose windows copy a cluster reference: by its key
@@ -1588,13 +1646,13 @@ impl ExactReuse {
         read: impl FnOnce() -> Option<ContigInput>,
     ) -> Claim<'_> {
         if let Some((key, input)) = self.known(&copy) {
-            return self.claim_arc(key, input).0;
+            return self.claim_arc(key, input, copy.key.cluster).0;
         }
         let Some(input) = input.or_else(read) else {
             return Claim::own();
         };
         let key = hash_of(&input);
-        let (claim, class) = self.claim_owned(key, input);
+        let (claim, class) = self.claim_owned(key, input, copy.key.cluster);
         if let Some(class) = class {
             self.learn(copy, key, &class);
         }
@@ -1604,7 +1662,7 @@ impl ExactReuse {
     /// Claims by `copy` alone, reading nothing: its class holds the contigs of an equal key,
     /// whose bases are equal, and never one claimed by its bases.
     pub(super) fn claim_key(&self, copy: CopyInput) -> Claim<'_> {
-        self.claim(ContigInput::keyed(copy))
+        self.claim_in(copy.key.cluster, ContigInput::keyed(copy))
     }
 
     /// Keeps that `copy` leads to the class of `input` with hash `key`, while that class lasts
@@ -1678,6 +1736,7 @@ impl ExactReuse {
         &self,
         key: u64,
         input: Arc<ContigInput>,
+        owner: u64,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         {
@@ -1697,12 +1756,17 @@ impl ExactReuse {
                 }
             }
         }
-        self.claim_miss(key, input)
+        self.claim_miss(key, input, owner)
     }
 
     /// Claims the class of `input` with hash `key`, avoiding `Arc` allocation on hits and running
     /// multi-KB base comparisons outside the shard lock.
-    fn claim_owned(&self, key: u64, input: ContigInput) -> (Claim<'_>, Option<Arc<ContigInput>>) {
+    fn claim_owned(
+        &self,
+        key: u64,
+        input: ContigInput,
+        owner: u64,
+    ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         let tiny = input.copied.is_some();
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
@@ -1742,7 +1806,7 @@ impl ExactReuse {
             }
             checked.push(cand);
         }
-        self.claim_insert(key, Arc::new(input), checked, extra)
+        self.claim_insert((key, owner), Arc::new(input), checked, extra)
     }
 
     /// Fallback when `claim_arc` misses the fast pointer check.
@@ -1750,6 +1814,7 @@ impl ExactReuse {
         &self,
         key: u64,
         input: Arc<ContigInput>,
+        owner: u64,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
@@ -1776,14 +1841,14 @@ impl ExactReuse {
             }
             checked.push(cand);
         }
-        self.claim_insert(key, input, checked, extra)
+        self.claim_insert((key, owner), input, checked, extra)
     }
 
     /// Miss path: acquires shard write lock, re-checks concurrent inserts outside the lock, then
     /// inserts a new `Lead` within budget.
     fn claim_insert(
         &self,
-        key: u64,
+        (key, owner): (u64, u64),
         input: Arc<ContigInput>,
         mut checked: Vec<Arc<ContigInput>>,
         mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)>,
@@ -1813,6 +1878,7 @@ impl ExactReuse {
                     let (kind, class) = if self.reserve(class_bytes(&input)) {
                         let class = Class {
                             input: input.clone(),
+                            owner,
                             done: None,
                             copies: Vec::new(),
                         };
@@ -2261,7 +2327,7 @@ mod tests {
         let config = AlignStageConfig::default();
         let query = PreparedQuery::new(&query_bases, false, &config).unwrap();
         let tile = vec![0u8; 256]; // 1,024 packed A bases
-        let packed: Arc<[u8]> = Arc::from(tile);
+        let packed = TileBytes::from(tile);
         let one_bytes = TILE_OVERHEAD
             + TileAnchors::build(&query.table, query.low.as_ref(), &packed, 1_024)
                 .unwrap()
@@ -2336,7 +2402,7 @@ mod tests {
         for (i, &b) in tile.iter().enumerate() {
             packed[i / 4] |= base_code(b).unwrap_or(0) << (2 * (i % 4));
         }
-        let packed: Arc<[u8]> = Arc::from(packed);
+        let packed = TileBytes::from(packed);
         let reuse = ExactReuse::new(1 << 20);
         let loads = AtomicUsize::new(0);
         for touch in 1..TILE_HOT_THRESHOLD {
@@ -2471,7 +2537,7 @@ mod tests {
     #[test]
     fn certified_tiles_exact() {
         use crate::test_support::{random_bases, rng};
-        let pack = |bases: &[u8]| -> Arc<[u8]> {
+        let pack = |bases: &[u8]| -> TileBytes {
             let mut out = vec![0u8; bases.len().div_ceil(4)];
             for (idx, &b) in bases.iter().enumerate() {
                 let code = match b {
@@ -2482,7 +2548,7 @@ mod tests {
                 };
                 out[idx / 4] |= code << (2 * (idx % 4));
             }
-            Arc::from(out)
+            TileBytes::from(out)
         };
         let mut random = rng(0xce27_711e);
         let query_bases = random_bases(&mut random, 400);
@@ -2496,7 +2562,7 @@ mod tests {
         let mut loads = 0usize;
         let proved = reuse.prove_certified_tiles(7, 0..3, &query, &config, 600, |t| {
             loads += 1;
-            Some((7, (t * 256) as u64, 256, Arc::clone(&tiles[t])))
+            Some((7, (t * 256) as u64, 256, tiles[t].clone()))
         });
         assert_eq!(proved, Some(0));
         assert_eq!(loads, 3);
@@ -2514,7 +2580,7 @@ mod tests {
         s1[..8].copy_from_slice(&query_bases[47..55]);
         let seam_tiles = [pack(&s0), pack(&s1)];
         let rej = reuse.prove_certified_tiles(8, 0..2, &query, &config, 400, |t| {
-            Some((8, (t * 256) as u64, 256, Arc::clone(&seam_tiles[t])))
+            Some((8, (t * 256) as u64, 256, seam_tiles[t].clone()))
         });
         assert_eq!(rej, None);
     }

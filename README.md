@@ -205,7 +205,7 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `--locator-page-bits B` sets the locator page size to 2^B bytes. The range is 6 to 16 and the default is 14. Resharding preserves both page sizes and requires matching values across inputs.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
-- `--order ORDER`: `similarity` (default) puts similar entries next to each other and stores each cluster of them in the `.jamseq` as deltas to one representative; runs of small clusters and singletons (entries up to 256 kb, or single-contig entries up to 4 Mb, such as plasmids) share one pack of up to 1,024 entries and 32 Mbp, while multi-contig samples route shared contigs into shared slot packs (up to 4,096 slots and 32 Mbp per pack) while keeping unshared contigs in their own frames; `input` keeps the input order and packs every entry on its own.
+- `--order ORDER`: `similarity` (default) puts similar entries next to each other and stores each cluster of them in the `.jamseq` as deltas to one representative; runs of small clusters and singletons (entries up to 256 kb, or single-contig entries up to 4 Mb, such as plasmids) share one pack of up to 1,024 entries and 32 Mbp, while multi-contig samples route shared contigs into shared slot packs (up to 8,192 slots and 16 Mbp per pack) while keeping unshared contigs in their own frames; `input` keeps the input order and packs every entry on its own.
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).
 
 ### jam index partition

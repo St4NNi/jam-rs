@@ -8,7 +8,7 @@ use super::buckets::{
     NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
 };
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
-use super::locator_sets::{SetCounter, SetTable, admits, count_budget};
+use super::locator_sets::{COUNT_BUDGET, LARGE_POSTING, LONE_BUDGET, SetCounter, SetTable, admits};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -396,7 +396,7 @@ impl SeedSpill {
         locators: bool,
         (remap, maps): (Option<&[u32]>, Option<&ContigMaps>),
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
-        let budget = cache_budget(crate::cli::memory::free_room());
+        let cache = cache_budget(crate::cli::memory::free_room());
         self.write_cached(
             path,
             forced_bucket_bits,
@@ -404,7 +404,7 @@ impl SeedSpill {
             entries,
             locators,
             (remap, maps),
-            budget,
+            (cache, (COUNT_BUDGET, LONE_BUDGET)),
         )
     }
 
@@ -417,7 +417,7 @@ impl SeedSpill {
         entries: u64,
         locators: bool,
         (remap, maps): (Option<&[u32]>, Option<&ContigMaps>),
-        spill_budget: usize,
+        (spill_budget, count_budgets): (usize, (usize, usize)),
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
         let positions = (self.positions).then_some(Positions {
             bin_bits: u32::from(parameters.bin_bits),
@@ -439,7 +439,7 @@ impl SeedSpill {
             (tiers, self.splits),
             (entries, locators),
             (remap, positions),
-            count_budget(),
+            count_budgets,
             cache.as_ref(),
         )?;
         let widths = self.widths;
@@ -812,6 +812,7 @@ impl SeenEntry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SeenState {
     First,
     Promote,
@@ -854,20 +855,20 @@ impl SeenSet {
         SeenState::First
     }
 
-    /// Marks `key` as promoted and reports whether it had one uncounted prior occurrence.
-    fn record_promoted(&mut self, key: (u64, u64)) -> bool {
+    /// Marks `key` as promoted; [`SeenState::Promote`] when it had one uncounted occurrence.
+    fn record_promoted(&mut self, key: (u64, u64)) -> SeenState {
         if let Some(entry) = self.table.find_mut(key.0, |entry| entry.matches(key)) {
             if !entry.promoted() {
                 entry.mark_promoted();
-                return true;
+                return SeenState::Promote;
             }
-            return false;
+            return SeenState::Promoted;
         }
         if self.fits_one() {
             self.table
                 .insert_unique(key.0, SeenEntry::new(key, true), |entry| entry.primary());
         }
-        false
+        SeenState::First
     }
 }
 
@@ -992,6 +993,8 @@ struct ShardHit {
     start: usize,
     len: u32,
     add: u32,
+    /// Whether an earlier round promoted the posting already.
+    known: bool,
 }
 
 /// Results of counting one spill partition, merged sequentially in unit order per round.
@@ -1026,14 +1029,14 @@ struct Counted {
     entry_locations: Vec<u64>,
 }
 
-/// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
-/// seed counts per tier, globally deduplicated seed location counts per entry, and, when the
-/// shard has `locators`, the postings of the seeds that are not simple within `budget` bytes.
+/// Counts distinct multi-entry color sets, exact seeds per tier and seed locations per entry over
+/// the partitions of both tiers, and, when the shard has `locators`, the postings of seeds that
+/// are not simple within `budget` bytes, the single-use ones within `lone_budget`.
 fn count_color_sets(
     ([main_paths, overflow_paths], [main_split, overflow_split]): ([&[PathBuf]; 2], [KeySplit; 2]),
     (entries, locators): (u64, bool),
     (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
-    budget: usize,
+    (budget, lone_budget): (usize, usize),
     cache: Option<&SpillCache>,
 ) -> Result<Counted, IndexError> {
     let counter = ColorCounter::new();
@@ -1041,8 +1044,7 @@ fn count_color_sets(
         (usize::MAX, usize::MAX)
     } else {
         let seen_cap = (budget / 2).min(192 << 20);
-        let total_cap = (budget - seen_cap).min(512 << 20);
-        (seen_cap, total_cap)
+        (seen_cap, budget - seen_cap)
     };
     let shard_budget = if seen_budget == usize::MAX {
         usize::MAX
@@ -1052,7 +1054,7 @@ fn count_color_sets(
     let mut seen: Vec<SeenSet> = (0..SEEN_SHARDS)
         .map(|_| SeenSet::new(shard_budget))
         .collect();
-    let mut total = SetCounter::new(total_budget);
+    let mut total = SetCounter::new(total_budget).with_lone(lone_budget);
     let tiers = [
         (0, main_paths, main_split),
         (1, overflow_paths, overflow_split),
@@ -1139,17 +1141,14 @@ fn count_color_sets(
                                     order,
                                     start,
                                     len,
-                                    add: count + u32::from(prior),
+                                    add: count + u32::from(prior == SeenState::Promote),
+                                    known: prior == SeenState::Promoted,
                                 });
                             }
                             UnitPosting::Once { key, start, end } => match shard.record_once(key) {
                                 SeenState::First => {}
                                 state => {
-                                    let add = if matches!(state, SeenState::Promote) {
-                                        2
-                                    } else {
-                                        1
-                                    };
+                                    let add = 1 + u32::from(state == SeenState::Promote);
                                     fill_posting(&out.records[start..end], &mut scratch);
                                     let bytes = encode_scratch(&mut scratch);
                                     let at = arena.len();
@@ -1160,6 +1159,7 @@ fn count_color_sets(
                                         start: at | (1 << (usize::BITS - 1)),
                                         len: bytes.len() as u32,
                                         add,
+                                        known: state == SeenState::Promoted,
                                     });
                                 }
                             },
@@ -1195,7 +1195,7 @@ fn count_color_sets(
                     } else {
                         &outputs[hit.unit as usize].arena[hit.start..hit.start + hit.len as usize]
                     };
-                    total.add(bytes, hit.add);
+                    total.add_known(bytes, hit.add, hit.known);
                 }
                 for list in &mut shard_lists {
                     list.clear();
@@ -1291,9 +1291,10 @@ fn count_unit(
                     }
                 }
             } else {
-                let single_ok = scratch.posting.lengths.len() >= 8
-                    && scratch.posting.values.len() >= 24
-                    && admits(1, encode_scratch(&mut scratch.posting));
+                // A number takes at most five bytes, so shorter lists need no encoding.
+                let numbers = scratch.posting.lengths.len() + scratch.posting.values.len();
+                let single_ok =
+                    numbers >= LARGE_POSTING / 5 && admits(1, encode_scratch(&mut scratch.posting));
                 let event = if single_ok {
                     let start = arena.len();
                     arena.extend_from_slice(&scratch.posting.bytes);
@@ -1802,7 +1803,7 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
             let counted = pool.build().unwrap().install(|| {
                 let parts = ((tiers, spill.splits), (3, true), (None, None));
-                count_color_sets(parts.0, parts.1, parts.2, budget, None).unwrap()
+                count_color_sets(parts.0, parts.1, parts.2, (budget, usize::MAX), None).unwrap()
             });
             counted.postings.postings().map(<[u8]>::to_vec).collect()
         };
@@ -1819,7 +1820,8 @@ mod tests {
         }
     }
 
-    /// Cached and uncached Pass-1 -> Pass-2 spill writes produce byte-for-byte identical files.
+    /// Cached and uncached Pass-1 -> Pass-2 spill writes produce byte-for-byte identical files, on
+    /// any number of threads: only the budget of the posting counters decides what a file holds.
     #[test]
     fn cache_matches_disk() {
         let directory = tempfile::tempdir().unwrap();
@@ -1829,13 +1831,24 @@ mod tests {
             overflow: 49,
         };
         let mut batches = Vec::new();
+        // Lists of bins that many seeds of all entries repeat, so the counters keep postings.
+        let lists: Vec<[u32; 5]> = (0..400).map(|_| random.random()).collect();
+        let repeated: Vec<u64> = (0..3_000).map(|_| random.random::<u64>() >> 19).collect();
         for entry in 0..4u32 {
             let mut records = Vec::new();
+            for (at, &key) in repeated.iter().enumerate() {
+                records.extend(lists[at % lists.len()].map(|bin| (key, bin >> (12 + entry))));
+            }
             for _ in 0..2_500 {
                 let ov = random.random_range(0..5) == 0;
                 let bits = if ov { widths.overflow } else { widths.main };
                 let key = (u64::from(ov) << 63) | (random.random::<u64>() >> (64 - bits));
                 records.push((key, random.random_range(0..500)));
+            }
+            // Lists that one seed holds and that are long enough for the table on their own.
+            for at in 0..200u64 {
+                let key = 0x155_5555_0000 | at << 4;
+                records.extend((0..16).map(|_| (key, random.random_range(0..1 << 20))));
             }
             batches.push((entry, records));
         }
@@ -1847,20 +1860,35 @@ mod tests {
             page_bits: 12,
             ..Parameters::default()
         };
-        let build = |name: &str, budget: usize| -> Vec<u8> {
-            let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
-            for (entry, records) in &batches {
-                let mut copy = records.clone();
-                spill.push_entry(*entry, &mut copy).unwrap();
-            }
-            let path = directory.path().join(name);
-            let (_, written) = spill
-                .write_cached(&path, None, &parameters, 4, true, (None, None), budget)
-                .unwrap();
-            written.append_manifest(b"{}").unwrap();
-            std::fs::read(&path).unwrap()
-        };
-        assert_eq!(build("disk", 0), build("cached", usize::MAX));
+        let build =
+            |name: &str, cache: usize, counters: (usize, usize), threads: usize| -> Vec<u8> {
+                let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
+                for (entry, records) in &batches {
+                    let mut copy = records.clone();
+                    spill.push_entry(*entry, &mut copy).unwrap();
+                }
+                let path = directory.path().join(name);
+                let budgets = (cache, counters);
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+                let (_, written) = (pool.build().unwrap())
+                    .install(|| {
+                        spill.write_cached(&path, None, &parameters, 4, true, (None, None), budgets)
+                    })
+                    .unwrap();
+                written.append_manifest(b"{}").unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                bytes
+            };
+        let open = (COUNT_BUDGET, LONE_BUDGET);
+        let full = build("disk", 0, open, 1);
+        assert!(build("cached", usize::MAX, open, 4) == full);
+        for tight in [(24 << 10, 0), (24 << 10, 4 << 10), (COUNT_BUDGET, 4 << 10)] {
+            let small = build("small", 0, tight, 1);
+            assert!(small != full, "{tight:?} keep every posting");
+            assert!(build("small4", usize::MAX, tight, 4) == small);
+            assert!(build("small7", 0, tight, 7) == small);
+        }
     }
 
     /// A spill of positions turns them into bins in the stored contig order of each entry's map,
@@ -2168,7 +2196,7 @@ mod tests {
             (tiers, spill.splits),
             (24, true),
             (None, None),
-            usize::MAX,
+            (usize::MAX, usize::MAX),
             None,
         )
         .unwrap();

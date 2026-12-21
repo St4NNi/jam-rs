@@ -1274,7 +1274,8 @@ fn markov_rans_exact() {
         assert_eq!(used, raw_model.len());
         assert_eq!(parsed, model);
         let packed_full = pack_codes(&sample);
-        let from_packed = MarkovModel::train_packed(&packed_full, sample.len(), order, 0).unwrap();
+        let (from_packed, _) =
+            MarkovModel::train_packed(&packed_full, sample.len(), order, 0).unwrap();
         assert_eq!(from_packed, model);
         for &len in &lengths {
             let mut enc = Vec::new();
@@ -1466,7 +1467,7 @@ fn gc_codes(seed: u64, len: usize, gc_pct: usize) -> Vec<u8> {
 fn fast_sampled_training() {
     let big = bacterial_codes(0x5a39, 2_400_000);
     let packed = pack_codes(&big);
-    let m_packed = MarkovModel::train_packed(&packed, big.len(), 5, 2_000).unwrap();
+    let (m_packed, _) = MarkovModel::train_packed(&packed, big.len(), 5, 2_000).unwrap();
     let m_codes = MarkovModel::train_codes([big.as_slice()], 5, 2_000).unwrap();
     let probe = &big[1_000_000..1_032_768];
     let (mut e1, mut e2) = (Vec::new(), Vec::new());
@@ -1562,7 +1563,7 @@ fn finish_raw_roundtrip() {
     let mut out = Vec::new();
     packed.read(0, 0..seq.len() as u64, &mut out).unwrap();
     assert_eq!(out, seq);
-    let model = train_raw_frames(&bytes, names.frames_at, seq.len() as u64)
+    let (model, estimate) = train_raw_frames(&bytes, names.frames_at, seq.len() as u64)
         .unwrap()
         .unwrap();
     let unpacked = unpack_raw_frames(&bytes, names.frames_at, seq.len() as u64).unwrap();
@@ -1570,6 +1571,8 @@ fn finish_raw_roundtrip() {
         .unwrap()
         .unwrap();
     assert!(comp.len() < frame_bytes(seq.len() as u64) as usize);
+    let off = estimate.abs_diff(comp.len() as u64);
+    assert!(off * 50 < comp.len() as u64, "{estimate} {}", comp.len());
 }
 
 /// Cold 1-touch compressed 8 kb sub-chunks decode onto the stack without growing `DecodedCache`,
@@ -1739,6 +1742,8 @@ fn packed_certified_tiles() {
         .unwrap(),
     );
     let p_exact = PackedSequence::from_cluster(cluster.clone(), 1).unwrap();
+    // The directory page alone is decoded, and certificates decode nothing more.
+    let page = cache.usage();
     let (cid, tiles, count) = p_exact.certified_tiles(0, &(500..9_000)).unwrap();
     assert_eq!(cid, cluster.id());
     assert_eq!(&tiles[..count], &[0, 1, 2]);
@@ -1746,7 +1751,7 @@ fn packed_certified_tiles() {
     assert!(p_exact.certified_tiles(0, &(0..16_001)).is_none());
     let p_edit = PackedSequence::from_cluster(cluster.clone(), 2).unwrap();
     assert!(p_edit.certified_tiles(0, &(4_500..5_500)).is_none());
-    assert_eq!(cache.usage(), 0);
+    assert_eq!(cache.usage(), page);
     // Mixed slot-pack sample: sample-owned N run at 5_000..5_005 rejects overlapping query,
     // while clean prefix 100..3_000 certifies without decoding any SliceIndex.
     let slots = [&exact[..]];
@@ -1776,4 +1781,57 @@ fn packed_certified_tiles() {
     assert_eq!(pid, pack.id());
     assert_eq!(&ptiles[..pcnt], &[0]);
     assert!(seq.certified_tiles(0, &(4_500..5_500)).is_none());
+}
+
+/// Every way to a standalone sequence passes one size gate: the writer, the superblocks of a
+/// mixed sample and the sampled training of a raw piece agree at each GC content and length, and
+/// the estimate that slot packs are held against is close to the bytes stored.
+#[test]
+fn superblock_gates_agree() {
+    let mut draws = rng(0x6a7e);
+    let mut outcomes = [0usize; 2];
+    for gc in [10, 20, 24, 26, 28, 30, 32, 50, 68, 70, 72, 74, 76, 80, 90] {
+        for length in [15_000usize, 16_384, 17_000, 40_000, 262_144, 400_000] {
+            let bases: Vec<u8> = (0..length)
+                .map(|_| {
+                    let strong = draws.random_range(0..100) < gc;
+                    let pair = if strong { b"CG" } else { b"AT" };
+                    pair[draws.random_range(0..2)]
+                })
+                .collect();
+            let write = |raw: bool| {
+                let mut writer = PackedWriter::new();
+                writer.add_contig(b"c", &bases).unwrap();
+                let file = if raw {
+                    writer.finish_raw()
+                } else {
+                    writer.finish()
+                };
+                file.unwrap().parts().concat()
+            };
+            let (stored, raw) = (write(false), write(true));
+            let codes: Vec<u8> = bases.iter().map(|&base| base_code(base).unwrap()).collect();
+            let direct = compress_packed(&pack_codes(&codes), length as u64).unwrap();
+            let (_, names) = read_table_header(&stored).unwrap();
+            assert_eq!(
+                names.base_bytes,
+                direct.as_ref().map(|blocks| blocks.len() as u64),
+                "{gc}% of {length}"
+            );
+            let frames_at = read_table_header(&raw).unwrap().1.frames_at;
+            let trained = train_raw_frames(&raw, frames_at, length as u64).unwrap();
+            // Only the bytes that rANS really takes decide a model that a sample let pass.
+            assert!(trained.is_some() || direct.is_none(), "{gc}% of {length}");
+            if let (Some((_, estimate)), Some(direct)) = (&trained, &direct) {
+                let off = estimate.abs_diff(direct.len() as u64);
+                assert!(
+                    off * 12 < direct.len() as u64,
+                    "{estimate} {}",
+                    direct.len()
+                );
+            }
+            outcomes[usize::from(direct.is_some())] += 1;
+        }
+    }
+    assert!(outcomes[0] >= 15 && outcomes[1] >= 15, "{outcomes:?}");
 }

@@ -11,6 +11,7 @@ mod color_table;
 mod contig_table;
 mod copy;
 mod delta;
+mod edit_slice;
 mod index_file;
 mod locator_sets;
 mod manifest;
@@ -20,8 +21,10 @@ mod pages;
 mod partition;
 mod placement;
 mod plan;
+mod read_waves;
 mod reshard;
 mod router;
+mod scratch;
 mod seed_file;
 mod seed_writer;
 mod sequence_file;
@@ -40,7 +43,7 @@ pub use buckets::{LocatorBucket, SketchBucket};
 pub use build::{BuildOptions, EntryInput, build_shard, index_file_path};
 pub use contig_table::ContigTable;
 pub use copy::{CopySummary, copy_index};
-pub(crate) use delta::ExactKey;
+pub(crate) use delta::{ExactKey, TileBytes};
 pub use index_file::{IndexFile, ShardRecord};
 pub use manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FileRecord, Manifest, Parameters, SequenceRecord,

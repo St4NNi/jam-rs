@@ -69,6 +69,10 @@ pub struct SearchConfig {
     /// Whether raising a limit in stage 3 flushes the shared contig-table cache. Disabled when
     /// concurrent server requests share the cache so one raise does not evict active searches.
     pub pause_tables_on_raise: bool,
+    /// Whether the decoded blocks of a cluster leave the shared cache with its last candidate, as
+    /// for a search that no other follows. Else they stay for the next search until others need
+    /// the room.
+    pub release_clusters: bool,
     /// The settings of stage 3.
     pub align: AlignStageConfig,
 }
@@ -104,6 +108,7 @@ impl Default for SearchConfig {
             threads: 0,
             skip_entry: None,
             pause_tables_on_raise: true,
+            release_clusters: false,
             align: AlignStageConfig::default(),
         }
     }
@@ -1277,6 +1282,8 @@ impl<'a> Searcher<'a> {
                 reuse.is_some(),
             );
         }
+        let kept = (config.release_clusters, reuse.as_ref());
+        let turns = ClusterTurns::new(&self.shard, &sketch.candidates, kept);
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
         let network = self.shard.is_network() && !remote;
@@ -1454,14 +1461,18 @@ impl<'a> Searcher<'a> {
                             ),
                         };
                         let backlog = backlog + (candidates.len() - end);
-                        self.finish_entry(
+                        let decided = self.finish_entry(
                             possible,
                             hits,
                             (backlog, parallel),
                             slice_locate,
                             request,
                             worker,
-                        )
+                        )?;
+                        if decided {
+                            turns.done(possible.entry);
+                        }
+                        Ok(())
                     };
                     let prefetch = |taken| {
                         if offset + taken == hint_at && (offset == 0 || taken > 0) {
@@ -1501,7 +1512,7 @@ impl<'a> Searcher<'a> {
                     stolen_resource_incomplete |= queue.run(finish, prefetch, warmup, &mut summary);
                     let waiting = std::mem::take(&mut *lock(&deferred));
                     if !waiting.is_empty() {
-                        self.align_deferred(waiting, request, &mut summary);
+                        self.align_deferred(waiting, request, &turns, &mut summary);
                     }
                     offset = end;
                 }
@@ -1551,6 +1562,7 @@ impl<'a> Searcher<'a> {
         &self,
         deferred: Vec<(LocatedEntry, PackedSequence)>,
         request: &Request<'_>,
+        turns: &ClusterTurns<'_>,
         summary: &mut SearchSummary,
     ) {
         let (Some(lazy), Some(reuse), Completion::Complete) =
@@ -1573,6 +1585,7 @@ impl<'a> Searcher<'a> {
                 let entry = located.entry;
                 let waited = (lazy, reuse, parallel);
                 let result = self.align_waited(located, packed, request, waited, &mut worker);
+                turns.done(entry);
                 if let Err(Halt { stage, .. }) = &result {
                     let unfinished = EntryEvent::Unfinished {
                         entry,
@@ -1878,7 +1891,8 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Takes one candidate entry through the stages after stage 1 and reports its events.
+    /// Takes one candidate entry through the stages after stage 1 and reports its events. False
+    /// when the entry waits for another worker and is aligned after the batch.
     fn finish_entry(
         &self,
         possible: &PossibleEntry,
@@ -1887,7 +1901,7 @@ impl<'a> Searcher<'a> {
         locate: &LocateRequest<'_>,
         request: &Request<'_>,
         worker: &mut Worker,
-    ) -> Result<(), Halt> {
+    ) -> Result<bool, Halt> {
         let entry = possible.entry;
         let outcome = locate_hits(
             &self.shard,
@@ -1909,7 +1923,7 @@ impl<'a> Searcher<'a> {
                     stage: SearchStage::Locate,
                     reason,
                 };
-                return request.emit(dropped, SearchStage::Locate, None);
+                return (request.emit(dropped, SearchStage::Locate, None)).map(|()| true);
             }
         };
         // Opened by stage 2 with the contig table, which is read and decoded once per entry.
@@ -1927,7 +1941,7 @@ impl<'a> Searcher<'a> {
                 error: error.into(),
             })?;
             let event = EntryEvent::Located(located, contigs);
-            return request.emit(event, SearchStage::Locate, None);
+            return (request.emit(event, SearchStage::Locate, None)).map(|()| true);
         };
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         request.emit(event, SearchStage::Locate, None)?;
@@ -1939,7 +1953,7 @@ impl<'a> Searcher<'a> {
             worker.resource_incomplete |= resource_incomplete;
             worker.raised.extend(raised);
             worker.limited.extend(limited);
-            return Ok(());
+            return Ok(true);
         }
         request.control.check().map_err(|stopped| Halt {
             stage: SearchStage::Align,
@@ -1987,17 +2001,15 @@ impl<'a> Searcher<'a> {
             if let Some(deferred) = request.deferred {
                 lock(deferred).push((located, packed));
             }
-            return Ok(());
+            return Ok(false);
         };
         worker.align.entries += 1;
         match last {
-            Ok((last, _)) => request.emit(last, SearchStage::Align, Some(packed)),
+            Ok((last, _)) => request.emit(last, SearchStage::Align, Some(packed))?,
             // Aligned again alone, once the other entries are done.
-            Err(passed) => {
-                lock(request.passed).push((located, passed));
-                Ok(())
-            }
+            Err(passed) => lock(request.passed).push((located, passed)),
         }
+        Ok(true)
     }
 
     /// Stage 3 for one located entry with its packed sequence: aligns and decides, and
@@ -2762,6 +2774,48 @@ impl PendingEvent {
     }
 }
 
+/// The candidates that each cluster still has, so that a search which keeps nothing for others
+/// drops what it decoded of a cluster with the last of them.
+struct ClusterTurns<'a> {
+    shard: &'a Shard,
+    left: crate::FastMap<u32, AtomicUsize>,
+    /// The results that the search keeps for other members of the same cluster.
+    reuse: Option<&'a ExactReuse>,
+}
+
+impl<'a> ClusterTurns<'a> {
+    /// Counts the `candidates` of each cluster when `release` is set, else none.
+    fn new(
+        shard: &'a Shard,
+        candidates: &[PossibleEntry],
+        (release, reuse): (bool, Option<&'a ExactReuse>),
+    ) -> Self {
+        let mut left = crate::FastMap::<u32, AtomicUsize>::default();
+        for candidate in candidates.iter().filter(|_| release) {
+            if let Some(cluster) = shard.cluster_of(candidate.entry) {
+                *left.entry(cluster).or_default().get_mut() += 1;
+            }
+        }
+        Self { shard, left, reuse }
+    }
+
+    /// Counts `entry` as decided.
+    fn done(&self, entry: u32) {
+        if self.left.is_empty() {
+            return;
+        }
+        if let Some(cluster) = self.shard.cluster_of(entry)
+            && let Some(left) = self.left.get(&cluster)
+            && left.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            let released = self.shard.release_cluster(cluster);
+            if let (Some(id), Some(reuse)) = (released, self.reuse) {
+                reuse.forget_cluster(id);
+            }
+        }
+    }
+}
+
 /// Sorts candidates in storage order with cluster representatives (`local == 0`) first. When
 /// multi-threaded `ExactReuse` is active, interleaves clusters in bounded locality batches so
 /// sibling threads work on distinct clusters instead of colliding on `Busy`.
@@ -2798,8 +2852,11 @@ fn order_candidates(shard: &Shard, candidates: &mut [PossibleEntry], threads: us
     }
 }
 
+/// Most clusters whose entries are searched side by side.
+const CLUSTERS_ASIDE: usize = 12;
+
 /// Round-robin interleaves clustered candidates in balanced batches of up to `threads`
-/// (clamped to 2..=12) adjacent clusters to bound simultaneously open packs and decoded blocks.
+/// (clamped to 2..=`CLUSTERS_ASIDE`) adjacent clusters to bound simultaneously open packs and decoded blocks.
 fn interleave_run(
     run: &mut [PossibleEntry],
     cluster_of: impl Fn(u32) -> Option<u32>,
@@ -2819,7 +2876,7 @@ fn interleave_run(
     if groups.len() <= 1 {
         return;
     }
-    let max_width = threads.clamp(2, 12);
+    let max_width = threads.clamp(2, CLUSTERS_ASIDE);
     let chunks = groups.len().div_ceil(max_width).max(1);
     let base_size = groups.len() / chunks;
     let extra = groups.len() % chunks;
