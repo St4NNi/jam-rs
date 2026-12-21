@@ -542,7 +542,7 @@ unsafe fn least_pass_avx2<T: Copy + Ord>(out: &mut [T], values: &[T], reach: usi
 /// High bit in `scan_min_u16` output marking a tied window index `at` (else unique `best`).
 pub(super) const TIE_MARK: u32 = 1 << 31;
 
-/// Scans `mins[..count]` against `orders` (`len == count + span - 1`) in one pass, appending
+/// Scans `mins[..count]` against `orders` (`len >= count + span - 1`) in one pass, appending
 /// unique minimum positions (`best`) or tied window indices (`at | TIE_MARK`) into `out`.
 pub(super) fn scan_min_u16(
     orders: &[u16],
@@ -553,9 +553,15 @@ pub(super) fn scan_min_u16(
     use_avx2: Avx2Flag,
 ) {
     out.clear();
+    assert!(
+        span > 0 && orders.len() >= mins.len() + span - 1,
+        "each of the {} windows of {span} needs all its orders",
+        mins.len()
+    );
     #[cfg(target_arch = "x86_64")]
     if use_avx2.0 {
-        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`.
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, and the assertion above keeps
+        // every window `at..at + span` with `at < mins.len()` within `orders`.
         unsafe { scan_min_avx2(orders, mins, span, low_order, out) };
         return;
     }
@@ -1469,6 +1475,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A window past the orders is refused before any vector load reads there.
+    #[test]
+    #[should_panic(expected = "needs all its orders")]
+    fn short_orders_refused() {
+        scan_min_u16(&[1; 40], &[1; 34], 8, u16::MAX, &mut Vec::new(), has_avx2());
     }
 
     #[test]
