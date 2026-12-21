@@ -1833,3 +1833,68 @@ fn grouped_hints_same() {
         assert!(counts.passed_bases < counts.offered_bases, "{counts:?}");
     }
 }
+
+/// A gene that 14 clusters of drafts hold in several copies: a search that releases each cluster
+/// with its last candidate gives the events of one that keeps them all, and leaves no decoded
+/// block behind, for a query that reuses results and one too short to.
+#[test]
+fn clusters_released_exact() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xfa70);
+    let query = random_bases(&mut random, 2_600);
+    let mut entries = Vec::new();
+    for _ in 0..14 {
+        // Past the size of entries that share one pack, each family gets a cluster of its own.
+        let mut contigs: Vec<Vec<u8>> = (0..3).map(|_| random_bases(&mut random, 87_000)).collect();
+        for (at, contig) in contigs.iter_mut().enumerate() {
+            let mut copy = diverged(&mut random, &query, 0.985);
+            if at == 1 {
+                copy = reverse_complement(&copy);
+            }
+            contig.splice(40_000..40_000, copy);
+        }
+        for member in 0..4 {
+            let mut own: Vec<Vec<u8>> = (contigs.iter())
+                .map(|contig| match member {
+                    0 => contig.clone(),
+                    _ => diverged(&mut random, contig, 0.9995),
+                })
+                .collect();
+            own.rotate_left(member % 3);
+            entries.push(own);
+        }
+    }
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 4);
+    options.parameters.order = crate::index::order::EntryOrder::Similarity;
+    let output = directory.path().join("shard.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    // Tables of its own keep the blocks of other tests out of the shared cache.
+    let own = ShardOptions {
+        tables: Some(Arc::new(ContigTables::new(64 << 20))),
+        ..ShardOptions::default()
+    };
+    let shard = Shard::open_with(&Location::File(output), &own).unwrap();
+    assert!(shard.manifest().clusters.len() >= 14);
+    for length in [2_600, 900] {
+        let run = |release: bool, threads: usize| {
+            let config = SearchConfig {
+                release_clusters: release,
+                threads,
+                ..config(SearchStage::Align)
+            };
+            let searcher = Searcher::new(&shard).unwrap().with_reuse(true);
+            let (summary, events) = search_with(&searcher, &query[..length], false, &config, false);
+            assert!(matches!(summary.completion, Completion::Complete));
+            assert_eq!(summary.align.confirmed_entries, 56);
+            let events: Vec<String> = events.values().map(|event| format!("{event:?}")).collect();
+            (events, shard.decoded_usage())
+        };
+        let (released, left) = run(true, 4);
+        assert_eq!(left, 0, "query of {length}");
+        let (kept, held) = run(false, 4);
+        assert!(held > 0);
+        assert!(released == kept, "query of {length}");
+        assert!(run(true, 1).0 == kept);
+    }
+}

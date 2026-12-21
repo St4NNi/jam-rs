@@ -1,26 +1,28 @@
 //! Split-tile reference-delta sequences of one cluster or slot pack: a shared reference, edit
-//! slices per tile and member group in a sparse directory, and short literals.
+//! slices per tile and member group, pooled literals, and a directory in lazy member pages.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
+use super::edit_slice::{Edit, SliceIndex, SlicePiece, Values, add_zigzag, encode_slice, zigzag};
 use super::packed::{
     BLOCK_RAW, CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block,
-    decode_tile_models, encode_block, encode_tile_bank, pack_codes, packed_blocks,
-    raw_tile_payload, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
+    decode_tile_models, encode_block, encode_tile_bank, packed_blocks, raw_tile_payload,
+    unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
+use super::scratch::{use_mmap, with_bytes};
 use crate::FastMap;
 use crate::seeds::Seeder;
 #[cfg(test)]
 use crate::seeds::{Kmer, SeedScratch, base_code};
 use crate::storage::{ReadAt, ReadCost, lock};
 use hashbrown::hash_map::Entry;
-use integer_encoding::VarInt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -34,36 +36,28 @@ const INDEX_BASES: u64 = 4_096;
 const HEADER_BYTES: u64 = 32;
 /// Contig names packed per independently checked trailing chunk in whole-entry clusters.
 const NAME_CHUNK: usize = 64;
-/// Leading byte inside the decoded metadata block distinguishing whole-entry clusters from slot packs.
+/// Leading byte of the directory block: whole entries with contig tables, or slots of a pack.
 const HEAD_CONTIGS: u8 = 0;
 const HEAD_SLOTS: u8 = 1;
-/// Non-representative slots stored per lazy `SlotPage` block in a slot pack.
+/// Members of a directory page at most, in whole groups: a page of whole entries holds their
+/// contig tables, so it covers one group, and a slot takes only a few bytes of its page.
+const ENTRY_PAGE: usize = 48;
 const SLOT_PAGE: usize = 256;
+/// Kept blocks from which a cluster forgets those that the shared cache dropped.
+const KEPT_BLOCKS: usize = 1_024;
+/// Stored bytes of all directory pages up to which a cluster opens with them in one read.
+const HELD_PAGES: usize = 16 << 10;
 /// Per-row 2-bit slice-free certificate flags inside `TileIndex::certs`.
 const CERT_EXACT: u8 = 1;
 const CERT_CONT: u8 = 2;
 
-#[cfg(test)]
-thread_local! {
-    static SKIP_MMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
-    static IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Whether `source` may serve bytes via `with_mapped` instead of `pread` scratch buffers.
-fn use_mmap(source: &dyn ReadAt) -> bool {
-    #[cfg(test)]
-    let allow = !SKIP_MMAP.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let allow = true;
-    allow && source.read_cost() == ReadCost::Local
-}
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
-const MIN_PIECE: u64 = 48;
+const MIN_PIECE: u64 = 32;
 /// Higher piece floor for slot packs where directory, tile-index and slice records outweigh short copies.
 const MIN_SLOT_PIECE: u64 = 80;
+/// Member bases at most that a bridge between two anchors replaces: a longer stretch of its own
+/// ends the segment, so that it can join the shared reference.
+const MAX_REPLACED: u64 = 255;
 /// Maximum estimated follower byte cost as a percent of 2-bit raw size before pruning from a pack.
 const PRUNE_PCT: u64 = 85;
 /// Most member or representative bases between two anchors that one segment bridges.
@@ -75,13 +69,6 @@ const X_DROP: i64 = 30;
 const MISMATCH: i64 = 3;
 /// Upper bound of a decoded directory or slice; stored blocks above it are damaged.
 const BLOCK_LIMIT: usize = 1 << 30;
-/// Piece flags: the member reads the reference on the reverse strand; the piece starts at its
-/// contig start; it ends at its contig end.
-const REVERSE: u8 = 1;
-const LEFT_EDGE: u8 = 2;
-const RIGHT_EDGE: u8 = 4;
-/// All piece flags this version knows; a stored piece with another bit is damage.
-const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
@@ -107,11 +94,42 @@ const PIECE_BYTES: u64 = 16;
 const FANOUT_BYTES: u64 = 32;
 /// Most contiguous reference tiles lent at once in a zero-copy borrowed view.
 const LEND_TILES: usize = 4;
+/// Shared packed codes of a decoded tile or block. They lie behind a pointer of their own, so a
+/// weak handle to an evicted tile keeps the two counts of the `Arc` and not the bases.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TileBytes(Arc<TileCodes>);
+
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct TileCodes(Box<[u8]>);
+
+impl<T: Into<Box<[u8]>>> From<T> for TileBytes {
+    fn from(codes: T) -> Self {
+        Self(Arc::new(TileCodes(codes.into())))
+    }
+}
+
+impl std::ops::Deref for TileBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.0
+    }
+}
+
 /// Temporary per-entry decoded literal tiles `(cluster_id, tile_index)` populated by network batch
 /// prefetch so one-shot CephFS reads avoid serial RPCs without polluting `DecodedCache::tiles`.
-pub(crate) type LitTiles = FastMap<(u64, usize), Arc<[u8]>>;
+pub(crate) type LitTiles = FastMap<(u64, usize), TileBytes>;
 /// Maximum RAM spent stashing unmapped literal codes across Pass A to skip Pass B disk rereads.
 pub(crate) const STASH_CAP: usize = 64 << 20;
+/// Bases that the shared reference grows to at most: an encode holds both strands at a byte per
+/// base, so past this the new bases of members stay literal.
+const REFERENCE_CAP: u64 = 1 << 30;
+/// Bases of the largest entry that a cluster takes, so its representative fits any reference.
+pub(crate) const MAX_ENTRY: u64 = REFERENCE_CAP;
+/// Decoded bytes kept while a fresh cluster is read back to verify it.
+const VERIFY_BYTES: usize = 64 << 20;
+/// Codes hashed at a time, so digests of the same bases match however they were read.
+const DIGEST_STEP: usize = 1 << 20;
 
 /// Settings of the split-tile layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +143,11 @@ pub(crate) struct DeltaOptions {
     /// Unmapped member stretches this long or longer join the shared reference, so later
     /// members copy them; shorter ones stay literal.
     pub min_novel: u32,
+    /// Literal stretches shorter than this lie in the edit slice of the piece next to them, so a
+    /// window over one reads no literal tile.
+    pub max_inline: u32,
+    /// Bases that the shared reference grows to at most.
+    pub max_reference: u64,
     /// Maps long unmapped member stretches onto copies of repeated seeds where that stores
     /// fewer bytes. Whole-entry clusters keep it off; packs of small entries turn it on.
     pub repeat_rescue: bool,
@@ -134,9 +157,11 @@ impl Default for DeltaOptions {
     fn default() -> Self {
         Self {
             tile_bases: 32_768,
-            group: 24,
+            group: 48,
             slice_cap: 24 << 10,
             min_novel: 256,
+            max_inline: 256,
+            max_reference: REFERENCE_CAP,
             repeat_rescue: false,
         }
     }
@@ -329,9 +354,9 @@ pub(crate) struct EncodedCluster {
 /// Stored bytes and pieces of one cluster file.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ClusterStats {
-    /// Header and directory block.
+    /// Header, directory block and the pages held with them.
     pub directory_bytes: u64,
-    /// Trailing name-chunk blocks (whole-entry clusters) or slot-page blocks (slot packs).
+    /// Directory pages read on demand, and the name chunks of whole entries.
     pub aux_bytes: u64,
     pub rep_bytes: u64,
     pub slice_bytes: u64,
@@ -339,8 +364,9 @@ pub(crate) struct ClusterStats {
     /// Mapped member pieces, and those that copy the reference without edits.
     pub pieces: u64,
     pub exact_pieces: u64,
-    /// Member bases stored as literal tiles.
+    /// Member bases stored as literal tiles, and those stored in edit slices.
     pub literal_bases: u64,
+    pub inline_bases: u64,
     /// Member bases added to the shared reference after the representative.
     pub novel_bases: u64,
     /// Reference tiles, and the nonempty slices that the directory lists.
@@ -358,6 +384,7 @@ impl std::ops::AddAssign for ClusterStats {
         self.pieces += other.pieces;
         self.exact_pieces += other.exact_pieces;
         self.literal_bases += other.literal_bases;
+        self.inline_bases += other.inline_bases;
         self.novel_bases += other.novel_bases;
         self.tiles += other.tiles;
         self.slices += other.slices;
@@ -366,7 +393,7 @@ impl std::ops::AddAssign for ClusterStats {
 
 /// Encodes a cluster: the representative `rep` (entry 0) opens the shared reference, and each of
 /// `members` (entry 1 on) is stored as edit pieces against it. Member stretches that map nowhere
-/// join the reference for later members. Every piece is rebuilt and compared before it is kept.
+/// join the reference for later members. The finished file is read back and compared with them.
 pub(crate) fn encode_cluster<M: Members + ?Sized>(
     rep: EntryContigs<'_>,
     members: &M,
@@ -465,8 +492,9 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
     )
 }
 
-/// Encodes the entries of either form into one file: the header, the directory block, then the
-/// reference tiles each followed by its nonempty slices, then the literal tiles of each entry.
+/// Encodes the entries of either form into one file: the header, the directory block and its
+/// pages, the reference tiles each followed by its slices, the literal tiles, then the names.
+/// Reads the file back before it gives it, and fails when an entry differs.
 #[allow(clippy::too_many_arguments)]
 fn encode<M: Members + ?Sized>(
     rep: RepInput<'_>,
@@ -480,23 +508,27 @@ fn encode<M: Members + ?Sized>(
 ) -> Result<Option<(EncodedCluster, Vec<usize>)>, IndexError> {
     options.validate()?;
     let cut = delta_cut(seeder, form);
+    let limits = (options.repeat_rescue, options.max_reference);
     let (mut rep_shape, mut reference) = match rep {
         RepInput::Ascii(contigs) => {
             let (shape, _) = form.describe(contigs)?;
-            let reference = Reference::new_with_cut(contigs, seeder, cut, options.repeat_rescue)?;
-            (shape, reference)
+            (
+                shape,
+                Reference::new_with_cut(contigs, seeder, cut, limits)?,
+            )
         }
         RepInput::Raw(raw) => {
             let (meta, chunks) = pack_raw_meta(&raw.table, &raw.names)?;
-            let reference = Reference::from_raw(raw, seeder, cut, options.repeat_rescue)?;
+            let reference = Reference::from_raw(raw, seeder, cut, limits)?;
             (Shape::Contigs(meta, chunks), reference)
         }
         RepInput::SlotCodes(codes) => {
-            let reference = Reference::from_codes(codes, seeder, cut, options.repeat_rescue)?;
+            let reference = Reference::from_codes(codes, seeder, cut, limits)?;
             (Shape::Slot(codes.len() as u64), reference)
         }
     };
     rep_shape.set_order(members.rep_order());
+    let mut checks = vec![Check::new(digest_codes(&reference.forward), &rep_shape)];
     let rep_bases = reference.length();
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
@@ -537,26 +569,26 @@ fn encode<M: Members + ?Sized>(
         for (at, (codes, seeds)) in prepared.into_iter().enumerate() {
             let member = at as u32 + 1;
             let len = codes.len() as u64;
-            let shape = Shape::Slot(len);
-            let table = ContigTable::new([len], Vec::new());
-            let pieces = if len >= least {
-                let start = reference.append(&codes, &seeds)?;
-                let mut pieces = exact_pieces(start, 0..len, tile, true, min_piece);
-                for piece in &mut pieces {
-                    piece.place(member, 0, 0, len);
-                }
-                pieces
-            } else {
-                Vec::new()
+            // A leader past the room of the reference maps nowhere, so the pack drops its slot.
+            let start = match len >= least {
+                true => reference.append(&codes, &seeds),
+                false => None,
             };
+            let mut pieces = start.map_or_else(Vec::new, |start| {
+                exact_pieces(start, 0..len, tile, true, min_piece)
+            });
+            for piece in &mut pieces {
+                piece.place(member, 0, 0);
+            }
             drafts.push(Draft {
                 member,
                 placement: Placement::default(),
-                shape,
-                table,
+                shape: Shape::Slot(len),
+                table: ContigTable::new([len], Vec::new()),
+                digest: digest_codes(&codes),
                 pieces,
                 pending: Vec::new(),
-                stashed: None,
+                stash: None,
             });
         }
         reference.orient();
@@ -646,12 +678,6 @@ fn encode<M: Members + ?Sized>(
             };
         }
     }
-    let release_stash = |draft: &mut Draft| {
-        if let Some(stashed) = draft.stashed.take() {
-            let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
-            stash_left.fetch_add(held, Ordering::Relaxed);
-        }
-    };
     let mut keep_flags = Vec::new();
     if form == Form::Slots && pack_share.is_some() {
         keep_flags.resize(drafts.len(), true);
@@ -673,11 +699,17 @@ fn encode<M: Members + ?Sized>(
             if mapped == 0 || cost * 100 > raw * PRUNE_PCT {
                 keep_flags[at] = false;
                 draft.pieces.clear();
-                release_stash(draft);
+                Stash::release(&mut draft.stash, stash_left);
             }
         }
     }
-    prune_lone(&mut drafts, &mut reference, rep_bases, tile, min_piece);
+    prune_lone(
+        &mut drafts,
+        &mut reference,
+        rep_bases,
+        (tile, min_piece),
+        stash_left,
+    );
     // Free mapping hash tables immediately before slice and tile encoding to cut peak build RAM.
     (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
     let _ = std::mem::take(&mut reference.seeds);
@@ -696,7 +728,7 @@ fn encode<M: Members + ?Sized>(
                 .map(|p| u64::from(p.record.length))
                 .sum();
             if !keep_flags[at] || mapped < 64 {
-                release_stash(&mut draft);
+                Stash::release(&mut draft.stash, stash_left);
                 continue;
             }
             let member = (next.len() + 1) as u32;
@@ -732,36 +764,27 @@ fn encode<M: Members + ?Sized>(
         let floor = (reference.length() + lit_bases).div_ceil(4) * 74 / 100 + piece_count * 6;
         if floor > cap {
             for draft in &mut drafts {
-                release_stash(draft);
+                Stash::release(&mut draft.stash, stash_left);
             }
             return Ok(None);
         }
         kept_slots = Some(orig);
     }
-    let slot_pack = form == Form::Slots;
-    let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
+    let origin = |at: usize| kept_slots.as_ref().map_or(at, |orig| orig[at]);
+    (drafts.par_iter_mut().enumerate())
+        .try_for_each(|(at, draft)| draft.inline_gaps(members, origin(at), options.max_inline))?;
+    let slices = slice_drafts(
+        &mut drafts,
+        &reference,
+        tile,
+        options,
+        (form == Form::Slots, stash_left),
+    )?;
     let collected = (drafts.par_iter_mut().enumerate())
         .map(|(at, draft)| {
-            let orig_at = kept_slots.as_ref().map_or(at, |orig| orig[at]);
-            if let Some(stashed) = &draft.stashed {
-                let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
-                stash_left.fetch_add(held, Ordering::Relaxed);
-                Ok(draft.take_stashed(tile))
-            } else if form == Form::Contigs
-                && let Some(res) =
-                    members.with_codes(orig_at, |raw| Ok(draft.take_raw_codes(&raw.codes, tile)))?
-            {
-                Ok(res)
-            } else {
-                members.with_member(orig_at, |contigs| {
-                    if raw_slots {
-                        let codes = contigs.first().map_or(&[][..], |&(_, b)| b);
-                        Ok(draft.take_raw_codes(codes, tile))
-                    } else {
-                        Ok(draft.take_codes(contigs, tile))
-                    }
-                })
-            }
+            let taken = draft.take_literals(members, origin(at), tile);
+            Stash::release(&mut draft.stash, stash_left);
+            taken
         })
         .collect::<Result<Vec<_>, _>>()?;
     let lit_total: usize = collected.iter().map(|(codes, _)| codes.len()).sum();
@@ -776,410 +799,377 @@ fn encode<M: Members + ?Sized>(
         stats.pieces += member_stats.pieces;
         stats.exact_pieces += member_stats.exact_pieces;
         stats.literal_bases += member_stats.literal_bases;
+        stats.inline_bases += member_stats.inline_bases;
     }
     let bank = train_pack_bank(&reference.forward, &pooled_lit, tile as usize);
-    let rep_blocks = (reference.forward.par_chunks(tile as usize))
-        .map(|codes| {
-            let mut block = Vec::new();
-            encode_tile_bank(codes, bank.as_ref(), DELTA_SAVING, &mut block).map(|()| block)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let lit_blocks = (pooled_lit.par_chunks(tile as usize))
-        .map(|codes| {
-            let mut block = Vec::new();
-            encode_tile_bank(codes, bank.as_ref(), DELTA_SAVING, &mut block).map(|()| block)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let encode_tiles = |codes: &[u8]| {
+        (codes.par_chunks(tile as usize))
+            .map(|codes| {
+                let mut block = Vec::new();
+                encode_tile_bank(codes, bank.as_ref(), DELTA_SAVING, &mut block).map(|()| block)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let rep_blocks = encode_tiles(&reference.forward)?;
+    let lit_blocks = encode_tiles(&pooled_lit)?;
     stats.tiles = rep_blocks.len() as u64;
     let used_model = rep_blocks.iter().chain(&lit_blocks).any(|b| uses_model(b));
-    let markov_model = match (used_model, &bank) {
+    let models = match (used_model, &bank) {
         (true, Some(bank)) => bank.to_bytes(),
         _ => Vec::new(),
     };
-    if form == Form::Slots {
-        let encoded = finish_slots(
-            tile,
-            options.group,
-            reference.length(),
-            rep_bases,
-            lit_total as u64,
-            &rep_blocks,
-            &slices,
-            &lit_blocks,
-            &markov_model,
-            &drafts,
-            stats,
-        )?;
-        let slots = kept_slots.unwrap_or_else(|| (0..count).collect());
-        return Ok(Some((encoded, slots)));
+    for (at, draft) in drafts.iter_mut().enumerate() {
+        draft.shape.set_order(members.member_order(origin(at)));
+        checks.push(Check::new(draft.digest, &draft.shape));
     }
-    let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
-    let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
-    let mut listed = Vec::with_capacity(slices.len());
-    let mut stored = slices.iter().peekable();
-    for (t, block) in rep_blocks.iter().enumerate() {
-        if block.len() >= 5 && block[block.len() - 5] == BLOCK_RAW {
-            raw_rep_bits[t / 8] |= 1 << (t & 7);
-        }
-        rep_tiles.push(block.len() as u32);
-        stats.rep_bytes += block.len() as u64;
-        while let Some(slice) = stored.next_if(|slice| slice.tile == t) {
-            stats.slice_bytes += slice.stored.len() as u64;
-            listed.push((t, slice.group, slice.stored.len() as u32));
-        }
-    }
-    let mut literal_tiles = Vec::with_capacity(lit_blocks.len());
-    for block in &lit_blocks {
-        literal_tiles.push(block.len() as u32);
-        stats.literal_bytes += block.len() as u64;
-    }
-    let groups = count.div_ceil(options.group as usize);
-    let (slice_counts, slice_groups, slice_bytes) = slice_lists(&listed, rep_tiles.len(), groups);
-    let mut shapes = Shapes::new(form);
-    let mut name_chunks = Vec::new();
-    let mut name_blocks = Vec::new();
-    let mut push_shape = |shape: Shape| -> Result<(), IndexError> {
-        let (shape, chunks) = shape.split_names();
-        for chunk in chunks {
-            name_chunks.push(chunk.len() as u32);
-            stats.aux_bytes += chunk.len() as u64;
-            name_blocks.push(chunk);
-        }
-        shapes.push(shape)
-    };
-    push_shape(rep_shape)?;
-    let mut row_counts = Vec::new();
-    let mut tile_steps = Vec::new();
-    let mut raw_certs = Vec::new();
-    let mut lit_counts = Vec::with_capacity(drafts.len());
-    let mut lit_lens = Vec::new();
-    let mut lit_pos = Vec::new();
-    let mut last_first = 0u32;
-    for (at, mut draft) in drafts.into_iter().enumerate() {
-        let entry_len = draft.table.bases();
-        draft.shape.set_order(members.member_order(at));
-        push_shape(draft.shape)?;
-        let mut cursor = 0usize;
-        for count in draft.placement.row_counts {
-            row_counts.push(count);
-            let row = &draft.placement.row_tiles[cursor..cursor + count as usize];
-            cursor += count as usize;
-            if let Some((&first, rest)) = row.split_first() {
-                tile_steps.push(zigzag(i64::from(first) - i64::from(last_first)) as u32);
-                last_first = first;
-                let mut prev = first;
-                for &t in rest {
-                    tile_steps.push(t - prev);
-                    prev = t;
-                }
-            }
-        }
-        raw_certs.extend_from_slice(&draft.placement.row_certs);
-        lit_counts.push(draft.placement.literals.len() as u32);
-        let mut prev_end = 0u64;
-        for (start, len) in draft.placement.literals {
-            lit_lens.push(len);
-            let pos = if start == 0 {
-                0
-            } else if start + len == entry_len {
-                1
-            } else {
-                2 + (start - prev_end)
-            };
-            lit_pos.push(pos);
-            prev_end = start + len;
-        }
-    }
-    let directory = Directory {
-        tile_bases: tile as u32,
-        group: options.group,
+    let blocks = StoredBlocks {
+        form,
+        tile,
+        group: options.group as usize,
         reference: reference.length(),
-        rep_tiles,
-        raw_rep_bits,
-        slice_counts,
-        slice_groups,
-        slice_bytes,
-        literal_tiles,
-        name_chunks,
-        markov_model,
-        shapes,
-        row_counts,
-        tile_steps,
-        row_certs: pack_row_certs(&raw_certs),
-        lit_counts,
-        lit_lens,
-        lit_pos,
+        rep_bases,
+        lit_total: lit_total as u64,
+        rep_tiles: &rep_blocks,
+        slices: &slices,
+        literals: &lit_blocks,
+        models: &models,
     };
-    let mut encoded = vec![HEAD_CONTIGS];
-    postcard::to_io(&directory, &mut encoded).map_err(layout_error)?;
-    let mut meta_block = Vec::new();
-    encode_block(&encoded, &mut meta_block)?;
-    let stored = meta_block.len() as u64;
-    let body_bytes =
-        (stats.rep_bytes + stats.slice_bytes + stats.literal_bytes + stats.aux_bytes) as usize;
-    let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + meta_block.len() + body_bytes);
-    bytes.extend_from_slice(&MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&stored.to_le_bytes());
-    bytes.extend_from_slice(&[0; 4]);
-    bytes.extend_from_slice(&meta_block);
-    stats.directory_bytes = bytes.len() as u64;
-    let mut slice_iter = slices.iter().peekable();
-    for (t, block) in rep_blocks.iter().enumerate() {
-        bytes.extend_from_slice(block);
-        while let Some(slice) = slice_iter.next_if(|slice| slice.tile == t) {
-            bytes.extend_from_slice(&slice.stored);
-        }
-    }
-    for block in &lit_blocks {
-        bytes.extend_from_slice(block);
-    }
-    for chunk in &name_blocks {
-        bytes.extend_from_slice(chunk);
-    }
-    Ok(Some((EncodedCluster { bytes, stats }, Vec::new())))
+    let encoded = blocks.finish(rep_shape, drafts, stats)?;
+    let encoded = verify_encoded(encoded, &checks)?;
+    let slots = match form {
+        Form::Slots => kept_slots.unwrap_or_else(|| (0..count).collect()),
+        Form::Contigs => Vec::new(),
+    };
+    Ok(Some((encoded, slots)))
 }
 
-/// Serializes a `Form::Slots` pack as a tiny `PackHeader` plus lazy 256-slot `SlotPage` blocks,
-/// followed by interleaved reference tiles/slices and pooled literal tiles in a single pass.
-#[allow(clippy::too_many_arguments)]
-fn finish_slots(
-    tile: u64,
-    group: u32,
-    reference: u64,
-    rep_bases: u64,
-    lit_total: u64,
-    rep_blocks: &[Vec<u8>],
-    slices: &[StoredSlice],
-    lit_blocks: &[Vec<u8>],
-    markov_model: &[u8],
-    drafts: &[Draft],
-    mut stats: ClusterStats,
-) -> Result<EncodedCluster, IndexError> {
-    let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
-    let mut rep_slice_bytes = vec![0u32; rep_blocks.len()];
-    let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
-    let mut slice_locs = Vec::with_capacity(slices.len());
-    let mut rel_at = 0u64;
-    let mut stored = slices.iter().peekable();
-    for (t, block) in rep_blocks.iter().enumerate() {
-        if block.len() >= 5 && block[block.len() - 5] == BLOCK_RAW {
-            raw_rep_bits[t / 8] |= 1 << (t & 7);
-        }
-        let b_len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
-        rep_tiles.push(b_len);
-        stats.rep_bytes += u64::from(b_len);
-        rel_at += u64::from(b_len);
-        let mut s_total = 0u32;
-        while let Some(slice) = stored.next_if(|slice| slice.tile == t) {
-            let s_len = u32::try_from(slice.stored.len()).map_err(|_| layout_wrong())?;
-            slice_locs.push((t as u32, slice.group as u32, rel_at, s_len));
-            stats.slice_bytes += u64::from(s_len);
-            s_total = s_total.checked_add(s_len).ok_or_else(layout_wrong)?;
-            rel_at += u64::from(s_len);
-        }
-        rep_slice_bytes[t] = s_total;
+/// Calls `visit` with the base codes of member `at`, read again from where the encode takes it.
+fn with_member_codes<M: Members + ?Sized, T>(
+    members: &M,
+    at: usize,
+    visit: impl FnOnce(&[u8]) -> Result<T, IndexError>,
+) -> Result<T, IndexError> {
+    let mut visit = Some(visit);
+    let mut once = |codes: &[u8]| visit.take().ok_or_else(layout_wrong)?(codes);
+    if let Some(done) = members.with_codes(at, |raw| once(&raw.codes))? {
+        return Ok(done);
     }
-    let mut literal_tiles = Vec::with_capacity(lit_blocks.len());
-    for block in lit_blocks {
-        let len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
-        literal_tiles.push(len);
-        stats.literal_bytes += u64::from(len);
+    let raw_slots = members.is_codes();
+    members.with_member(at, |contigs| match raw_slots {
+        true => once(contigs.first().map_or(&[][..], |&(_, codes)| codes)),
+        false => once(&codes_of(contigs)),
+    })
+}
+
+/// A digest of base codes, equal for the same codes whether whole or read in parts.
+fn digest_codes(codes: &[u8]) -> u64 {
+    let mut digest = foldhash::quality::FixedState::default().build_hasher();
+    for step in codes.chunks(DIGEST_STEP) {
+        digest.write(step);
     }
-    let pages = drafts.len().div_ceil(SLOT_PAGE);
-    let grp = group as usize;
-    let mut page_slices: Vec<Vec<(u32, u32, u64, u32)>> = vec![Vec::new(); pages];
-    for &(t, g, rel_off, s_len) in &slice_locs {
-        let g_first = g as usize * grp;
-        let g_end = (g_first + grp).min(drafts.len());
-        if g_first < g_end {
-            let p_lo = g_first / SLOT_PAGE;
-            let p_hi = (g_end - 1) / SLOT_PAGE;
-            for bucket in &mut page_slices[p_lo..=p_hi] {
-                bucket.push((t, g, rel_off, s_len));
-            }
-        }
+    digest.finish()
+}
+
+/// What an entry must read back as: digests of its base codes, and of its contig table, contig
+/// order and stored names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Check {
+    codes: u64,
+    shape: u64,
+}
+
+impl Check {
+    fn new(codes: u64, shape: &Shape) -> Self {
+        let shape = match shape {
+            Shape::Contigs(meta, names) => Self::digest_shape(
+                &meta.table,
+                &meta.input_order,
+                names.iter().map(Vec::as_slice),
+            ),
+            Shape::Slot(bases) => *bases,
+        };
+        Self { codes, shape }
     }
-    let mut page_pools = Vec::with_capacity(pages);
-    let mut pool_acc = 0u64;
-    for chunk in drafts.chunks(SLOT_PAGE) {
-        page_pools.push(pool_acc);
-        for draft in chunk {
-            for &(_, len) in &draft.placement.literals {
-                pool_acc += len;
-            }
-        }
+
+    fn digest_shape<'a>(table: &[u8], order: &[u32], names: impl Iterator<Item = &'a [u8]>) -> u64 {
+        let mut digest = foldhash::quality::FixedState::default().build_hasher();
+        digest.write(table);
+        order.iter().for_each(|&at| digest.write_u32(at));
+        names.for_each(|chunk| digest.write(chunk));
+        digest.finish()
     }
-    let page_blocks: Vec<Vec<u8>> = (0..pages)
-        .into_par_iter()
-        .map(|p| {
-            let first = p * SLOT_PAGE;
-            let end = (first + SLOT_PAGE).min(drafts.len());
-            let g_lo = first / grp;
-            let g_hi = (end - 1) / grp;
-            let lens_from = g_lo * grp;
-            let lens_to = ((g_hi + 1) * grp).min(drafts.len());
-            let lengths = (lens_from..lens_to)
-                .map(|i| drafts[i].table.bases())
-                .collect();
-            let mut row_counts = Vec::new();
-            let mut tile_steps = Vec::new();
-            let mut raw_certs = Vec::new();
-            let mut lit_counts = Vec::with_capacity(end - first);
-            let mut lit_lens = Vec::new();
-            let mut lit_pos = Vec::new();
-            let mut last_first = 0u32;
-            for draft in &drafts[first..end] {
-                let entry_len = draft.table.bases();
-                let mut cursor = 0usize;
-                for &rc in &draft.placement.row_counts {
-                    row_counts.push(rc);
-                    let row = &draft.placement.row_tiles[cursor..cursor + rc as usize];
-                    cursor += rc as usize;
-                    if let Some((&f, rest)) = row.split_first() {
-                        tile_steps.push(zigzag(i64::from(f) - i64::from(last_first)) as u32);
-                        last_first = f;
-                        let mut prev = f;
-                        for &t in rest {
-                            tile_steps.push(t - prev);
-                            prev = t;
-                        }
-                    }
-                }
-                raw_certs.extend_from_slice(&draft.placement.row_certs);
-                lit_counts.push(draft.placement.literals.len() as u32);
-                let mut prev_end = 0u64;
-                for &(start, len) in &draft.placement.literals {
-                    lit_lens.push(len);
-                    let pos = if start == 0 {
-                        0
-                    } else if start + len == entry_len {
-                        1
-                    } else {
-                        2 + (start - prev_end)
-                    };
-                    lit_pos.push(pos);
-                    prev_end = start + len;
-                }
+}
+
+/// Opens the fresh file `encoded` and reads every entry as a search does; an error unless each
+/// gives the bases, contigs and names of its place in `checks`.
+fn verify_encoded(encoded: EncodedCluster, checks: &[Check]) -> Result<EncodedCluster, IndexError> {
+    let EncodedCluster { bytes, stats } = encoded;
+    let source = Arc::new(bytes);
+    let (id, decoded) = (ClusterSequence::next_id(), DecodedCache::new(VERIFY_BYTES));
+    let cluster = ClusterSequence::open_in(source.clone(), stats.directory_bytes, id, decoded)?;
+    let wrong = |entry: usize| {
+        IndexError::format(format!(
+            "an encoded cluster reads back another entry {entry}"
+        ))
+    };
+    if cluster.entry_count() != checks.len() {
+        return Err(wrong(checks.len()));
+    }
+    (checks.par_iter().enumerate()).try_for_each_init(
+        || (Vec::new(), Vec::new()),
+        |(bases, codes), (entry, check)| {
+            let mut digest = foldhash::quality::FixedState::default().build_hasher();
+            let length = cluster.slot_len(entry)?;
+            for start in (0..length).step_by(DIGEST_STEP) {
+                let end = (start + DIGEST_STEP as u64).min(length);
+                cluster.read_slot_lits(entry, start..end, None, bases)?;
+                fill_base_codes(bases, codes);
+                digest.write(codes);
             }
-            let ps = &page_slices[p];
-            let mut slice_tiles = Vec::with_capacity(ps.len());
-            let mut slice_groups = Vec::with_capacity(ps.len());
-            let mut slice_offs = Vec::with_capacity(ps.len());
-            let mut slice_lens = Vec::with_capacity(ps.len());
-            let mut prev_t = 0u32;
-            let mut prev_end = 0u64;
-            for &(t, g, rel_off, s_len) in ps {
-                slice_tiles.push(t - prev_t);
-                slice_groups.push(g - g_lo as u32);
-                slice_offs.push(rel_off - prev_end);
-                slice_lens.push(s_len);
-                prev_t = t;
-                prev_end = rel_off + u64::from(s_len);
-            }
-            let page_ser = SlotPageSer {
-                pool_base: page_pools[p],
-                lengths,
-                row_counts,
-                tile_steps,
-                row_certs: pack_row_certs(&raw_certs),
-                lit_counts,
-                lit_lens,
-                lit_pos,
-                slice_tiles,
-                slice_groups,
-                slice_offs,
-                slice_lens,
+            let shape = match cluster.slot_pack() {
+                true => length,
+                false => cluster.digest_shape(entry)?,
             };
-            let raw = postcard::to_allocvec(&page_ser).map_err(layout_error)?;
-            let mut out = Vec::new();
-            encode_block(&raw, &mut out)?;
-            Ok(out)
-        })
-        .collect::<Result<Vec<_>, IndexError>>()?;
-    let mut page_sizes = Vec::with_capacity(page_blocks.len());
-    let mut pages_bytes = 0u64;
-    for block in &page_blocks {
-        let len = u32::try_from(block.len()).map_err(|_| layout_wrong())?;
-        page_sizes.push(len);
-        pages_bytes += u64::from(len);
-    }
-    stats.slice_bytes += pages_bytes;
-    let model_zstd = if markov_model.is_empty() {
-        Vec::new()
-    } else {
-        zstd_compress(markov_model, 3)?
-    };
-    let entry_count = u32::try_from(drafts.len() + 1).map_err(|_| layout_wrong())?;
-    let header = PackHeader {
-        tile_bases: tile as u32,
-        group,
-        reference,
-        rep_bases,
-        entry_count,
-        lit_total,
-        page_sizes,
-        rep_tiles,
-        rep_slice_bytes,
-        raw_rep_bits,
-        literal_tiles,
-        model_zstd,
-    };
-    let mut encoded = vec![HEAD_SLOTS];
-    postcard::to_io(&header, &mut encoded).map_err(layout_error)?;
-    let mut meta_block = Vec::new();
-    encode_block(&encoded, &mut meta_block)?;
-    let stored = meta_block.len() as u64;
-    let total_bytes = HEADER_BYTES as usize
-        + meta_block.len()
-        + pages_bytes as usize
-        + rel_at as usize
-        + stats.literal_bytes as usize;
-    let mut bytes = Vec::with_capacity(total_bytes);
-    bytes.extend_from_slice(&MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&stored.to_le_bytes());
-    bytes.extend_from_slice(&[0; 4]);
-    bytes.extend_from_slice(&meta_block);
-    stats.directory_bytes = bytes.len() as u64;
-    for block in &page_blocks {
-        bytes.extend_from_slice(block);
-    }
-    let mut slice_iter = slices.iter().peekable();
-    for (t, block) in rep_blocks.iter().enumerate() {
-        bytes.extend_from_slice(block);
-        while let Some(slice) = slice_iter.next_if(|slice| slice.tile == t) {
-            bytes.extend_from_slice(&slice.stored);
-        }
-    }
-    for block in lit_blocks {
-        bytes.extend_from_slice(block);
-    }
+            let codes = digest.finish();
+            (Check { codes, shape } == *check)
+                .then_some(())
+                .ok_or_else(|| wrong(entry))
+        },
+    )?;
+    drop(cluster);
+    let bytes = Arc::try_unwrap(source).unwrap_or_else(|shared| (*shared).clone());
     Ok(EncodedCluster { bytes, stats })
 }
 
-/// The slice lists of a directory from its nonempty slices `(tile, group, stored bytes)` in tile
-/// and group order: the count of each tile, the group steps of each tile that lacks some group,
-/// and the stored bytes. A tile with a slice of every group needs no steps.
-fn slice_lists(
-    slices: &[(usize, usize, u32)],
-    tiles: usize,
-    groups: usize,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-    let mut counts = vec![0u32; tiles];
-    let (mut steps, mut bytes) = (Vec::new(), Vec::with_capacity(slices.len()));
-    for tile in slices.chunk_by(|a, b| a.0 == b.0) {
-        counts[tile[0].0] = tile.len() as u32;
-        if tile.len() < groups {
-            let mut last = 0;
-            for &(_, group, _) in tile {
-                steps.push((group - last) as u32);
-                last = group;
+/// Members of one directory page: as many whole groups as fit, so no slice is of two pages.
+fn page_len(form: Form, group: usize) -> usize {
+    let most = match form {
+        Form::Contigs => ENTRY_PAGE,
+        Form::Slots => SLOT_PAGE,
+    };
+    (most / group).max(1) * group
+}
+
+/// The encoded blocks of a cluster, in the order of the file after its directory.
+struct StoredBlocks<'a> {
+    form: Form,
+    tile: u64,
+    group: usize,
+    /// Bases of the shared reference and of its representative.
+    reference: u64,
+    rep_bases: u64,
+    lit_total: u64,
+    rep_tiles: &'a [Vec<u8>],
+    slices: &'a [StoredSlice],
+    literals: &'a [Vec<u8>],
+    /// The serialized model bank of the tiles, empty without one.
+    models: &'a [u8],
+}
+
+impl StoredBlocks<'_> {
+    /// Writes the file: the header, the directory block, a page for every `page_len` members,
+    /// each reference tile and its slices, the literal tiles, and the names of whole entries.
+    fn finish(
+        &self,
+        rep_shape: Shape,
+        drafts: Vec<Draft>,
+        mut stats: ClusterStats,
+    ) -> Result<EncodedCluster, IndexError> {
+        let page_len = page_len(self.form, self.group);
+        let least = usize::from(self.form == Form::Contigs);
+        let mut pages: Vec<PageParts> = (0..drafts.len().div_ceil(page_len).max(least))
+            .map(|_| PageParts::default())
+            .collect();
+        let tiles = self.rep_tiles.len();
+        let mut header = PackHeader {
+            tile_bases: self.tile as u32,
+            group: self.group as u32,
+            reference: self.reference,
+            rep_bases: self.rep_bases,
+            entry_count: u32::try_from(drafts.len() + 1).map_err(|_| layout_wrong())?,
+            lit_total: self.lit_total,
+            page_sizes: Vec::with_capacity(pages.len()),
+            rep_tiles: Vec::with_capacity(tiles),
+            rep_slice_bytes: vec![0; tiles],
+            raw_rep_bits: vec![0; tiles.div_ceil(8)],
+            literal_tiles: Vec::with_capacity(self.literals.len()),
+            names_bytes: 0,
+            model_zstd: match self.models {
+                [] => Vec::new(),
+                models => zstd_compress(models, 19)?,
+            },
+        };
+        let stored_len = |block: &[u8]| u32::try_from(block.len()).map_err(|_| layout_wrong());
+        let mut at = 0u64;
+        let mut slices = self.slices.iter().peekable();
+        for (t, block) in self.rep_tiles.iter().enumerate() {
+            if block.len() >= 5 && block[block.len() - 5] == BLOCK_RAW {
+                header.raw_rep_bits[t / 8] |= 1 << (t & 7);
+            }
+            header.rep_tiles.push(stored_len(block)?);
+            stats.rep_bytes += block.len() as u64;
+            at += block.len() as u64;
+            while let Some(slice) = slices.next_if(|slice| slice.tile == t) {
+                let page = &mut pages[slice.group * self.group / page_len];
+                page.push_slice(slice, at, page_len / self.group)?;
+                let length = stored_len(&slice.stored)?;
+                stats.slice_bytes += u64::from(length);
+                at += u64::from(length);
+                header.rep_slice_bytes[t] =
+                    (header.rep_slice_bytes[t].checked_add(length)).ok_or_else(layout_wrong)?;
             }
         }
-        bytes.extend(tile.iter().map(|slice| slice.2));
+        for block in self.literals {
+            header.literal_tiles.push(stored_len(block)?);
+            stats.literal_bytes += block.len() as u64;
+        }
+        let mut names = Vec::new();
+        if self.form == Form::Contigs {
+            pages[0].push_shape(rep_shape, &mut names);
+        }
+        let mut pooled = 0u64;
+        for (index, draft) in drafts.into_iter().enumerate() {
+            let page = &mut pages[index / page_len];
+            // The names of page 0 start with those of the representative.
+            if index > 0 && index.is_multiple_of(page_len) {
+                (page.stored.pool_base, page.stored.name_base) = (pooled, names.len() as u64);
+            }
+            pooled += (draft.placement.literals.iter())
+                .map(|&(_, length)| length)
+                .sum::<u64>();
+            page.push_member(draft, &mut names);
+        }
+        header.names_bytes = names.len() as u64;
+        let pages = (pages.into_par_iter())
+            .map(|page| {
+                let raw = postcard::to_allocvec(&page.finish()).map_err(layout_error)?;
+                let mut block = Vec::new();
+                encode_block(&raw, &mut block).map(|()| block)
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?;
+        for page in &pages {
+            header.page_sizes.push(stored_len(page)?);
+        }
+        let mut encoded = vec![match self.form {
+            Form::Contigs => HEAD_CONTIGS,
+            Form::Slots => HEAD_SLOTS,
+        }];
+        postcard::to_io(&header, &mut encoded).map_err(layout_error)?;
+        let mut directory = Vec::new();
+        encode_block(&encoded, &mut directory)?;
+        let page_bytes: usize = pages.iter().map(Vec::len).sum();
+        let body = (at + stats.literal_bytes) as usize + names.len() + page_bytes;
+        let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + directory.len() + body);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&directory);
+        stats.directory_bytes = bytes.len() as u64;
+        stats.aux_bytes = names.len() as u64;
+        match page_bytes <= HELD_PAGES {
+            true => stats.directory_bytes += page_bytes as u64,
+            false => stats.aux_bytes += page_bytes as u64,
+        }
+        for page in &pages {
+            bytes.extend_from_slice(page);
+        }
+        let mut slices = self.slices.iter().peekable();
+        for (t, block) in self.rep_tiles.iter().enumerate() {
+            bytes.extend_from_slice(block);
+            while let Some(slice) = slices.next_if(|slice| slice.tile == t) {
+                bytes.extend_from_slice(&slice.stored);
+            }
+        }
+        for block in self.literals {
+            bytes.extend_from_slice(block);
+        }
+        bytes.extend_from_slice(&names);
+        Ok(EncodedCluster { bytes, stats })
     }
-    (counts, steps, bytes)
+}
+
+/// A directory page while it is written, with what its next lists are steps from.
+#[derive(Default)]
+struct PageParts {
+    stored: StoredPage,
+    certs: Vec<u8>,
+    first_tile: u32,
+    slice_tile: u32,
+    slice_end: u64,
+}
+
+impl PageParts {
+    /// Lists a slice stored at `at` after the start of the first tile.
+    fn push_slice(
+        &mut self,
+        slice: &StoredSlice,
+        at: u64,
+        groups: usize,
+    ) -> Result<(), IndexError> {
+        let tile = u32::try_from(slice.tile).map_err(|_| layout_wrong())?;
+        let length = u32::try_from(slice.stored.len()).map_err(|_| layout_wrong())?;
+        self.stored.slice_tiles.push(tile - self.slice_tile);
+        self.stored.slice_groups.push((slice.group % groups) as u32);
+        self.stored.slice_offs.push(at - self.slice_end);
+        self.stored.slice_lens.push(length);
+        (self.slice_tile, self.slice_end) = (tile, at + u64::from(length));
+        Ok(())
+    }
+
+    /// Adds the description of the next entry; its stored names go to `names`.
+    fn push_shape(&mut self, shape: Shape, names: &mut Vec<u8>) {
+        match shape {
+            Shape::Contigs(meta, chunks) => {
+                self.stored.metas.push(meta);
+                for chunk in chunks {
+                    self.stored.name_chunks.push(chunk.len() as u32);
+                    names.extend_from_slice(&chunk);
+                }
+            }
+            Shape::Slot(bases) => self.stored.lengths.push(bases),
+        }
+    }
+
+    /// Adds the next member: its description, the tiles of its rows and its literal spans.
+    fn push_member(&mut self, draft: Draft, names: &mut Vec<u8>) {
+        let bases = draft.table.bases();
+        self.push_shape(draft.shape, names);
+        let stored = &mut self.stored;
+        let mut tiles = draft.placement.row_tiles.as_slice();
+        for &count in &draft.placement.row_counts {
+            stored.row_counts.push(count);
+            let (row, rest) = tiles.split_at(count as usize);
+            tiles = rest;
+            if let Some(&first) = row.first() {
+                let step = i64::from(first) - i64::from(self.first_tile);
+                stored.tile_steps.push(zigzag(step) as u32);
+                self.first_tile = first;
+            }
+            (stored.tile_steps).extend(row.windows(2).map(|pair| pair[1] - pair[0]));
+        }
+        self.certs.extend_from_slice(&draft.placement.row_certs);
+        stored
+            .lit_counts
+            .push(draft.placement.literals.len() as u32);
+        let mut before = 0u64;
+        for (start, length) in draft.placement.literals {
+            stored.lit_lens.push(length);
+            stored.lit_pos.push(match start {
+                0 => 0,
+                _ if start + length == bases => 1,
+                _ => 2 + (start - before),
+            });
+            before = start + length;
+        }
+    }
+
+    fn finish(self) -> StoredPage {
+        StoredPage {
+            row_certs: pack_row_certs(&self.certs),
+            ..self.stored
+        }
+    }
 }
 
 /// One stored slice while a cluster is encoded: its reference tile, member group and bytes.
@@ -1206,7 +1196,7 @@ fn slice_drafts(
     reference: &Reference,
     tile: u64,
     options: &DeltaOptions,
-    slot_pack: bool,
+    (slot_pack, stash_left): (bool, &AtomicUsize),
 ) -> Result<Vec<StoredSlice>, IndexError> {
     let group = options.group as usize;
     let mut cells = Vec::new();
@@ -1234,10 +1224,12 @@ fn slice_drafts(
             .collect::<Result<Vec<_>, IndexError>>()?
     };
     let view: &[Draft] = drafts;
+    let tile_bases = |t: usize| (reference.length() - t as u64 * tile).min(tile);
     let capped = (runs.par_iter())
         .map(|run| {
             let pieces: Vec<(usize, usize)> = run.iter().map(|cell| (cell.2, cell.3)).collect();
-            cap_slice(&pieces, view, &starts, tile, options.slice_cap)
+            let bounds = (tile, tile_bases(run[0].0));
+            cap_slice(&pieces, view, &starts, bounds, options.slice_cap)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut slices = Vec::with_capacity(capped.len());
@@ -1245,11 +1237,9 @@ fn slice_drafts(
         for (index, at) in capped.dropped {
             let draft = &mut drafts[index];
             draft.pieces[at].literal = true;
-            if let Some(stashed) = &mut draft.stashed {
-                let span = draft.pieces[at].entry_span(&draft.table);
-                let codes = rebuild_piece(reference, &draft.pieces[at])?;
-                stashed.push((span, codes));
-            }
+            let span = draft.pieces[at].entry_span(&draft.table);
+            let codes = rebuild_piece(reference, &draft.pieces[at])?;
+            Stash::keep(&mut draft.stash, span, &codes, stash_left);
         }
         if !capped.stored.is_empty() {
             let (tile, group) = (run[0].0, run[0].1);
@@ -1264,48 +1254,7 @@ fn slice_drafts(
     Ok(slices)
 }
 
-/// Whole-entry cluster resident tables (tables, trailing name ranges, compact orders, tile index,
-/// slice table, and literal spans). Boxed inside `ClusterDir` so slot packs pay zero overhead.
-struct ContigsDir {
-    lengths: Lengths,
-    tables: Vec<Arc<ContigTable>>,
-    name_firsts: CompactU32,
-    name_at: TileRanges,
-    order_firsts: CompactU32,
-    order_vals: CompactU32,
-    index: TileIndex,
-    slices: SliceTable,
-    literals: LiteralTable,
-}
-
-impl ContigsDir {
-    fn resident_bytes(&self) -> usize {
-        // An `Arc` keeps two counts before its value.
-        let tables =
-            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
-        size_of::<Self>()
-            + self.lengths.resident_bytes()
-            + capacity_bytes(&self.tables)
-            + tables.sum::<usize>()
-            + self.name_firsts.resident_bytes()
-            + self.name_at.resident_bytes()
-            + self.order_firsts.resident_bytes()
-            + self.order_vals.resident_bytes()
-            + self.index.resident_bytes()
-            + self.slices.resident_bytes()
-            + self.literals.resident_bytes()
-    }
-}
-
-/// Compact slot-pack header resident in `ClusterSequence`: slot-0 length, body start, and
-/// byte ranges of lazy 256-slot `SlotPage` blocks.
-struct SlotHeader {
-    rep_bases: u64,
-    rep_base: u64,
-    page_at: TileRanges,
-}
-
-/// Slice byte ranges for the ~10-12 member groups intersecting one 256-slot `SlotPage`.
+/// The slices of the member groups of a directory page, ascending by tile and group.
 struct PageSlices {
     keys: Vec<(u32, u32)>,
     starts: Vec<u64>,
@@ -1331,48 +1280,68 @@ impl PageSlices {
     }
 }
 
-/// Lazy 256-slot directory page cached in `DecodedCache` under `Block::Page(p)`.
-struct SlotPage {
+/// The contig tables, orders and name chunks of the whole entries of one directory page. Page 0
+/// holds the representative before its members.
+struct PageContigs {
+    tables: Vec<Arc<ContigTable>>,
+    /// The first name chunk of each entry among `name_at`, and past the last.
+    name_firsts: Vec<u32>,
+    name_at: TileRanges,
+    orders: Vec<Box<[u32]>>,
+}
+
+impl PageContigs {
+    fn resident_bytes(&self) -> usize {
+        // An `Arc` keeps two counts before its value.
+        let tables =
+            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
+        capacity_bytes(&self.tables)
+            + tables.sum::<usize>()
+            + capacity_bytes(&self.name_firsts)
+            + self.name_at.resident_bytes()
+            + capacity_bytes(&self.orders)
+            + (self.orders.iter())
+                .map(|order| size_of_val(&**order))
+                .sum::<usize>()
+    }
+}
+
+/// What `ClusterSequence::open_entry` gives.
+pub(crate) type OpenEntry = (Arc<ContigTable>, Box<[u32]>, Arc<DirPage>);
+
+/// A decoded directory page: the tables of `count` members from `first_member` on. A cluster
+/// opens without its pages, so a read of one window decodes the page of its member alone.
+pub(crate) struct DirPage {
     first_member: usize,
-    page_count: usize,
-    lens_base: usize,
+    count: usize,
     lengths: Lengths,
     index: TileIndex,
     literals: LiteralTable,
     slices: PageSlices,
+    contigs: Option<PageContigs>,
     bytes: usize,
 }
 
-impl SlotPage {
-    /// Length of any member in the slice groups intersecting this page (`g_lo..=g_hi`).
-    fn member_len(&self, member: usize) -> Result<u64, IndexError> {
-        let idx = member
-            .checked_sub(self.lens_base)
-            .ok_or_else(layout_wrong)?;
-        self.lengths.get(idx).ok_or_else(layout_wrong)
-    }
-
-    /// Length of one of this page's own `page_count` slots.
-    fn slot_len(&self, slot: usize) -> Result<u64, IndexError> {
-        let local = slot
-            .checked_sub(self.first_member)
-            .ok_or_else(layout_wrong)?;
-        if local >= self.page_count {
-            return Err(layout_wrong());
-        }
-        self.lengths
-            .get(slot - self.lens_base)
+impl DirPage {
+    /// The place of `member` in the lists of this page.
+    fn local(&self, member: usize) -> Result<usize, IndexError> {
+        (member.checked_sub(self.first_member))
+            .filter(|&local| local < self.count)
             .ok_or_else(layout_wrong)
     }
+
+    /// Bases of one of the members of this page.
+    fn member_len(&self, member: usize) -> Result<u64, IndexError> {
+        Ok(self.lengths.at(self.local(member)?))
+    }
+
+    /// The place of whole entry `entry` among `contigs`, where page 0 leads with entry 0.
+    fn shape_at(&self, entry: usize) -> usize {
+        entry + usize::from(self.first_member == 1) - self.first_member
+    }
 }
 
-/// Directory backing an open cluster or slot pack.
-enum ClusterDir {
-    Contigs(Box<ContigsDir>),
-    Slots(SlotHeader),
-}
-
-/// An open cluster file: the directory and the place of every stored block. A read asks for the
+/// An open cluster file: the place of every shared block and directory page. A read asks for the
 /// blocks it lacks at once and keeps them decoded in a cache that all clusters share.
 pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
@@ -1381,30 +1350,41 @@ pub(crate) struct ClusterSequence {
     meta_bytes: u64,
     tile: u64,
     group: usize,
-    /// Bases of the shared reference.
+    form: Form,
+    page_len: usize,
+    /// Bases of the shared reference and of the representative that starts it.
     reference: u64,
+    rep_bases: u64,
     /// Entries of the cluster (representative first), or slots of a slot pack.
     entry_count: usize,
-    /// Stored ranges of the reference tiles and pooled literal tiles.
+    /// Stored ranges of the directory pages, and their bytes when the cluster opened with them.
+    page_at: TileRanges,
+    held_pages: Box<[u8]>,
+    /// Pages that a reader still holds, also when they do not fit the decoded cache.
+    live_pages: Box<[Mutex<Weak<DirPage>>]>,
+    /// Stored ranges of the reference tiles, from `tiles_at` on, and of pooled literal tiles.
+    tiles_at: u64,
     rep_at: RepRanges,
     /// Bitset (1 bit/rep tile) recording `BLOCK_RAW` rep tiles without probing mmap.
     raw_rep: Box<[u64]>,
     lit_tiles: TileRanges,
     lit_total: u64,
-    /// Serialized `ModelBank` (raw or zstd) parsed lazily on first compressed tile decode.
+    /// Where the name chunks of whole entries start.
+    names_at: u64,
+    /// Serialized zstd `ModelBank` parsed lazily on first compressed tile decode.
     model_bytes: Box<[u8]>,
-    model_zstd: bool,
     models: OnceLock<Vec<MarkovModel>>,
     /// Per-tile CRC verification bitsets for raw mapped reference and literal tiles.
     verified_rep: Box<[AtomicU64]>,
     verified_lit: Box<[AtomicU64]>,
-    dir: ClusterDir,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
     decoded: Arc<DecodedCache>,
     /// The blocks that some thread reads and decodes now.
     flights: Mutex<FastMap<Block, Flight>>,
+    /// The blocks put into the shared cache, some of which it may have dropped since.
+    kept: Mutex<Vec<Block>>,
 }
 
 /// Global literal spans between cumulative pool-offset checkpoints (0.5 B/span overhead).
@@ -1440,13 +1420,6 @@ impl Lengths {
         match self {
             Self::Small(items) => items.len(),
             Self::Large(items) => items.len(),
-        }
-    }
-
-    fn get(&self, at: usize) -> Option<u64> {
-        match self {
-            Self::Small(items) => items.get(at).map(|&n| u64::from(n)),
-            Self::Large(items) => items.get(at).copied(),
         }
     }
 
@@ -1676,14 +1649,6 @@ impl LiteralSpans {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        match self {
-            Self::Small(items) => items.len(),
-            Self::Large(items) => items.len(),
-        }
-    }
-
     fn slice(&self, range: Range<usize>) -> SpanSlice<'_> {
         match self {
             Self::Small(items) => SpanSlice::Small(&items[range]),
@@ -1767,31 +1732,21 @@ struct LiteralTable {
 }
 
 impl LiteralTable {
-    /// Decodes columnar literal counts, lengths, and positions for `lengths[len_range]` with
-    /// `pad_zero` leading empty entries (1 for whole-entry clusters, 0 for slot pages).
-    fn decode_from(
+    /// Decodes the literal counts, lengths, and positions of the members with `lengths`.
+    fn decode(
         values: &mut Values<'_>,
         lengths: &Lengths,
-        len_range: Range<usize>,
-        pad_zero: usize,
         pool_base: u64,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
-        let expected = len_range
-            .end
-            .checked_sub(len_range.start)
-            .ok_or_else(wrong)?;
-        let entries = pad_zero + expected;
-        let lc_len = values.count()?;
-        if lc_len != expected {
+        let entries = lengths.len();
+        if values.count()? != entries {
             return Err(wrong());
         }
         let mut span_rows = CompactU32::with_capacity(entries + 1);
-        for _ in 0..=pad_zero {
-            span_rows.push(0);
-        }
+        span_rows.push(0);
         let mut total_spans = 0u32;
-        for _ in 0..lc_len {
+        for _ in 0..entries {
             total_spans = total_spans.checked_add(values.short()?).ok_or_else(wrong)?;
             span_rows.push(total_spans);
         }
@@ -1817,9 +1772,8 @@ impl LiteralTable {
         if values.count()? != count {
             return Err(wrong());
         }
-        for (i, len_idx) in len_range.enumerate() {
-            let entry = pad_zero + i;
-            let entry_len = lengths.at(len_idx);
+        for entry in 0..entries {
+            let entry_len = lengths.at(entry);
             let (a, b) = (
                 span_rows.at(entry) as usize,
                 span_rows.at(entry + 1) as usize,
@@ -1847,10 +1801,6 @@ impl LiteralTable {
             spans,
             checkpoints,
         })
-    }
-
-    fn decode(values: &mut Values<'_>, lengths: &Lengths) -> Result<Self, IndexError> {
-        Self::decode_from(values, lengths, 1..lengths.len(), 1, 0)
     }
 
     fn spans_of(&self, entry: usize) -> SpanSlice<'_> {
@@ -1893,15 +1843,25 @@ enum Block {
     Super(u32, usize),
 }
 
-/// A decoded block: a lazy slot page, packed codes of a reference or literal tile, a slice, or
+/// A decoded block: a directory page, packed codes of a reference or literal tile, a slice, or
 /// the bases of a small entry.
 #[derive(Clone)]
 enum Decoded {
-    Page(Arc<SlotPage>),
-    Tile(Arc<[u8]>),
+    Page(Arc<DirPage>),
+    Tile(TileBytes),
     Slice(Arc<SliceIndex>),
     #[cfg_attr(not(test), allow(dead_code))]
     Whole(WholeBlocks),
+}
+
+/// A tile that a read-ahead reads for some windows: whether it is literal, its place, whether
+/// reads borrow it from the mapped file, and how many of the windows need it.
+pub(crate) struct TileRead {
+    pub literal: bool,
+    pub tile: usize,
+    pub range: Range<u64>,
+    pub lent: bool,
+    pub windows: usize,
 }
 
 /// A block that one thread reads while others wait for it: `None` when that thread failed. Reads
@@ -1929,7 +1889,7 @@ impl Drop for Claim<'_> {
 }
 
 /// The bases of a whole entry in the blocks of a packed sequence, each with its CRC-32.
-pub(crate) type WholeBlocks = Arc<[Arc<[u8]>]>;
+pub(crate) type WholeBlocks = Arc<[TileBytes]>;
 
 /// Where member bases copy the shared reference without a change: the strand and the reference
 /// bases, read reverse complemented on the reverse strand.
@@ -1962,7 +1922,21 @@ impl ClusterSequence {
         source.read_exact_at(0, &mut header)?;
         let stored = header.get(20..28).and_then(|bytes| bytes.try_into().ok());
         let stored = u64::from_le_bytes(stored.ok_or_else(layout_wrong)?);
-        let meta_bytes = HEADER_BYTES.checked_add(stored).ok_or_else(layout_wrong)?;
+        let mut meta_bytes = HEADER_BYTES.checked_add(stored).ok_or_else(layout_wrong)?;
+        if meta_bytes > source.size() {
+            return Err(layout_wrong());
+        }
+        // A manifest records whether the pages come with the header; here the header tells.
+        with_bytes(source.as_ref(), HEADER_BYTES..meta_bytes, &[], |block| {
+            let directory = decode_block(block, BLOCK_LIMIT)?;
+            if let Ok(header) =
+                postcard::from_bytes::<PackHeader>(directory.get(1..).unwrap_or(&[]))
+            {
+                let pages: usize = header.page_sizes.iter().map(|&size| size as usize).sum();
+                meta_bytes += if pages <= HELD_PAGES { pages as u64 } else { 0 };
+            }
+            Ok(())
+        })?;
         Self::open_with_id(source, meta_bytes, Self::next_id())
     }
 
@@ -1990,40 +1964,8 @@ impl ClusterSequence {
         if meta_bytes > source.size() || stored > BLOCK_LIMIT as u64 {
             return Err(layout_wrong());
         }
-        // A mapped source lends the header and directory without a read or a copy.
-        if use_mmap(source.as_ref()) {
-            let (mut opened, mapped) = (None, source.clone());
-            let lend = &mut |meta: &[u8]| {
-                opened = Some(Self::from_meta_in(
-                    mapped.clone(),
-                    meta,
-                    id,
-                    decoded.clone(),
-                ));
-            };
-            if source.with_mapped(0, meta_bytes, lend)
-                && let Some(opened) = opened
-            {
-                return opened;
-            }
-        }
-        let len = meta_bytes as usize;
-        if len <= 16_384 {
-            let mut stack = [0u8; 16_384];
-            source.read_exact_at(0, &mut stack[..len])?;
-            return Self::from_meta_in(source, &stack[..len], id, decoded);
-        }
-        IO_SCRATCH.with(|cell| {
-            if let Ok(mut buf) = cell.try_borrow_mut() {
-                if buf.len() < len {
-                    buf.resize(len, 0);
-                }
-                source.read_exact_at(0, &mut buf[..len])?;
-                return Self::from_meta_in(source, &buf[..len], id, decoded);
-            }
-            let mut meta = vec![0u8; len];
-            source.read_exact_at(0, &mut meta)?;
-            Self::from_meta_in(source, &meta, id, decoded)
+        with_bytes(source.as_ref(), 0..meta_bytes, &[], |meta| {
+            Self::from_meta_in(source.clone(), meta, id, decoded.clone())
         })
     }
 
@@ -2047,32 +1989,36 @@ impl ClusterSequence {
         decoded: Arc<DecodedCache>,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
-        let (header, block) = (meta.split_at_checked(HEADER_BYTES as usize)).ok_or_else(wrong)?;
+        let (header, rest) = (meta.split_at_checked(HEADER_BYTES as usize)).ok_or_else(wrong)?;
         if header[..16] != MAGIC || header[16..20] != VERSION.to_le_bytes() {
             return Err(IndexError::format("not a cluster sequence of this version"));
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
-        let body_at = meta.len() as u64;
+        let (block, pages) = (usize::try_from(stored).ok())
+            .and_then(|stored| rest.split_at_checked(stored))
+            .ok_or_else(wrong)?;
         // This version sets no header flags, so reserved bytes are zero.
-        if stored != block.len() as u64 || body_at > source.size() || header[28..] != [0; 4] {
+        if meta.len() as u64 > source.size() || header[28..] != [0; 4] {
             return Err(wrong());
         }
         let directory = decode_block(block, BLOCK_LIMIT)?;
         let (&tag, rest) = directory.split_first().ok_or_else(wrong)?;
-        match tag {
-            HEAD_CONTIGS => Self::layout(source, Values(rest), body_at, id, decoded),
-            HEAD_SLOTS => Self::layout_slots(source, Values(rest), body_at, id, decoded),
-            _ => Err(wrong()),
-        }
+        let form = match tag {
+            HEAD_CONTIGS => Form::Contigs,
+            HEAD_SLOTS => Form::Slots,
+            _ => return Err(wrong()),
+        };
+        let body_at = HEADER_BYTES + stored;
+        Self::layout(source, (form, Values(rest)), (body_at, pages), id, decoded)
     }
 
-    /// Reads the `Directory` in `values` and places every stored block after `body_at`: each
-    /// reference tile, then its nonempty slices, then the literal tiles of each entry. Packs open
-    /// again and again in a search, so the values go into flat tables without a vector per entry.
+    /// Reads the `PackHeader` in `values` and places every stored block from `body_at` on: the
+    /// pages, where `held` has their bytes or none, each reference tile and its slices, literal
+    /// tiles and names.
     fn layout(
         source: Arc<dyn ReadAt>,
-        mut values: Values<'_>,
-        body_at: u64,
+        (form, mut values): (Form, Values<'_>),
+        (body_at, held): (u64, &[u8]),
         id: u64,
         decoded: Arc<DecodedCache>,
     ) -> Result<Self, IndexError> {
@@ -2080,198 +2026,7 @@ impl ClusterSequence {
         let options = DeltaOptions {
             tile_bases: values.short()?,
             group: values.short()?,
-            slice_cap: u32::MAX,
-            min_novel: u32::MAX,
-            repeat_rescue: false,
-        };
-        options.validate()?;
-        let (tile, group) = (u64::from(options.tile_bases), options.group as usize);
-        let reference = values.long()?;
-        let rep_tiles = values.list()?;
-        let raw_rep_bytes = values.bytes()?;
-        let slice_counts = values.list()?;
-        let (slice_groups, slice_bytes) = (values.list()?, values.list()?);
-        let literal_tiles = values.list()?;
-        let name_chunk_sizes = values.list()?;
-        let model_bytes = values.bytes()?;
-        let mut parsed_models = parse_model_bytes(model_bytes, false)?;
-        let mut tables = Vec::new();
-        let mut order_vals = CompactU32::with_capacity(0);
-        let mut total_name_chunks = 0u32;
-        if values.short()? != SHAPES_CONTIGS {
-            return Err(wrong());
-        }
-        let count = values.count()?;
-        let mut lengths = Lengths::with_capacity(count);
-        let mut name_firsts = CompactU32::with_capacity(count + 1);
-        name_firsts.push(0);
-        let mut order_firsts = CompactU32::with_capacity(count + 1);
-        order_firsts.push(0);
-        let mut total_order = 0u32;
-        for _ in 0..count {
-            let (table, runs_offset) = (values.bytes()?, values.long()?);
-            // Directory block already passed CRC-32; skip redundant inner table CRCs.
-            let table = ContigTable::decode_trusted(table, runs_offset)?;
-            let order = values.list()?;
-            if !permutes(&order, table.contig_count()) {
-                return Err(wrong());
-            }
-            let chunks =
-                u32::try_from(table.contig_count().div_ceil(NAME_CHUNK)).map_err(|_| wrong())?;
-            total_name_chunks = total_name_chunks.checked_add(chunks).ok_or_else(wrong)?;
-            name_firsts.push(total_name_chunks);
-            for v in order {
-                order_vals.push(v);
-                total_order = total_order.checked_add(1).ok_or_else(wrong)?;
-            }
-            order_firsts.push(total_order);
-            lengths.push(table.bases());
-            tables.push(Arc::new(table));
-        }
-        let entries = lengths.len();
-        if entries == 0 || reference >= u64::from(REPEATED) || reference < lengths.at(0) {
-            return Err(wrong());
-        }
-        let tiles = reference.div_ceil(tile) as usize;
-        let groups = (entries - 1).div_ceil(group);
-        // Every stored tile holds bases, so it takes bytes.
-        if rep_tiles.len() != tiles
-            || raw_rep_bytes.len() != tiles.div_ceil(8)
-            || slice_counts.len() != tiles
-            || rep_tiles.contains(&0)
-            || name_chunk_sizes.len() != total_name_chunks as usize
-        {
-            return Err(wrong());
-        }
-        let raw_rep = unpack_bits(raw_rep_bytes, tiles)?;
-        let body_bytes = source.size().saturating_sub(body_at);
-        let compact_body = body_bytes <= u64::from(u32::MAX);
-        let compact_slices = compact_body && groups <= usize::from(u16::MAX);
-        let mut at = body_at;
-        let mut rep_at = RepRanges::with_capacity(tiles, body_at, compact_body);
-        let mut slices =
-            SliceTable::with_capacity(tiles, slice_bytes.len(), body_at, compact_slices);
-        let (mut steps, mut sizes) = (slice_groups.iter(), slice_bytes.iter());
-        for (t, &count) in slice_counts.iter().enumerate() {
-            let rep_end = at.checked_add(u64::from(rep_tiles[t])).ok_or_else(wrong)?;
-            rep_at.push(at..rep_end)?;
-            at = rep_end;
-            let full = count as usize == groups;
-            let mut last = None;
-            for listed in 0..count {
-                let next = match full {
-                    true => Some(listed),
-                    false => ascending(last, *steps.next().ok_or_else(wrong)?),
-                };
-                let next = (next.filter(|&g| (g as usize) < groups)).ok_or_else(wrong)?;
-                let bytes = *sizes.next().filter(|&&bytes| bytes > 0).ok_or_else(wrong)?;
-                let slice_end = at.checked_add(u64::from(bytes)).ok_or_else(wrong)?;
-                slices.push(next, at, bytes)?;
-                at = slice_end;
-                last = Some(next);
-            }
-            slices.close_tile();
-        }
-        if steps.next().is_some() || sizes.next().is_some() {
-            return Err(wrong());
-        }
-        let mut index = TileIndex::decode(&mut values, &lengths, tiles)?;
-        let mut literals = LiteralTable::decode(&mut values, &lengths)?;
-        if !values.0.is_empty() {
-            return Err(wrong());
-        }
-        let lit_total = literals.total_bases;
-        if literal_tiles.len() as u64 != lit_total.div_ceil(tile) {
-            return Err(wrong());
-        }
-        let mut lit_tiles = TileRanges::from_sizes(&literal_tiles, &mut at)?;
-        let mut name_at = TileRanges::from_sizes(&name_chunk_sizes, &mut at)?;
-        if at != source.size() {
-            return Err(wrong());
-        }
-        // A local pin of only some bytes, such as the header, leaves body reads remote.
-        let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
-        // The directory stays open as long as its shard: it keeps no growth room.
-        lengths.shrink();
-        tables.shrink_to_fit();
-        name_firsts.shrink();
-        name_at.shrink();
-        order_firsts.shrink();
-        order_vals.shrink();
-        index.shrink();
-        rep_at.shrink();
-        slices.shrink();
-        literals.shrink();
-        lit_tiles.shrink();
-        parsed_models.shrink_to_fit();
-        let models = OnceLock::new();
-        let _ = models.set(parsed_models);
-        let verified_rep = verified_bits(rep_at.len());
-        let verified_lit = verified_bits(lit_tiles.len());
-        let dir = ClusterDir::Contigs(Box::new(ContigsDir {
-            lengths,
-            tables,
-            name_firsts,
-            name_at,
-            order_firsts,
-            order_vals,
-            index,
-            slices,
-            literals,
-        }));
-        Ok(Self {
-            source,
-            local,
-            meta_bytes: body_at,
-            tile,
-            group,
-            reference,
-            entry_count: entries,
-            rep_at,
-            raw_rep,
-            lit_tiles,
-            lit_total,
-            model_bytes: Box::default(),
-            model_zstd: false,
-            models,
-            verified_rep,
-            verified_lit,
-            dir,
-            id,
-            decoded,
-            flights: Mutex::default(),
-        })
-    }
-
-    /// Returns parsed Markov tile models, decompressing and parsing `model_bytes` once lazily.
-    fn models(&self) -> Result<&[MarkovModel], IndexError> {
-        if let Some(models) = self.models.get() {
-            return Ok(models);
-        }
-        if self.model_bytes.is_empty() {
-            return Ok(&[]);
-        }
-        let mut parsed = parse_model_bytes(&self.model_bytes, self.model_zstd)?;
-        parsed.shrink_to_fit();
-        Ok(self.models.get_or_init(|| parsed))
-    }
-
-    /// Reads a compact `PackHeader` in `values` for a slot pack; 256-slot `SlotPage` blocks and
-    /// Markov models stay lazy until first read.
-    fn layout_slots(
-        source: Arc<dyn ReadAt>,
-        mut values: Values<'_>,
-        body_at: u64,
-        id: u64,
-        decoded: Arc<DecodedCache>,
-    ) -> Result<Self, IndexError> {
-        let wrong = layout_wrong;
-        let options = DeltaOptions {
-            tile_bases: values.short()?,
-            group: values.short()?,
-            slice_cap: u32::MAX,
-            min_novel: u32::MAX,
-            repeat_rescue: false,
+            ..DeltaOptions::default()
         };
         options.validate()?;
         let (tile, group) = (u64::from(options.tile_bases), options.group as usize);
@@ -2281,9 +2036,11 @@ impl ClusterSequence {
         let lit_total = values.long()?;
         let (page_sizes, rep_tiles, rep_slice_bytes) =
             (values.list()?, values.list()?, values.list()?);
-        let (raw_rep_bytes, literal_tiles, model_zstd) =
-            (values.bytes()?, values.list()?, values.bytes()?);
-        let pages = entry_count.saturating_sub(1).div_ceil(SLOT_PAGE);
+        let (raw_rep_bytes, literal_tiles) = (values.bytes()?, values.list()?);
+        let (names_bytes, model_zstd) = (values.long()?, values.bytes()?);
+        let page_len = page_len(form, group);
+        let least = usize::from(form == Form::Contigs);
+        let pages = (entry_count.saturating_sub(1).div_ceil(page_len)).max(least);
         let tiles = reference.div_ceil(tile) as usize;
         if !values.0.is_empty()
             || entry_count == 0
@@ -2295,56 +2052,91 @@ impl ClusterSequence {
             || raw_rep_bytes.len() != tiles.div_ceil(8)
             || rep_tiles.contains(&0)
             || literal_tiles.len() as u64 != lit_total.div_ceil(tile)
+            || (form == Form::Slots && names_bytes > 0)
         {
             return Err(wrong());
         }
         let raw_rep = unpack_bits(raw_rep_bytes, tiles)?;
-        let mut at = body_at;
-        let mut page_at = TileRanges::from_sizes(&page_sizes, &mut at)?;
-        let rep_base = at;
-        let compact = source.size().saturating_sub(rep_base) <= u64::from(u32::MAX);
-        let mut rep_at = RepRanges::with_capacity(tiles, rep_base, compact);
-        for t in 0..tiles {
-            let rep_end = at.checked_add(u64::from(rep_tiles[t])).ok_or_else(wrong)?;
-            rep_at.push(at..rep_end)?;
-            at = rep_end
-                .checked_add(u64::from(rep_slice_bytes[t]))
-                .ok_or_else(wrong)?;
-        }
-        let mut lit_tiles = TileRanges::from_sizes(&literal_tiles, &mut at)?;
-        if at != source.size() {
+        let page_bytes: u64 = page_sizes.iter().map(|&size| u64::from(size)).sum();
+        // The writer holds the pages with the header whenever they are few.
+        if held.len() as u64 != page_bytes && (!held.is_empty() || page_bytes <= HELD_PAGES as u64)
+        {
             return Err(wrong());
         }
-        let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
+        let size = source.size();
+        let tile_bytes = (rep_tiles
+            .iter()
+            .chain(&rep_slice_bytes)
+            .chain(&literal_tiles))
+        .map(|&bytes| u64::from(bytes))
+        .sum::<u64>();
+        // All blocks together take the file exactly, so no place below passes its end.
+        let taken = [body_at, page_bytes, tile_bytes, names_bytes];
+        if taken
+            .iter()
+            .try_fold(0u64, |sum, &part| sum.checked_add(part))
+            != Some(size)
+        {
+            return Err(wrong());
+        }
+        let mut at = body_at;
+        let meta_bytes = body_at + held.len() as u64;
+        let mut page_at = TileRanges::from_sizes(&page_sizes, &mut at)?;
+        let tiles_at = at;
+        let compact = size - tiles_at <= u64::from(u32::MAX);
+        let mut rep_at = RepRanges::with_capacity(tiles, at, compact);
+        for (&bytes, &slices) in rep_tiles.iter().zip(&rep_slice_bytes) {
+            let rep_end = at + u64::from(bytes);
+            rep_at.push(at..rep_end)?;
+            at = rep_end + u64::from(slices);
+        }
+        let mut lit_tiles = TileRanges::from_sizes(&literal_tiles, &mut at)?;
+        let local = source.read_cost_at(0, size) == ReadCost::Local;
         page_at.shrink();
         rep_at.shrink();
         lit_tiles.shrink();
         Ok(Self {
             source,
             local,
-            meta_bytes: body_at,
+            meta_bytes,
             tile,
             group,
+            form,
+            page_len,
             reference,
+            rep_bases,
             entry_count,
+            page_at,
+            held_pages: held.into(),
+            live_pages: (0..pages).map(|_| Mutex::default()).collect(),
             verified_rep: verified_bits(rep_at.len()),
             verified_lit: verified_bits(lit_tiles.len()),
             rep_at,
             raw_rep,
             lit_tiles,
             lit_total,
-            model_bytes: model_zstd.to_vec().into_boxed_slice(),
-            model_zstd: true,
+            tiles_at,
+            names_at: at,
+            model_bytes: model_zstd.into(),
             models: OnceLock::new(),
-            dir: ClusterDir::Slots(SlotHeader {
-                rep_bases,
-                rep_base,
-                page_at,
-            }),
             id,
             decoded,
             flights: Mutex::default(),
+            kept: Mutex::default(),
         })
+    }
+
+    /// Returns parsed Markov tile models, decompressing and parsing `model_bytes` once lazily.
+    fn models(&self) -> Result<&[MarkovModel], IndexError> {
+        if let Some(models) = self.models.get() {
+            return Ok(models);
+        }
+        if self.model_bytes.is_empty() {
+            return Ok(&[]);
+        }
+        let mut parsed = parse_model_bytes(&self.model_bytes)?;
+        parsed.shrink_to_fit();
+        Ok(self.models.get_or_init(|| parsed))
     }
 
     /// Upper file-offset bound of the slice region immediately following reference tile `t`.
@@ -2354,223 +2146,250 @@ impl ClusterSequence {
         } else if self.lit_tiles.len() > 0 {
             self.lit_tiles.get(0).start
         } else {
-            self.source.size()
+            self.names_at
         }
     }
 
-    /// Decodes one lazy 256-slot `SlotPage` block and validates its tables and slice ranges.
-    fn decode_page(&self, page_idx: usize, stored: &[u8]) -> Result<Arc<SlotPage>, IndexError> {
+    /// Decodes directory page `page_idx` and checks its tables and the places of its slices.
+    fn decode_page(&self, page_idx: usize, stored: &[u8]) -> Result<Arc<DirPage>, IndexError> {
         let wrong = layout_wrong;
-        let ClusterDir::Slots(s) = &self.dir else {
-            return Err(wrong());
-        };
-        if page_idx >= s.page_at.len() || stored.is_empty() {
+        if page_idx >= self.page_at.len() || stored.is_empty() {
             return Err(wrong());
         }
         let raw = decode_block(stored, BLOCK_LIMIT)?;
         let mut values = Values(&raw);
-        let first_member = 1 + page_idx * SLOT_PAGE;
-        let end_member = (first_member + SLOT_PAGE).min(self.entry_count);
-        let page_count = end_member - first_member;
-        let g_lo = (first_member - 1) / self.group;
-        let g_hi = (end_member - 2) / self.group;
-        let lens_base = 1 + g_lo * self.group;
-        let lens_end = (1 + (g_hi + 1) * self.group).min(self.entry_count);
-        let lead = first_member - lens_base;
-        let pool_base = values.long()?;
-        let len_count = values.count()?;
-        if len_count != lens_end - lens_base {
+        let first_member = 1 + page_idx * self.page_len;
+        let count = self.page_len.min(self.entry_count - first_member);
+        let first_group = page_idx * (self.page_len / self.group);
+        let (pool_base, name_base) = (values.long()?, values.long()?);
+        let metas = values.count()?;
+        let whole = self.form == Form::Contigs;
+        let lead = usize::from(whole && page_idx == 0);
+        if metas != if whole { count + lead } else { 0 } {
             return Err(wrong());
         }
-        let mut lengths = Lengths::with_capacity(len_count);
-        for _ in 0..len_count {
+        let mut lengths = Lengths::with_capacity(count);
+        let (mut tables, mut orders) = (Vec::with_capacity(metas), Vec::with_capacity(metas));
+        let mut name_firsts = Vec::with_capacity(metas + 1);
+        let mut chunks = 0u32;
+        name_firsts.push(chunks);
+        for at in 0..metas {
+            let (table, runs_offset) = (values.bytes()?, values.long()?);
+            // Directory block already passed CRC-32; skip redundant inner table CRCs.
+            let table = ContigTable::decode_trusted(table, runs_offset)?;
+            let order = values.list()?;
+            if !permutes(&order, table.contig_count()) {
+                return Err(wrong());
+            }
+            chunks = u32::try_from(table.contig_count().div_ceil(NAME_CHUNK))
+                .ok()
+                .and_then(|more| chunks.checked_add(more))
+                .ok_or_else(wrong)?;
+            name_firsts.push(chunks);
+            match at < lead {
+                true if table.bases() != self.rep_bases => return Err(wrong()),
+                true => {}
+                false => lengths.push(table.bases()),
+            }
+            tables.push(Arc::new(table));
+            orders.push(order.into_boxed_slice());
+        }
+        let name_sizes = values.list()?;
+        if name_sizes.len() != chunks as usize {
+            return Err(wrong());
+        }
+        let mut names_end = self.names_at.checked_add(name_base).ok_or_else(wrong)?;
+        let mut name_at = TileRanges::from_sizes(&name_sizes, &mut names_end)?;
+        if names_end > self.source.size() {
+            return Err(wrong());
+        }
+        if values.count()? != if whole { 0 } else { count } {
+            return Err(wrong());
+        }
+        while lengths.len() < count {
             lengths.push(values.long()?);
         }
         let tiles = self.rep_at.len();
-        let mut index =
-            TileIndex::decode_from(&mut values, &lengths, lead..lead + page_count, 0, tiles)?;
-        let mut literals = LiteralTable::decode_from(
-            &mut values,
-            &lengths,
-            lead..lead + page_count,
-            0,
-            pool_base,
-        )?;
+        let mut index = TileIndex::decode(&mut values, &lengths, tiles)?;
+        let mut literals = LiteralTable::decode(&mut values, &lengths, pool_base)?;
         if pool_base
             .checked_add(literals.total_bases)
             .is_none_or(|end| end > self.lit_total)
         {
             return Err(wrong());
         }
-        let (t_steps, g_offs) = (values.list()?, values.list()?);
-        let st_len = t_steps.len();
-        if g_offs.len() != st_len || values.count()? != st_len {
+        let mut slices = self.decode_slices(&mut values, (first_group, count))?;
+        if !values.0.is_empty() {
             return Err(wrong());
         }
-        let mut off_steps = Vec::with_capacity(st_len);
-        for _ in 0..st_len {
-            off_steps.push(values.long()?);
-        }
-        let s_lens = values.list()?;
-        if s_lens.len() != st_len || s_lens.contains(&0) || !values.0.is_empty() {
-            return Err(wrong());
-        }
-        let (mut keys, mut starts) = (Vec::with_capacity(st_len), Vec::with_capacity(st_len));
-        let (mut prev_t, mut prev_key, mut prev_end) = (0u32, None::<(u32, u32)>, 0u64);
-        for i in 0..st_len {
-            let t = prev_t.checked_add(t_steps[i]).ok_or_else(wrong)?;
-            let g = (g_lo as u32).checked_add(g_offs[i]).ok_or_else(wrong)?;
-            if t as usize >= tiles || g as usize > g_hi || prev_key.is_some_and(|p| (t, g) <= p) {
-                return Err(wrong());
-            }
-            let rel_off = prev_end.checked_add(off_steps[i]).ok_or_else(wrong)?;
-            let abs_start = s.rep_base.checked_add(rel_off).ok_or_else(wrong)?;
-            let abs_end = abs_start
-                .checked_add(u64::from(s_lens[i]))
-                .ok_or_else(wrong)?;
-            if abs_start < self.rep_at.get(t as usize).end
-                || abs_end > self.tile_slice_end(t as usize)
-            {
-                return Err(wrong());
-            }
-            keys.push((t, g));
-            starts.push(abs_start);
-            (prev_t, prev_key, prev_end) = (t, Some((t, g)), rel_off + u64::from(s_lens[i]));
-        }
-        let mut slices = PageSlices {
-            keys,
-            starts,
-            lengths: s_lens,
-        };
         lengths.shrink();
         index.shrink();
         literals.shrink();
         slices.shrink();
-        let bytes = size_of::<SlotPage>()
-            + 64
+        name_at.shrink();
+        let contigs = whole.then_some(PageContigs {
+            tables,
+            name_firsts,
+            name_at,
+            orders,
+        });
+        let bytes = size_of::<DirPage>()
+            + 2 * size_of::<usize>()
             + lengths.resident_bytes()
             + index.resident_bytes()
             + literals.resident_bytes()
-            + slices.resident_bytes();
-        Ok(Arc::new(SlotPage {
+            + slices.resident_bytes()
+            + contigs.as_ref().map_or(0, PageContigs::resident_bytes);
+        let page = Arc::new(DirPage {
             first_member,
-            page_count,
-            lens_base,
+            count,
             lengths,
             index,
             literals,
             slices,
+            contigs,
             bytes,
-        }))
+        });
+        *lock(&self.live_pages[page_idx]) = Arc::downgrade(&page);
+        Ok(page)
     }
 
-    fn cached_page(&self, page: usize) -> Option<Arc<SlotPage>> {
-        match self.decoded.get_block(self.id, Block::Page(page))? {
-            Decoded::Page(p) => Some(p),
-            _ => None,
+    /// Reads the slice list of a page of `count` members from group `first_group` on: each lies
+    /// among the slices of its tile, tiles and groups ascend, and none is empty.
+    fn decode_slices(
+        &self,
+        values: &mut Values<'_>,
+        (first_group, count): (usize, usize),
+    ) -> Result<PageSlices, IndexError> {
+        let wrong = layout_wrong;
+        let groups = count.div_ceil(self.group);
+        let (tile_steps, places) = (values.list()?, values.list()?);
+        let listed = tile_steps.len();
+        if places.len() != listed || values.count()? != listed {
+            return Err(wrong());
+        }
+        let mut steps = Vec::with_capacity(listed);
+        for _ in 0..listed {
+            steps.push(values.long()?);
+        }
+        let lengths = values.list()?;
+        if lengths.len() != listed || lengths.contains(&0) {
+            return Err(wrong());
+        }
+        let base = self.tiles_at;
+        let (mut keys, mut starts) = (Vec::with_capacity(listed), Vec::with_capacity(listed));
+        let (mut tile, mut end) = (0u32, 0u64);
+        for at in 0..listed {
+            tile = tile.checked_add(tile_steps[at]).ok_or_else(wrong)?;
+            let key = (tile, first_group as u32 + places[at]);
+            let start = end.checked_add(steps[at]).ok_or_else(wrong)?;
+            end = (start.checked_add(u64::from(lengths[at]))).ok_or_else(wrong)?;
+            let t = tile as usize;
+            let sound = t < self.rep_at.len()
+                && (places[at] as usize) < groups
+                && keys.last().is_none_or(|&last| last < key)
+                && base + start >= self.rep_at.get(t).end
+                && base + end <= self.tile_slice_end(t);
+            if !sound {
+                return Err(wrong());
+            }
+            keys.push(key);
+            starts.push(base + start);
+        }
+        Ok(PageSlices {
+            keys,
+            starts,
+            lengths,
+        })
+    }
+
+    fn cached_page(&self, page: usize) -> Option<Arc<DirPage>> {
+        match self.decoded.get_block(self.id, Block::Page(page)) {
+            Some(Decoded::Page(page)) => Some(page),
+            _ => lock(self.live_pages.get(page)?).upgrade(),
         }
     }
 
-    fn slot_page(&self, page: usize) -> Result<Arc<SlotPage>, IndexError> {
+    fn dir_page(&self, page: usize) -> Result<Arc<DirPage>, IndexError> {
         if let Some(cached) = self.cached_page(page) {
             return Ok(cached);
         }
         let decoded = self.decode_with(&[Block::Page(page)], None)?;
         match decoded.into_iter().next() {
-            Some(Decoded::Page(p)) => Ok(p),
+            Some(Decoded::Page(page)) => Ok(page),
             _ => Err(layout_wrong()),
         }
     }
 
-    /// Loads or retrieves the `SlotPage` for `slot` (when a non-rep slot-pack entry).
-    fn page_for(&self, slot: usize, read: bool) -> Result<Option<Arc<SlotPage>>, IndexError> {
-        match &self.dir {
-            ClusterDir::Slots(_) if slot > 0 => {
-                let p = (slot - 1) / SLOT_PAGE;
-                if read {
-                    Ok(Some(self.slot_page(p)?))
-                } else {
-                    Ok(self.cached_page(p))
-                }
-            }
-            _ => Ok(None),
+    /// The directory page of `entry`, if it has one: the representative of a slot pack has none.
+    fn page_of(&self, entry: usize) -> Option<usize> {
+        match entry {
+            0 => (self.form == Form::Contigs).then_some(0),
+            entry => Some((entry - 1) / self.page_len),
         }
     }
 
-    fn slot_bases(&self, slot: usize, page: Option<&SlotPage>) -> Result<u64, IndexError> {
-        match (&self.dir, page) {
-            (ClusterDir::Contigs(c), _) => Ok(c.lengths.at(slot)),
-            (ClusterDir::Slots(s), None) if slot == 0 => Ok(s.rep_bases),
-            (ClusterDir::Slots(_), Some(p)) => p.slot_len(slot),
-            (ClusterDir::Slots(_), None) => Err(layout_wrong()),
+    /// The page of member `slot`, read when `read` is set; `None` for the representative, whose
+    /// bases need none, and for a page that is not decoded otherwise.
+    fn page_for(&self, slot: usize, read: bool) -> Result<Option<Arc<DirPage>>, IndexError> {
+        match self.page_of(slot).filter(|_| slot > 0) {
+            Some(page) if read => self.dir_page(page).map(Some),
+            Some(page) => Ok(self.cached_page(page)),
+            None => Ok(None),
+        }
+    }
+
+    fn slot_bases(&self, slot: usize, page: Option<&DirPage>) -> Result<u64, IndexError> {
+        match page {
+            _ if slot == 0 => Ok(self.rep_bases),
+            Some(page) => page.member_len(slot),
+            None => Err(layout_wrong()),
         }
     }
 
     fn member_tables<'a>(
-        &'a self,
+        &self,
         entry: usize,
-        page: Option<&'a SlotPage>,
+        page: Option<&'a DirPage>,
     ) -> Result<(&'a TileIndex, &'a LiteralTable, usize), IndexError> {
-        match (&self.dir, page) {
-            (ClusterDir::Contigs(c), _) => Ok((&c.index, &c.literals, entry)),
-            (ClusterDir::Slots(_), Some(p)) => {
-                let local = entry
-                    .checked_sub(p.first_member)
-                    .filter(|&i| i < p.page_count)
-                    .ok_or_else(layout_wrong)?;
-                Ok((&p.index, &p.literals, local))
-            }
-            (ClusterDir::Slots(_), None) => Err(layout_wrong()),
-        }
+        let page = page.ok_or_else(layout_wrong)?;
+        Ok((&page.index, &page.literals, page.local(entry)?))
     }
 
     /// Verifies that every slice referenced by member tile lists exists and no orphan slices exist.
     #[cfg(test)]
     pub(crate) fn verify_slices(&self) -> Result<(), IndexError> {
         let _ = self.models()?;
-        match &self.dir {
-            ClusterDir::Contigs(c) => c.slices.check_required(&c.index, self.group),
-            ClusterDir::Slots(s) => {
-                let mut needed = std::collections::HashSet::new();
-                let mut present = std::collections::HashSet::new();
-                for p in 0..s.page_at.len() {
-                    let page = self.slot_page(p)?;
-                    present.extend(page.slices.keys.iter().copied());
-                    for local in 0..page.page_count {
-                        let group = ((page.first_member + local - 1) / self.group) as u32;
-                        for t in page.index.all(local).iter() {
-                            if page.slices.find(t as usize, group as usize).is_none() {
-                                return Err(slices_wrong());
-                            }
-                            needed.insert((t, group));
-                        }
-                    }
-                }
-                if needed != present {
-                    return Err(slices_wrong());
-                }
-                Ok(())
+        for p in 0..self.page_at.len() {
+            let page = self.dir_page(p)?;
+            let mut needed = std::collections::BTreeSet::new();
+            for local in 0..page.count {
+                let group = ((page.first_member + local - 1) / self.group) as u32;
+                needed.extend(page.index.all(local).iter().map(|t| (t, group)));
+            }
+            if !needed.iter().eq(&page.slices.keys) {
+                return Err(slices_wrong());
             }
         }
+        Ok(())
     }
 
-    /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
+    /// Bytes read to open the cluster, which a manifest records as `meta_bytes`: the header, the
+    /// directory block and the pages held with them.
     pub(crate) fn meta_bytes(&self) -> u64 {
         self.meta_bytes
     }
 
-    /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
-    /// directory, contig tables included. Decoded blocks live in the shared cache instead.
+    /// Bytes this open cluster holds: itself and the capacity of every vector of its directory.
+    /// Decoded blocks and pages live in the shared cache instead.
     pub(crate) fn resident_bytes(&self) -> usize {
-        let dir = match &self.dir {
-            ClusterDir::Contigs(c) => c.resident_bytes(),
-            ClusterDir::Slots(s) => s.page_at.resident_bytes(),
-        };
         let models = self.models.get().map_or(0, |m| {
             capacity_bytes(m) + m.iter().map(MarkovModel::memory_bytes).sum::<usize>()
         });
         size_of::<Self>()
-            + dir
+            + self.page_at.resident_bytes()
+            + self.held_pages.len()
+            + size_of_val(&*self.live_pages)
             + self.rep_at.resident_bytes()
             + self.raw_rep.len() * size_of::<u64>()
             + self.lit_tiles.resident_bytes()
@@ -2587,57 +2406,56 @@ impl ClusterSequence {
 
     /// Whether the cluster is a slot pack of clean sequences, without contig tables or names.
     pub(crate) fn slot_pack(&self) -> bool {
-        match &self.dir {
-            ClusterDir::Contigs(c) => c.tables.is_empty(),
-            ClusterDir::Slots(_) => true,
-        }
+        self.form == Form::Slots
     }
 
-    #[cfg(test)]
-    fn contigs_dir(&self) -> &ContigsDir {
-        match &self.dir {
-            ClusterDir::Contigs(c) => c,
-            ClusterDir::Slots(_) => panic!("expected whole-entry cluster"),
+    /// The page of whole entry `entry` and the place of the entry among its contig tables.
+    fn shape_page(&self, entry: usize) -> Result<(Arc<DirPage>, usize), IndexError> {
+        if entry >= self.entry_count {
+            return Err(IndexError::NoEntry(entry as u32));
         }
+        let page = match self.page_of(entry).filter(|_| self.form == Form::Contigs) {
+            Some(page) => self.dir_page(page)?,
+            None => {
+                return Err(IndexError::Input(
+                    "a slot pack keeps no contig tables".into(),
+                ));
+            }
+        };
+        let at = page.shape_at(entry);
+        Ok((page, at))
     }
 
     /// The contig table of an entry; a slot pack has none.
-    pub(crate) fn table(&self, entry: usize) -> Result<&Arc<ContigTable>, IndexError> {
-        match &self.dir {
-            ClusterDir::Contigs(c) => match c.tables.get(entry) {
-                Some(table) => Ok(table),
-                None if entry < self.entry_count => Err(IndexError::Input(
-                    "a slot pack keeps no contig tables".into(),
-                )),
-                None => Err(IndexError::NoEntry(entry as u32)),
-            },
-            ClusterDir::Slots(_) if entry < self.entry_count => Err(IndexError::Input(
-                "a slot pack keeps no contig tables".into(),
-            )),
-            ClusterDir::Slots(_) => Err(IndexError::NoEntry(entry as u32)),
+    pub(crate) fn table(&self, entry: usize) -> Result<Arc<ContigTable>, IndexError> {
+        let (page, at) = self.shape_page(entry)?;
+        let contigs = page.contigs.as_ref().ok_or_else(layout_wrong)?;
+        Ok(contigs.tables[at].clone())
+    }
+
+    /// The contig table of an entry, the input contig index of each stored contig when they are
+    /// reordered, and the page that holds both.
+    pub(crate) fn open_entry(&self, entry: usize) -> Result<OpenEntry, IndexError> {
+        let (page, at) = self.shape_page(entry)?;
+        let contigs = page.contigs.as_ref().ok_or_else(layout_wrong)?;
+        Ok((contigs.tables[at].clone(), contigs.orders[at].clone(), page))
+    }
+
+    /// The digest of the contig table, order and stored names of an entry, as `Check` has it.
+    fn digest_shape(&self, entry: usize) -> Result<u64, IndexError> {
+        let mut table = Vec::new();
+        self.table(entry)?.encode(&mut table);
+        let (page, at) = self.shape_page(entry)?;
+        let contigs = page.contigs.as_ref().ok_or_else(layout_wrong)?;
+        let chunks = contigs.name_firsts[at] as usize..contigs.name_firsts[at + 1] as usize;
+        let mut names = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let range = contigs.name_at.get(chunk);
+            let read = |bytes: &[u8]| Ok(bytes.to_vec());
+            names.push(with_bytes(self.source.as_ref(), range, &[], read)?);
         }
-    }
-
-    /// Whether `entry` stores a non-empty input contig permutation.
-    pub(crate) fn has_order(&self, entry: usize) -> bool {
-        let ClusterDir::Contigs(c) = &self.dir else {
-            return false;
-        };
-        let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
-            return false;
-        };
-        a < b
-    }
-
-    /// Input contig index of each stored contig of `entry` when reordered; empty otherwise.
-    pub(crate) fn contig_order(&self, entry: usize) -> Vec<u32> {
-        let ClusterDir::Contigs(c) = &self.dir else {
-            return Vec::new();
-        };
-        let (Some(a), Some(b)) = (c.order_firsts.get(entry), c.order_firsts.get(entry + 1)) else {
-            return Vec::new();
-        };
-        c.order_vals.slice(a as usize..b as usize).iter().collect()
+        let names = names.iter().map(Vec::as_slice);
+        Ok(Check::digest_shape(&table, &contigs.orders[at], names))
     }
 
     /// The source of the cluster file, which its stored ranges are offsets into.
@@ -2664,10 +2482,9 @@ impl ClusterSequence {
         entry: usize,
         wanted: &[u32],
     ) -> Result<Vec<(u32, Vec<u8>)>, IndexError> {
-        let count = self.table(entry)?.contig_count();
-        let ClusterDir::Contigs(c) = &self.dir else {
-            return Err(layout_wrong());
-        };
+        let (page, at) = self.shape_page(entry)?;
+        let contigs = page.contigs.as_ref().ok_or_else(layout_wrong)?;
+        let count = contigs.tables[at].contig_count();
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
@@ -2681,7 +2498,7 @@ impl ClusterSequence {
                 )));
             }
         }
-        let first_chunk = c.name_firsts.at(entry) as usize;
+        let first_chunk = contigs.name_firsts[at] as usize;
         let mut chunks: Vec<usize> = order
             .iter()
             .map(|&at| wanted[at] as usize / NAME_CHUNK)
@@ -2709,7 +2526,7 @@ impl ClusterSequence {
         if use_mmap(self.source.as_ref()) {
             let mut done = 0usize;
             for &ch in &chunks {
-                let range = c.name_at.get(first_chunk + ch);
+                let range = contigs.name_at.get(first_chunk + ch);
                 let mut res = None;
                 let mapped =
                     self.source
@@ -2729,7 +2546,7 @@ impl ClusterSequence {
         }
         let ranges: Vec<Range<u64>> = chunks
             .iter()
-            .map(|&ch| c.name_at.get(first_chunk + ch))
+            .map(|&ch| contigs.name_at.get(first_chunk + ch))
             .collect();
         let joined = join_ranges(ranges.clone());
         let mut buffers: Vec<Vec<u8>> = joined
@@ -2799,10 +2616,8 @@ impl ClusterSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         self.read_slot_lits(entry, range.clone(), lits, out)?;
-        if let ClusterDir::Contigs(c) = &self.dir
-            && let Some(table) = c.tables.get(entry)
-        {
-            for run in table.runs_in(range.clone()) {
+        if self.form == Form::Contigs {
+            for run in self.table(entry)?.runs_in(range.clone()) {
                 let from = run.start.max(range.start) - range.start;
                 let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
                 out[from as usize..to as usize].fill(run.byte);
@@ -2820,8 +2635,8 @@ impl ClusterSequence {
         self.slot_bases(slot, page.as_deref())
     }
 
-    /// Resident bases of `slot` without remote I/O: on local storage loads/hits the `SlotPage`,
-    /// on remote storage returns `None` when the `SlotPage` is not cached.
+    /// Resident bases of `slot` without remote I/O: on local storage loads the
+    /// directory page, on remote storage gives `None` when that is not decoded.
     pub(crate) fn slot_len_resident(&self, slot: usize) -> Option<u64> {
         if slot >= self.entry_count {
             return None;
@@ -2899,7 +2714,7 @@ impl ClusterSequence {
         let mut bases_read = Vec::with_capacity(bases as usize);
         self.rebuild(entry, page.as_deref(), &(0..bases), &mut bases_read)?;
         let blocks: WholeBlocks = packed_blocks(&bases_read).into();
-        self.decoded.insert(key, Decoded::Whole(blocks.clone()));
+        self.keep(key.1, Decoded::Whole(blocks.clone()));
         Ok(Some(blocks))
     }
 
@@ -2915,10 +2730,13 @@ impl ClusterSequence {
     /// Warms whole-entry 2-bit blocks for a hot small clustered entry on its 2nd+ screen touch,
     /// returning `true` when `Block::Whole(entry)` is resident in `DecodedCache`.
     pub(crate) fn warm_whole(&self, entry: usize) -> bool {
-        if !self.local || entry >= self.entry_count || !matches!(self.dir, ClusterDir::Contigs(_)) {
+        if !self.local || entry >= self.entry_count || self.slot_pack() {
             return false;
         }
-        let Ok(bases) = self.slot_bases(entry, None) else {
+        let Ok(page) = self.page_for(entry, true) else {
+            return false;
+        };
+        let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
             return false;
         };
         if bases > WHOLE_BASES {
@@ -2932,11 +2750,14 @@ impl ClusterSequence {
             return false;
         }
         let mut full = Vec::with_capacity(bases as usize);
-        if self.rebuild(entry, None, &(0..bases), &mut full).is_err() {
+        if self
+            .rebuild(entry, page.as_deref(), &(0..bases), &mut full)
+            .is_err()
+        {
             return false;
         }
         let blocks: WholeBlocks = packed_blocks(&full).into();
-        self.decoded.insert(key, Decoded::Whole(blocks));
+        self.keep(key.1, Decoded::Whole(blocks));
         self.decoded.contains(key.0, key.1)
     }
 
@@ -2945,7 +2766,7 @@ impl ClusterSequence {
     fn rebuild(
         &self,
         entry: usize,
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         range: &Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
@@ -2955,7 +2776,7 @@ impl ClusterSequence {
     fn rebuild_with(
         &self,
         entry: usize,
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         range: &Range<u64>,
         lits: Option<&LitTiles>,
         out: &mut Vec<u8>,
@@ -2995,7 +2816,7 @@ impl ClusterSequence {
             let mut need_rep = Vec::new();
             for (&block, slice) in slices.iter().zip(decoded_slices) {
                 if let Block::Slice(t, _) = block
-                    && slice.pieces_of(entry, range).next().is_some()
+                    && slice.copies_tile(entry, range)
                 {
                     need_rep.push(t);
                 }
@@ -3040,7 +2861,7 @@ impl ClusterSequence {
     fn rebuild_local(
         &self,
         entry: usize,
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         range: &Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
@@ -3072,7 +2893,8 @@ impl ClusterSequence {
         for (idx, data) in decoded.iter().enumerate() {
             if let Decoded::Slice(slice) = data {
                 let pieces = slice.pieces_of(entry, range);
-                parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(idx, *p))));
+                parts
+                    .extend(pieces.map(|(at, p)| (p.start.max(range.start), Part::Piece(idx, at))));
             }
         }
         let spans = literals.spans_of(local);
@@ -3085,24 +2907,24 @@ impl ClusterSequence {
             parts.push((start.max(range.start), Part::Literal(at)));
         }
         parts.sort_unstable_by_key(|(start, _)| *start);
-        let mut last_rep: Option<(usize, Arc<[u8]>)> = None;
+        let mut last_rep: Option<(usize, TileBytes)> = None;
         let mut last_lit: Option<(usize, Vec<u8>)> = None;
         for (start, part) in parts {
             if start != range.start + out.len() as u64 {
                 return Err(coverage_wrong());
             }
             match part {
-                Part::Piece(idx, piece) => {
+                Part::Piece(idx, at) => {
                     let (Block::Slice(t, _), Decoded::Slice(slice)) = (slices[idx], &decoded[idx])
                     else {
                         return Err(layout_wrong());
                     };
-                    let end = range.end.min(piece.start + u64::from(piece.length));
-                    let window = start - piece.start..end - piece.start;
-                    let script = (slice.script(&piece), &slice.inserted[..]);
-                    let lent = self.with_raw_rep(t, |tile| {
-                        append_piece(tile, &piece, script, window.clone(), out);
-                    })?;
+                    let (window, copies) = slice.window_of(at, range);
+                    if !copies {
+                        slice.append(&[], at, &window, out);
+                        continue;
+                    }
+                    let lent = self.with_raw_rep(t, |tile| slice.append(tile, at, &window, out))?;
                     if !lent {
                         let tile = match &last_rep {
                             Some((cached, packed)) if *cached == t => packed,
@@ -3111,7 +2933,7 @@ impl ClusterSequence {
                                 &last_rep.insert((t, packed)).1
                             }
                         };
-                        append_piece(tile, &piece, script, window, out);
+                        slice.append(tile, at, &window, out);
                     }
                 }
                 Part::Literal(at) => {
@@ -3159,9 +2981,8 @@ impl ClusterSequence {
                 } else {
                     let bytes = self.decode_lit_direct(tile, tile_bases)?;
                     if self.decoded.touch_super(self.id, 1, tile) {
-                        let cached: Arc<[u8]> = Arc::from(bytes.as_slice());
-                        self.decoded
-                            .insert((self.id, Block::Literal(tile)), Decoded::Tile(cached));
+                        let cached = TileBytes::from(bytes.as_slice());
+                        self.keep(Block::Literal(tile), Decoded::Tile(cached));
                     }
                     let packed = last_lit.insert((tile, bytes)).1.as_slice();
                     unpack_2bit_slice(packed, 0, offset..offset + count, out);
@@ -3174,51 +2995,23 @@ impl ClusterSequence {
 
     /// Reads and decodes literal tile `tile` without inserting into `DecodedCache`.
     fn decode_lit_direct(&self, tile: usize, bases: u64) -> Result<Vec<u8>, IndexError> {
-        let range = self.lit_tiles.get(tile);
-        let len = (range.end - range.start) as usize;
-        if len == 0 {
-            return Err(layout_wrong());
-        }
         let models = self.models()?;
-        if use_mmap(self.source.as_ref()) {
-            let mut mapped_res = None;
-            if self
-                .source
-                .with_mapped(range.start, range.end - range.start, &mut |bytes| {
-                    mapped_res = Some(
-                        decode_tile_models(bytes, bases as usize, models)
-                            .map(std::borrow::Cow::into_owned),
-                    );
-                })
-            {
-                let packed = mapped_res.ok_or_else(layout_wrong)??;
-                if packed.len() as u64 != bases.div_ceil(4) {
-                    return Err(layout_wrong());
+        with_bytes(
+            self.source.as_ref(),
+            self.lit_tiles.get(tile),
+            &[],
+            |stored| {
+                let packed = decode_tile_models(stored, bases as usize, models)?;
+                match packed.len() as u64 == bases.div_ceil(4) {
+                    true => Ok(packed.into_owned()),
+                    false => Err(layout_wrong()),
                 }
-                return Ok(packed);
-            }
-        }
-        let packed = IO_SCRATCH.with(|cell| {
-            if let Ok(mut buf) = cell.try_borrow_mut() {
-                if buf.len() < len {
-                    buf.resize(len, 0);
-                }
-                self.source.read_exact_at(range.start, &mut buf[..len])?;
-                return decode_tile_models(&buf[..len], bases as usize, models)
-                    .map(std::borrow::Cow::into_owned);
-            }
-            let mut buf = vec![0u8; len];
-            self.source.read_exact_at(range.start, &mut buf)?;
-            decode_tile_models(&buf, bases as usize, models).map(std::borrow::Cow::into_owned)
-        })?;
-        if packed.len() as u64 != bases.div_ceil(4) {
-            return Err(layout_wrong());
-        }
-        Ok(packed)
+            },
+        )
     }
 
     /// Decodes reference tile `t` through `DecodedCache` (used for compressed or unmapped tiles).
-    fn rep_tile_decoded(&self, t: usize) -> Result<Arc<[u8]>, IndexError> {
+    fn rep_tile_decoded(&self, t: usize) -> Result<TileBytes, IndexError> {
         let block = Block::Rep(t);
         if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, block) {
             return Ok(packed);
@@ -3249,16 +3042,15 @@ impl ClusterSequence {
             }
             return Ok(true);
         }
-        let mut cached: Option<Arc<[u8]>> = None;
+        let mut cached: Option<TileBytes> = None;
         let ok = self.with_raw_pread(range, bases, &self.verified_rep, tile, |payload| {
-            cached = Some(Arc::from(payload));
+            cached = Some(TileBytes::from(payload));
             if let Some(f) = visit.take() {
                 f(payload);
             }
         })?;
         if let Some(packed) = cached {
-            self.decoded
-                .insert((self.id, Block::Rep(tile)), Decoded::Tile(packed));
+            self.keep(Block::Rep(tile), Decoded::Tile(packed));
         }
         Ok(ok)
     }
@@ -3336,39 +3128,17 @@ impl ClusterSequence {
         }
         let verified = is_verified(bits, idx);
         let mut visit = Some(visit);
-        let len_usize = len as usize;
-        let check_and_visit = |bytes: &[u8], visit: &mut Option<F>| -> Result<bool, IndexError> {
-            match raw_tile_payload(bytes, bases, verified)? {
-                Some(payload) => {
-                    if !verified {
-                        mark_verified(bits, idx);
-                    }
-                    if let Some(f) = visit.take() {
-                        f(payload);
-                    }
-                    Ok(true)
-                }
-                None => Ok(false),
+        with_bytes(self.source.as_ref(), range, &[], |bytes| {
+            let Some(payload) = raw_tile_payload(bytes, bases, verified)? else {
+                return Ok(false);
+            };
+            if !verified {
+                mark_verified(bits, idx);
             }
-        };
-        if len_usize <= 8_200 {
-            let mut stack = [0u8; 8_200];
-            self.source
-                .read_exact_at(range.start, &mut stack[..len_usize])?;
-            return check_and_visit(&stack[..len_usize], &mut visit);
-        }
-        IO_SCRATCH.with(|cell| {
-            if let Ok(mut buf) = cell.try_borrow_mut() {
-                if buf.len() < len_usize {
-                    buf.resize(len_usize, 0);
-                }
-                self.source
-                    .read_exact_at(range.start, &mut buf[..len_usize])?;
-                return check_and_visit(&buf[..len_usize], &mut visit);
+            if let Some(visit) = visit.take() {
+                visit(payload);
             }
-            let mut buf = vec![0u8; len_usize];
-            self.source.read_exact_at(range.start, &mut buf)?;
-            check_and_visit(&buf, &mut visit)
+            Ok(true)
         })
     }
 
@@ -3393,7 +3163,7 @@ impl ClusterSequence {
     fn decode_member_lits(
         &self,
         entry: usize,
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         range: &Range<u64>,
         blocks: Vec<Block>,
         lits: Option<&LitTiles>,
@@ -3403,7 +3173,7 @@ impl ClusterSequence {
                 if let (Block::Literal(t), Some(map)) = (block, lits)
                     && let Some(tile) = map.get(&(self.id, t))
                 {
-                    return Some(Decoded::Tile(Arc::clone(tile)));
+                    return Some(Decoded::Tile(tile.clone()));
                 }
                 self.decoded.get_block(self.id, block)
             })
@@ -3417,7 +3187,7 @@ impl ClusterSequence {
             let mut needed = Vec::new();
             for (block, data) in blocks.iter().zip(&found) {
                 if let (Block::Slice(t, _), Some(Decoded::Slice(slice))) = (block, data)
-                    && slice.pieces_of(entry, range).next().is_some()
+                    && slice.copies_tile(entry, range)
                 {
                     needed.push(*t);
                 }
@@ -3442,13 +3212,8 @@ impl ClusterSequence {
         entry: usize,
         range: Range<u64>,
     ) -> Result<Option<ExactSpan>, IndexError> {
-        let ambiguous = match &self.dir {
-            ClusterDir::Contigs(c) => c
-                .tables
-                .get(entry)
-                .is_some_and(|table| table.runs_in(range.clone()).next().is_some()),
-            ClusterDir::Slots(_) => false,
-        };
+        let ambiguous = self.form == Form::Contigs
+            && self.table(entry)?.runs_in(range.clone()).next().is_some();
         match ambiguous {
             true => Ok(None),
             false => self.exact_slot_span(entry, range),
@@ -3484,15 +3249,17 @@ impl ClusterSequence {
         if range.is_empty() || entry >= self.entry_count {
             return None;
         }
-        if let ClusterDir::Contigs(c) = &self.dir
-            && c.tables
-                .get(entry)
-                .is_some_and(|t| t.runs_in(range.clone()).next().is_some())
-        {
-            return None;
-        }
-        let page = self.page_for(entry, self.local).ok()?;
-        if matches!(self.dir, ClusterDir::Slots(_)) && entry > 0 && page.is_none() {
+        // A remote cluster gives no certificate for a page that it would have to read.
+        let page = match self.page_of(entry) {
+            Some(page) if self.local => Some(self.dir_page(page).ok()?),
+            Some(page) => Some(self.cached_page(page)?),
+            None => None,
+        };
+        let contigs = page.as_ref().and_then(|page| {
+            let tables = &page.contigs.as_ref()?.tables;
+            tables.get(page.shape_at(entry))
+        });
+        if contigs.is_some_and(|table| table.runs_in(range.clone()).next().is_some()) {
             return None;
         }
         let bases = self.slot_bases(entry, page.as_deref()).ok()?;
@@ -3560,7 +3327,7 @@ impl ClusterSequence {
             return Err(IndexError::NoEntry(slot as u32));
         }
         let page = self.page_for(slot, read)?;
-        if matches!(self.dir, ClusterDir::Slots(_)) && slot > 0 && page.is_none() {
+        if slot > 0 && page.is_none() {
             return Ok(None);
         }
         let bases = self.slot_bases(slot, page.as_deref())?;
@@ -3608,8 +3375,10 @@ impl ClusterSequence {
                 None if !read => return Ok(None),
                 None => self.decode_slice(block, page.as_deref())?,
             };
-            let pieces = slice.pieces_of(slot, &range);
-            return Ok(exact_tile_span(pieces, t as u64 * self.tile, &range));
+            let mut chain = CopyChain::default();
+            let copied = (slice.pieces_of(slot, &range))
+                .all(|(at, _)| chain.push(&slice, at, t as u64 * self.tile, &range));
+            return Ok(chain.span_of(&range).filter(|_| copied));
         }
         let blocks = self.slice_blocks_in(index, literals, local, slot, &range);
         let decoded = match read {
@@ -3619,15 +3388,18 @@ impl ClusterSequence {
                 None => return Ok(None),
             },
         };
-        let mut chain = Vec::new();
+        let mut links = Vec::new();
         for (block, data) in blocks.iter().zip(&decoded) {
             if let (Block::Slice(t, _), Decoded::Slice(slice)) = (block, data) {
-                let tile_start = *t as u64 * self.tile;
-                chain.extend(slice.pieces_of(slot, &range).map(|p| (*p, tile_start)));
+                let pieces = slice.pieces_of(slot, &range);
+                links.extend(pieces.map(|(at, piece)| (piece.start, slice, at, *t)));
             }
         }
-        chain.sort_unstable_by_key(|(piece, _)| piece.start);
-        Ok(exact_chain(&chain, &range))
+        links.sort_unstable_by_key(|&(start, ..)| start);
+        let mut chain = CopyChain::default();
+        let copied = (links.into_iter())
+            .all(|(_, slice, at, t)| chain.push(slice, at, t as u64 * self.tile, &range));
+        Ok(chain.span_of(&range).filter(|_| copied))
     }
 
     /// Lends the clean bases `range` of a slot or entry to `visit` as 2-bit codes when they copy
@@ -3664,7 +3436,7 @@ impl ClusterSequence {
             return Err(IndexError::NoEntry(slot as u32));
         }
         let page = self.page_for(slot, self.local)?;
-        if matches!(self.dir, ClusterDir::Slots(_)) && slot > 0 && page.is_none() {
+        if slot > 0 && page.is_none() {
             return Ok(None);
         }
         let bases = self.slot_bases(slot, page.as_deref())?;
@@ -3716,7 +3488,7 @@ impl ClusterSequence {
             return Ok(None);
         }
         let page = self.page_for(slot, self.local)?;
-        if matches!(self.dir, ClusterDir::Slots(_)) && page.is_none() {
+        if page.is_none() {
             return Ok(None);
         }
         let bases = self.slot_bases(slot, page.as_deref())?;
@@ -3779,7 +3551,7 @@ impl ClusterSequence {
         let span_end = self.lit_tiles.get(last_tile).end;
         let mut lend_multi = |mapped: Option<&[u8]>| -> Result<Option<T>, IndexError> {
             let mut raw_spans: [Option<Range<usize>>; LEND_TILES] = Default::default();
-            let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+            let mut held: [Option<TileBytes>; LEND_TILES] = Default::default();
             for i in 0..count {
                 let t = first_tile + i;
                 if let Some(buf) = mapped {
@@ -3900,7 +3672,7 @@ impl ClusterSequence {
         let span_end = self.rep_at.get(last_tile).end;
         let mut lend_multi = |mapped: Option<&[u8]>| -> Result<Option<T>, IndexError> {
             let mut raw_spans: [Option<Range<usize>>; LEND_TILES] = Default::default();
-            let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+            let mut held: [Option<TileBytes>; LEND_TILES] = Default::default();
             for i in 0..count {
                 let t = first_tile + i;
                 if let Some(buf) = mapped {
@@ -3982,7 +3754,7 @@ impl ClusterSequence {
         len: usize,
         visit: Option<impl FnOnce(CleanPackedView<'_>, bool) -> T>,
     ) -> Result<Option<T>, IndexError> {
-        let mut held: [Option<Arc<[u8]>>; LEND_TILES] = Default::default();
+        let mut held: [Option<TileBytes>; LEND_TILES] = Default::default();
         let mut to_read = [(0usize, 0u64, 0usize); LEND_TILES];
         let mut read_n = 0usize;
         let mut total_bytes = 0usize;
@@ -4028,8 +3800,7 @@ impl ClusterSequence {
                 if !verified {
                     mark_verified(&self.verified_rep, t);
                 }
-                self.decoded
-                    .insert((self.id, Block::Rep(t)), Decoded::Tile(Arc::from(payload)));
+                self.keep(Block::Rep(t), Decoded::Tile(TileBytes::from(payload)));
                 raw_spans[slot_i] = Some(cursor..cursor + payload.len());
                 cursor += rlen;
             }
@@ -4070,7 +3841,7 @@ impl ClusterSequence {
 
     /// Decoded packed 2-bit bytes of reference tile `t`, from cache or decoded once.
     #[allow(dead_code)]
-    pub(crate) fn rep_tile_packed(&self, t: usize) -> Result<Arc<[u8]>, IndexError> {
+    pub(crate) fn rep_tile_packed(&self, t: usize) -> Result<TileBytes, IndexError> {
         if t >= self.rep_at.len() {
             return Err(layout_wrong());
         }
@@ -4095,121 +3866,79 @@ impl ClusterSequence {
 
     /// The stored byte ranges that reads of these entry ranges need and the decoded cache lacks,
     /// in file order with adjacent blocks joined: members of one group share slices, and one
-    /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
+    /// tile's slices lie together. A member whose page is not decoded asks for the page alone.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
-        match &self.dir {
-            ClusterDir::Contigs(c) => {
-                let mut blocks = Vec::new();
-                for &(entry, ref range) in requests {
-                    let Some(bases) = c.lengths.get(entry) else {
-                        continue;
-                    };
-                    let range = range.start..range.end.min(bases);
-                    let whole =
-                        bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
-                    if !range.is_empty() && !whole {
-                        if entry == 0 {
-                            let (first, last) =
-                                (range.start / self.tile, (range.end - 1) / self.tile);
-                            blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
-                        } else {
-                            blocks.extend(self.blocks_in(
-                                &c.index,
-                                &c.literals,
-                                entry,
-                                entry,
-                                &range,
-                            ));
-                        }
-                    }
-                }
-                blocks.sort_unstable();
-                blocks.dedup();
-                let stored = (blocks.into_iter())
-                    .filter(|block| !self.decoded.contains(self.id, *block))
-                    .map(|block| self.stored_in(block, None));
-                join_ranges(stored.collect())
+        let mut blocks = Vec::new();
+        let mut pages: Vec<Arc<DirPage>> = Vec::new();
+        for &(entry, ref range) in requests {
+            if entry >= self.entry_count || range.is_empty() {
+                continue;
             }
-            ClusterDir::Slots(s) => {
-                let mut stored = Vec::new();
-                for &(entry, ref range) in requests {
-                    if entry >= self.entry_count || range.is_empty() {
-                        continue;
-                    }
-                    if entry == 0 {
-                        let range = range.start..range.end.min(s.rep_bases);
-                        let whole = s.rep_bases <= WHOLE_BASES
-                            && self.decoded.contains(self.id, Block::Whole(0));
-                        if !range.is_empty() && !whole {
-                            for t in range.start / self.tile..=(range.end - 1) / self.tile {
-                                if !self.decoded.contains(self.id, Block::Rep(t as usize)) {
-                                    stored.push(self.rep_at.get(t as usize));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let p = (entry - 1) / SLOT_PAGE;
-                    let Some(page) = self.cached_page(p) else {
-                        if p < s.page_at.len() {
-                            stored.push(s.page_at.get(p));
-                        }
-                        continue;
-                    };
-                    let Ok(bases) = page.slot_len(entry) else {
-                        continue;
-                    };
-                    let range = range.start..range.end.min(bases);
-                    let whole =
-                        bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
-                    if !range.is_empty() && !whole {
-                        let local = entry - page.first_member;
-                        if self.local {
-                            let slices = self.slice_blocks_in(
-                                &page.index,
-                                &page.literals,
-                                local,
-                                entry,
-                                &range,
-                            );
-                            let single = slices.len() == 1;
-                            for &block in &slices {
-                                if let Block::Slice(t, _) = block {
-                                    if let Some(slice) = self.cached_slice(block) {
-                                        if slice.pieces_of(entry, &range).next().is_some()
-                                            && !self.decoded.contains(self.id, Block::Rep(t))
-                                        {
-                                            stored.push(self.rep_at.get(t));
-                                        }
-                                    } else {
-                                        stored.push(self.stored_in(block, Some(&page)));
-                                        if single && !self.decoded.contains(self.id, Block::Rep(t))
-                                        {
-                                            stored.push(self.rep_at.get(t));
-                                        }
-                                    }
-                                }
-                            }
-                            for t in self.literal_tiles_in(&page.literals, local, &range) {
-                                let block = Block::Literal(t);
-                                if !self.decoded.contains(self.id, block) {
-                                    stored.push(self.stored_in(block, Some(&page)));
-                                }
-                            }
-                        } else {
-                            for block in
-                                self.blocks_in(&page.index, &page.literals, local, entry, &range)
-                            {
-                                if !self.decoded.contains(self.id, block) {
-                                    stored.push(self.stored_in(block, Some(&page)));
-                                }
-                            }
-                        }
-                    }
+            // A page that came with the header takes a decode and no read.
+            let page = match self.page_for(entry, !self.held_pages.is_empty()) {
+                Ok(page) if page.is_some() || entry == 0 => page,
+                _ => {
+                    blocks.extend(self.page_of(entry).map(Block::Page));
+                    continue;
                 }
-                join_ranges(stored)
+            };
+            let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
+                continue;
+            };
+            // Hints pad their windows, so ranges are cut at the entry end.
+            let range = range.start..range.end.min(bases);
+            let whole = bases <= WHOLE_BASES && self.decoded.contains(self.id, Block::Whole(entry));
+            if range.is_empty() || whole {
+                continue;
+            }
+            let Some(page) = page else {
+                blocks.extend(self.rep_blocks(&range));
+                continue;
+            };
+            blocks.extend(self.missing_blocks(entry, &page, &range));
+            if pages.last().is_none_or(|last| !Arc::ptr_eq(last, &page)) {
+                pages.push(page);
             }
         }
+        blocks.sort_unstable();
+        blocks.dedup();
+        let stored = (blocks.into_iter())
+            .filter(|&block| !self.decoded.contains(self.id, block))
+            .map(|block| match block {
+                Block::Slice(t, group) => (pages.iter())
+                    .find_map(|page| page.slices.find(t, group))
+                    .unwrap_or(0..0),
+                block => self.stored_in(block, None),
+            });
+        join_ranges(stored.collect())
+    }
+
+    /// The blocks that a read of bases `range` of member `entry` needs, as far as decoded slices
+    /// tell: another slice may copy any tile that its rows list, so that one round asks for all.
+    fn missing_blocks(&self, entry: usize, page: &DirPage, range: &Range<u64>) -> Vec<Block> {
+        let Ok((index, literals, local)) = self.member_tables(entry, Some(page)) else {
+            return Vec::new();
+        };
+        let mut blocks = self.blocks_in(index, literals, local, entry, range);
+        let slices: Vec<(usize, Arc<SliceIndex>)> = (blocks.iter())
+            .filter_map(|&block| match block {
+                Block::Slice(t, _) => Some((t, self.cached_slice(block)?)),
+                _ => None,
+            })
+            .collect();
+        blocks.retain(|block| match block {
+            Block::Rep(t) => (slices.iter())
+                .find(|(tile, _)| tile == t)
+                .is_none_or(|(_, slice)| slice.copies_tile(entry, range)),
+            _ => true,
+        });
+        blocks
+    }
+
+    /// The reference tiles that hold bases `range` of the representative.
+    fn rep_blocks(&self, range: &Range<u64>) -> impl Iterator<Item = Block> + use<> {
+        let tiles = range.start / self.tile..=(range.end - 1) / self.tile;
+        tiles.map(|t| Block::Rep(t as usize))
     }
 
     /// The stored byte ranges that `read_slot` of these slot ranges needs, as for entries.
@@ -4217,52 +3946,33 @@ impl ClusterSequence {
         self.plan_reads(requests)
     }
 
-    /// Uncached `SlotPage` indices and stored pack-relative ranges touched by `requests`.
+    /// The directory pages that `requests` touch and that are not decoded, with their places. Those
+    /// that came with the header are decoded at once.
     pub(crate) fn missing_pages(
         &self,
         requests: &[(usize, Range<u64>)],
     ) -> Vec<(usize, Range<u64>)> {
-        let ClusterDir::Slots(s) = &self.dir else {
-            return Vec::new();
-        };
-        let mut pages = Vec::new();
-        for &(entry, ref range) in requests {
-            if entry == 0 || entry >= self.entry_count || range.is_empty() {
-                continue;
-            }
-            let p = (entry - 1) / SLOT_PAGE;
-            if p < s.page_at.len() && self.cached_page(p).is_none() {
-                pages.push(p);
-            }
-        }
+        let mut pages: Vec<usize> = (requests.iter())
+            .filter(|(entry, range)| *entry < self.entry_count && !range.is_empty())
+            .filter_map(|&(entry, _)| self.page_of(entry))
+            .collect();
         pages.sort_unstable();
         pages.dedup();
-        pages.into_iter().map(|p| (p, s.page_at.get(p))).collect()
+        pages.retain(|&page| match self.held_pages.is_empty() {
+            true => self.cached_page(page).is_none(),
+            false => self.dir_page(page).is_err(),
+        });
+        let place = |page: usize| (page, self.page_at.get(page));
+        pages.into_iter().map(place).collect()
     }
 
-    /// Decodes a pre-fetched `SlotPage` into `DecodedCache`; ignores errors for demand reads.
+    /// Decodes a pre-fetched directory page into the cache; ignores errors for demand reads.
     pub(crate) fn install_page(&self, page: usize, stored: &[u8]) {
         if self.cached_page(page).is_some() {
             return;
         }
         if let Ok(decoded) = self.decode_page(page, stored) {
-            self.decoded
-                .insert((self.id, Block::Page(page)), Decoded::Page(decoded));
-        }
-    }
-
-    /// Reads and caches `SlotPage` `page` via one positional read; ignores errors for demand reads.
-    pub(crate) fn warm_page(&self, page: usize) {
-        let ClusterDir::Slots(s) = &self.dir else {
-            return;
-        };
-        if page >= s.page_at.len() || self.cached_page(page).is_some() {
-            return;
-        }
-        let range = s.page_at.get(page);
-        let mut buf = vec![0u8; (range.end - range.start) as usize];
-        if self.source.read_exact_at(range.start, &mut buf).is_ok() {
-            self.install_page(page, &buf);
+            self.keep(Block::Page(page), Decoded::Page(decoded));
         }
     }
 
@@ -4270,22 +3980,19 @@ impl ClusterSequence {
     pub(crate) fn missing_slices(
         &self,
         requests: &[(usize, Range<u64>)],
-    ) -> Vec<(usize, usize, Option<usize>, Range<u64>)> {
+    ) -> Vec<(usize, usize, usize, Range<u64>)> {
         let mut items = Vec::new();
         for &(entry, ref range) in requests {
             if entry == 0 || entry >= self.entry_count || range.is_empty() {
                 continue;
             }
-            let (page_idx, page) = match &self.dir {
-                ClusterDir::Contigs(_) => (None, None),
-                ClusterDir::Slots(_) => {
-                    let p = (entry - 1) / SLOT_PAGE;
-                    let Some(page) = self.cached_page(p) else {
-                        continue;
-                    };
-                    (Some(p), Some(page))
-                }
+            let Some(page_idx) = self.page_of(entry) else {
+                continue;
             };
+            let Some(page) = self.cached_page(page_idx) else {
+                continue;
+            };
+            let page = Some(page);
             let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
                 continue;
             };
@@ -4312,48 +4019,37 @@ impl ClusterSequence {
         items
     }
 
-    /// Decodes a pre-fetched slice block into `DecodedCache::meta`; ignores errors for demand reads.
+    /// Decodes a pre-fetched slice, whose members lie on page `page_idx`, into the cache; leaves
+    /// errors to demand reads.
     pub(crate) fn install_slice(
         &self,
-        tile: usize,
-        group: usize,
-        page_idx: Option<usize>,
+        (tile, group): (usize, usize),
+        page_idx: usize,
         stored: &[u8],
     ) {
         let block = Block::Slice(tile, group);
         if self.cached_slice(block).is_some() {
             return;
         }
-        let page = match page_idx {
-            Some(p) => match self.cached_page(p) {
-                Some(page) => Some(page),
-                None => return,
-            },
-            None => None,
+        let Some(page) = self.cached_page(page_idx) else {
+            return;
         };
-        if let Ok(slice) = SliceIndex::decode(self, (tile, group), stored, page.as_deref()) {
-            self.decoded.insert((self.id, block), Decoded::Slice(slice));
+        if let Ok(slice) = self.decode_block_with(block, stored, Some(&page)) {
+            self.keep(block, slice);
         }
     }
 
-    /// Exact uncached `Rep` (`is_lit == false`) and `Literal` (`is_lit == true`) tiles referenced
-    /// by `requests` from resident `SlotPage` and `SliceIndex` metadata: `(is_lit, tile, range)`.
-    pub(crate) fn needed_tiles(
-        &self,
-        requests: &[(usize, Range<u64>)],
-    ) -> Vec<(bool, usize, Range<u64>)> {
-        let mut tiles = Vec::new();
+    /// The tiles that `requests` read and that are not decoded, as far as decoded pages and
+    /// slices tell, each once with the windows that read it.
+    pub(crate) fn needed_tiles(&self, requests: &[(usize, Range<u64>)]) -> Vec<TileRead> {
+        let mut blocks = Vec::new();
         for &(entry, ref range) in requests {
             if entry >= self.entry_count || range.is_empty() {
                 continue;
             }
-            let page = match &self.dir {
-                ClusterDir::Contigs(_) => None,
-                ClusterDir::Slots(_) if entry == 0 => None,
-                ClusterDir::Slots(_) => match self.cached_page((entry - 1) / SLOT_PAGE) {
-                    Some(page) => Some(page),
-                    None => continue,
-                },
+            let page = match self.page_for(entry, false) {
+                Ok(page) if page.is_some() || entry == 0 => page,
+                _ => continue,
             };
             let Ok(bases) = self.slot_bases(entry, page.as_deref()) else {
                 continue;
@@ -4362,80 +4058,113 @@ impl ClusterSequence {
             if range.is_empty() {
                 continue;
             }
-            if entry == 0 {
-                for t in range.start / self.tile..=(range.end - 1) / self.tile {
-                    let t = t as usize;
-                    if !self.decoded.contains(self.id, Block::Rep(t)) {
-                        tiles.push((false, t, self.rep_at.get(t)));
-                    }
-                }
-                continue;
-            }
             let Ok((index, literals, local)) = self.member_tables(entry, page.as_deref()) else {
+                blocks.extend(self.rep_blocks(&range));
                 continue;
             };
             for block in self.slice_blocks_in(index, literals, local, entry, &range) {
                 if let (Block::Slice(t, _), Some(slice)) = (block, self.cached_slice(block))
-                    && slice.pieces_of(entry, &range).next().is_some()
-                    && !self.decoded.contains(self.id, Block::Rep(t))
+                    && slice.copies_tile(entry, &range)
                 {
-                    tiles.push((false, t, self.rep_at.get(t)));
+                    blocks.push(Block::Rep(t));
                 }
             }
-            for t in self.literal_tiles_in(literals, local, &range) {
-                if !self.decoded.contains(self.id, Block::Literal(t)) {
-                    tiles.push((true, t, self.lit_tiles.get(t)));
-                }
-            }
+            let tiles = self.literal_tiles_in(literals, local, &range);
+            blocks.extend(tiles.into_iter().map(Block::Literal));
         }
-        tiles.sort_unstable_by_key(|&(is_lit, t, _)| (is_lit, t));
-        tiles.dedup_by_key(|item| (item.0, item.1));
-        tiles
+        blocks.sort_unstable();
+        (blocks.chunk_by(|a, b| a == b))
+            .filter(|same| !self.decoded.contains(self.id, same[0]))
+            .filter_map(|same| self.tile_read(same[0], same.len()))
+            .collect()
     }
 
-    /// Decodes one pre-fetched `Rep` or `Literal` tile; caches `Rep` (and repeat `Literal`) tiles
-    /// in `DecodedCache::tiles`, returning decoded `Literal` tiles for temporary entry holding.
-    pub(crate) fn decode_tile_block(
+    /// How a read-ahead reads tile `block`, which `windows` windows need.
+    fn tile_read(&self, block: Block, windows: usize) -> Option<TileRead> {
+        let range = self.stored_in(block, None);
+        let (literal, tile, raw) = match block {
+            Block::Rep(tile) => (false, tile, self.is_raw_rep(tile)),
+            Block::Literal(tile) => {
+                let raw = self.lit_bases(tile).div_ceil(4) + 5;
+                (true, tile, range.end - range.start == raw)
+            }
+            _ => return None,
+        };
+        Some(TileRead {
+            literal,
+            tile,
+            range,
+            lent: raw && self.local && use_mmap(self.source.as_ref()),
+            windows,
+        })
+    }
+
+    /// Bases of pooled literal tile `tile`.
+    fn lit_bases(&self, tile: usize) -> u64 {
+        (self.lit_total - tile as u64 * self.tile).min(self.tile)
+    }
+
+    /// Whether every byte of the cluster is on a local source.
+    pub(crate) fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// Decodes a pre-fetched tile, literal or of the reference. Reference tiles stay in the
+    /// cache, as do literal ones with `keep` or when read again; others are given back.
+    pub(crate) fn install_tile(
         &self,
-        is_lit: bool,
-        tile: usize,
+        (literal, tile): (bool, usize),
         stored: &[u8],
-    ) -> Option<Arc<[u8]>> {
-        let block = if is_lit {
-            Block::Literal(tile)
-        } else {
-            Block::Rep(tile)
+        keep: bool,
+    ) -> Option<TileBytes> {
+        let block = match literal {
+            true => Block::Literal(tile),
+            false => Block::Rep(tile),
         };
-        if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, block) {
-            return is_lit.then_some(packed);
-        }
-        let bases = if is_lit {
-            (self.lit_total - tile as u64 * self.tile).min(self.tile)
-        } else {
-            self.tile_bases(tile)
+        let codes = match self.decoded.get_block(self.id, block) {
+            Some(Decoded::Tile(codes)) => codes,
+            _ => {
+                let Ok(Decoded::Tile(codes)) = self.decode_block_with(block, stored, None) else {
+                    return None;
+                };
+                if !literal || keep || self.decoded.touch_super(self.id, 1, tile) {
+                    self.keep(block, Decoded::Tile(codes.clone()));
+                }
+                codes
+            }
         };
-        let models = self.models().ok()?;
-        let packed = decode_tile_models(stored, bases as usize, models).ok()?;
-        if packed.len() as u64 != bases.div_ceil(4) {
-            return None;
-        }
-        let arc: Arc<[u8]> = packed.into();
-        if !is_lit || self.decoded.touch_super(self.id, 1, tile) {
-            self.decoded
-                .insert((self.id, block), Decoded::Tile(Arc::clone(&arc)));
-        }
-        is_lit.then_some(arc)
+        (literal && !keep).then_some(codes)
     }
 
-    /// The blocks of one entry range, sorted, found in the resident directory alone.
+    /// Keeps a decoded block of this cluster in the shared cache until the cache drops it or
+    /// `release` does.
+    fn keep(&self, block: Block, data: Decoded) {
+        self.decoded.insert((self.id, block), data);
+        let mut kept = lock(&self.kept);
+        if kept.len() >= KEPT_BLOCKS && kept.len() == kept.capacity() {
+            kept.sort_unstable();
+            kept.dedup();
+            kept.retain(|&block| self.decoded.contains(self.id, block));
+        }
+        kept.push(block);
+    }
+
+    /// Drops every decoded block of this cluster from the shared cache: a search that is done
+    /// with all its windows will not read them again.
+    pub(crate) fn release(&self) {
+        for block in std::mem::take(&mut *lock(&self.kept)) {
+            self.decoded.remove(self.id, block);
+        }
+    }
+
+    /// The blocks of one entry range, sorted.
     #[cfg(test)]
     fn blocks(&self, entry: usize, range: &Range<u64>) -> Vec<Block> {
-        if entry == 0 {
-            let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
-            return (first..=last).map(|t| Block::Rep(t as usize)).collect();
+        let page = self.page_for(entry, true).unwrap();
+        match self.member_tables(entry, page.as_deref()) {
+            Ok((index, literals, local)) => self.blocks_in(index, literals, local, entry, range),
+            Err(_) => self.rep_blocks(range).collect(),
         }
-        let dir = self.contigs_dir();
-        self.blocks_in(&dir.index, &dir.literals, entry, entry, range)
     }
 
     /// The blocks of one member range, sorted, found in its tile index and literal table alone.
@@ -4520,27 +4249,24 @@ impl ClusterSequence {
         tiles
     }
 
-    /// The stored range of a block, consulting `page` for slices of a slot pack.
+    /// The stored range of a block; slices are found in the page of their group.
     #[cfg(test)]
     fn stored(&self, block: Block) -> Range<u64> {
-        self.stored_in(block, None)
+        let page = match block {
+            Block::Slice(_, group) => self.dir_page(group * self.group / self.page_len).ok(),
+            _ => None,
+        };
+        self.stored_in(block, page.as_deref())
     }
 
-    fn stored_in(&self, block: Block, page: Option<&SlotPage>) -> Range<u64> {
+    fn stored_in(&self, block: Block, page: Option<&DirPage>) -> Range<u64> {
         match block {
-            Block::Page(p) => match &self.dir {
-                ClusterDir::Slots(s) if p < s.page_at.len() => s.page_at.get(p),
-                _ => 0..0,
-            },
+            Block::Page(page) if page < self.page_at.len() => self.page_at.get(page),
+            Block::Page(_) => 0..0,
             Block::Rep(t) => self.rep_at.get(t),
-            Block::Slice(t, group) => match (&self.dir, page) {
-                (ClusterDir::Contigs(c), _) => c
-                    .slices
-                    .find(t, group)
-                    .map_or(0..0, |at| c.slices.stored(at)),
-                (ClusterDir::Slots(_), Some(p)) => p.slices.find(t, group).unwrap_or(0..0),
-                (ClusterDir::Slots(_), None) => 0..0,
-            },
+            Block::Slice(t, group) => {
+                (page.and_then(|page| page.slices.find(t, group))).unwrap_or(0..0)
+            }
             Block::Literal(at) => self.lit_tiles.get(at),
             Block::Whole(_) | Block::Super(_, _) => 0..0,
         }
@@ -4563,7 +4289,7 @@ impl ClusterSequence {
     fn decode_slice(
         &self,
         block: Block,
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
     ) -> Result<Arc<SliceIndex>, IndexError> {
         let decoded = self.decode_with(&[block], page)?;
         match decoded.into_iter().next() {
@@ -4573,15 +4299,10 @@ impl ClusterSequence {
     }
 
     /// The decoded blocks, from the cache or read in one request of joined ranges and decoded.
-    #[cfg(test)]
-    fn decode(&self, blocks: &[Block]) -> Result<Vec<Decoded>, IndexError> {
-        self.decode_with(blocks, None)
-    }
-
     fn decode_with(
         &self,
         blocks: &[Block],
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
     ) -> Result<Vec<Decoded>, IndexError> {
         let mut found = self.cached(blocks);
         self.fill_with(blocks, &mut found, page, |_| true)?;
@@ -4605,7 +4326,7 @@ impl ClusterSequence {
         &self,
         blocks: &[Block],
         found: &mut [Option<Decoded>],
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         wanted: impl Fn(&Block) -> bool,
     ) -> Result<(), IndexError> {
         let missing = (found.iter_mut().zip(blocks))
@@ -4637,7 +4358,7 @@ impl ClusterSequence {
         let mut own = own.into_iter();
         self.read_each_with(&claim.blocks, page, |block, data| {
             if let Some((slot, flight)) = own.next() {
-                self.decoded.insert((self.id, block), data.clone());
+                self.keep(block, data.clone());
                 let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
@@ -4662,12 +4383,25 @@ impl ClusterSequence {
     fn read_each_with(
         &self,
         blocks: &[Block],
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
         mut put: impl FnMut(Block, Decoded),
     ) -> Result<(), IndexError> {
         let mut lent = 0;
+        // Pages come first in block order, so a held one never waits for a read.
+        while let Some(&Block::Page(at)) = blocks.get(lent)
+            && !self.held_pages.is_empty()
+        {
+            let range = self.page_at.get(at);
+            let from = (range.start - self.page_at.get(0).start) as usize;
+            let held = &self.held_pages[from..from + (range.end - range.start) as usize];
+            put(
+                blocks[lent],
+                self.decode_block_with(blocks[lent], held, None)?,
+            );
+            lent += 1;
+        }
         if use_mmap(self.source.as_ref()) {
-            for &block in blocks {
+            for &block in &blocks[lent..] {
                 let range = self.stored_in(block, page);
                 let mut data = None;
                 let mut decode =
@@ -4698,27 +4432,51 @@ impl ClusterSequence {
         &self,
         block: Block,
         stored: &[u8],
-        page: Option<&SlotPage>,
+        page: Option<&DirPage>,
     ) -> Result<Decoded, IndexError> {
         let bases = match block {
             Block::Page(p) => return self.decode_page(p, stored).map(Decoded::Page),
             Block::Slice(t, group) => {
-                return SliceIndex::decode(self, (t, group), stored, page).map(Decoded::Slice);
+                return self
+                    .decode_slice_block((t, group), stored, page)
+                    .map(Decoded::Slice);
             }
             Block::Whole(_) | Block::Super(_, _) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
-            Block::Literal(at) => (self.lit_total - at as u64 * self.tile).min(self.tile),
+            Block::Literal(at) => self.lit_bases(at),
         };
         let models = self.models()?;
         let packed = decode_tile_models(stored, bases as usize, models)?;
         if packed.len() as u64 != bases.div_ceil(4) {
             return Err(layout_wrong());
         }
-        Ok(Decoded::Tile(packed.into()))
+        Ok(Decoded::Tile(TileBytes::from(packed)))
+    }
+
+    /// Decodes the slice of a tile and member group, whose members all lie on `page`.
+    fn decode_slice_block(
+        &self,
+        (t, group): (usize, usize),
+        stored: &[u8],
+        page: Option<&DirPage>,
+    ) -> Result<Arc<SliceIndex>, IndexError> {
+        if stored.is_empty() {
+            return Err(slices_wrong());
+        }
+        let page = page.ok_or_else(layout_wrong)?;
+        let bases_of = |member: u32| {
+            let member = member as usize;
+            match member > 0 && (member - 1) / self.group == group {
+                true => page.member_len(member),
+                false => Err(layout_wrong()),
+            }
+        };
+        let bytes = decode_block(stored, BLOCK_LIMIT)?;
+        SliceIndex::decode(&bytes, self.tile_bases(t), bases_of).map(Arc::new)
     }
 
     /// Reads all blocks in one request of joined ranges, so they arrive in one round trip.
-    fn fetch_with(&self, blocks: &[Block], page: Option<&SlotPage>) -> Result<Fetched, IndexError> {
+    fn fetch_with(&self, blocks: &[Block], page: Option<&DirPage>) -> Result<Fetched, IndexError> {
         let ranges: Vec<Range<u64>> = blocks
             .iter()
             .map(|&block| self.stored_in(block, page))
@@ -4755,7 +4513,9 @@ impl ClusterSequence {
         for (index, data) in decoded.iter().enumerate() {
             if let Decoded::Slice(slice) = data {
                 let pieces = slice.pieces_of(entry, range);
-                parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(index, *p))));
+                parts.extend(
+                    pieces.map(|(at, p)| (p.start.max(range.start), Part::Piece(index, at))),
+                );
             }
         }
         let spans = literals.spans_of(local);
@@ -4773,20 +4533,20 @@ impl ClusterSequence {
                 return Err(coverage_wrong());
             }
             match part {
-                Part::Piece(index, piece) => {
+                Part::Piece(index, at) => {
                     let (Block::Slice(t, _), Decoded::Slice(slice)) =
                         (blocks[index], &decoded[index])
                     else {
                         return Err(layout_wrong());
                     };
+                    let (window, copies) = slice.window_of(at, range);
                     let found = blocks.binary_search(&Block::Rep(t));
-                    let Some(Decoded::Tile(tile)) = found.ok().map(|index| &decoded[index]) else {
-                        return Err(layout_wrong());
+                    let tile = match found.ok().map(|index| &decoded[index]) {
+                        Some(Decoded::Tile(tile)) => &tile[..],
+                        _ if !copies => &[],
+                        _ => return Err(layout_wrong()),
                     };
-                    let end = range.end.min(piece.start + u64::from(piece.length));
-                    let window = start - piece.start..end - piece.start;
-                    let script = (slice.script(&piece), &slice.inserted[..]);
-                    append_piece(tile, &piece, script, window, out);
+                    slice.append(tile, at, &window, out);
                 }
                 Part::Literal(at) => {
                     self.append_literal(literals, local, at, range, blocks, decoded, out)?;
@@ -4847,22 +4607,14 @@ fn verified_bits(tiles: usize) -> Box<[AtomicU64]> {
         .into_boxed_slice()
 }
 
-/// Decodes a raw or zstd-compressed serialized `ModelBank` into its tile models.
-fn parse_model_bytes(bytes: &[u8], compressed: bool) -> Result<Vec<MarkovModel>, IndexError> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+/// Decodes a zstd-compressed serialized `ModelBank` into its tile models.
+fn parse_model_bytes(bytes: &[u8]) -> Result<Vec<MarkovModel>, IndexError> {
+    let raw = zstd_decompress(bytes, 16 << 10).map_err(|_| layout_wrong())?;
+    let (bank, used) = ModelBank::from_bytes(&raw).map_err(|_| layout_wrong())?;
+    match used == raw.len() {
+        true => Ok(bank.into_models()),
+        false => Err(layout_wrong()),
     }
-    let wrong = layout_wrong;
-    let raw = if compressed {
-        std::borrow::Cow::Owned(zstd_decompress(bytes, 16 << 10).map_err(|_| wrong())?)
-    } else {
-        std::borrow::Cow::Borrowed(bytes)
-    };
-    let (bank, used) = ModelBank::from_bytes(&raw).map_err(|_| wrong())?;
-    if used != raw.len() {
-        return Err(wrong());
-    }
-    Ok(bank.into_models())
 }
 
 /// The stored bytes of blocks read together: the range of each block, and the joined reads
@@ -4888,9 +4640,9 @@ impl Fetched {
     }
 }
 
-/// One part of a member read: a piece of the slice at a block index, or a literal span.
+/// One part of a member read: the slice at a block index and its piece, or a literal span.
 enum Part {
-    Piece(usize, Placed),
+    Piece(usize, usize),
     Literal(usize),
 }
 
@@ -4900,19 +4652,20 @@ const DECODED_SHARDS: usize = 16;
 const TOUCH_WORDS: usize = 1_024;
 const L0_SLOTS: usize = 64;
 
-/// Weak reference mirror of `Decoded` for the lock-free thread-local L0 cache; never pins memory.
+/// Weak reference mirror of `Decoded` for the lock-free thread-local L0 cache. A weak handle keeps
+/// the allocation of its `Arc`, so each kind holds its bulk behind a pointer that eviction frees.
 enum WeakDecoded {
-    Page(Weak<SlotPage>),
-    Tile(Weak<[u8]>),
+    Page(Weak<DirPage>),
+    Tile(Weak<TileCodes>),
     Slice(Weak<SliceIndex>),
-    Whole(Weak<[Arc<[u8]>]>),
+    Whole(Weak<[TileBytes]>),
 }
 
 impl WeakDecoded {
     fn from_decoded(data: &Decoded) -> Self {
         match data {
             Decoded::Page(p) => Self::Page(Arc::downgrade(p)),
-            Decoded::Tile(t) => Self::Tile(Arc::downgrade(t)),
+            Decoded::Tile(t) => Self::Tile(Arc::downgrade(&t.0)),
             Decoded::Slice(s) => Self::Slice(Arc::downgrade(s)),
             Decoded::Whole(w) => Self::Whole(Arc::downgrade(w)),
         }
@@ -4921,7 +4674,7 @@ impl WeakDecoded {
     fn upgrade(&self) -> Option<Decoded> {
         match self {
             Self::Page(p) => p.upgrade().map(Decoded::Page),
-            Self::Tile(t) => t.upgrade().map(Decoded::Tile),
+            Self::Tile(t) => t.upgrade().map(|codes| Decoded::Tile(TileBytes(codes))),
             Self::Slice(s) => s.upgrade().map(Decoded::Slice),
             Self::Whole(w) => w.upgrade().map(Decoded::Whole),
         }
@@ -4962,7 +4715,7 @@ fn l0_slot(cache_id: u64, id: u64, block: Block) -> usize {
 }
 
 /// Decoded cluster blocks partitioned between metadata (`Page`/`Slice`) and sequence tiles so
-/// hot tile traffic cannot evict `SlotPage` or `SliceIndex` tables within one shared budget.
+/// hot tile traffic cannot evict `DirPage` or `SliceIndex` tables within one shared budget.
 pub(crate) struct DecodedCache {
     cache_id: u64,
     meta: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
@@ -5092,7 +4845,7 @@ impl DecodedCache {
     }
 
     /// Returns a cached decoded superblock of `entry` on `shard`, if resident.
-    pub(super) fn get_super(&self, shard: u64, entry: u32, sb: usize) -> Option<Arc<[u8]>> {
+    pub(super) fn get_super(&self, shard: u64, entry: u32, sb: usize) -> Option<TileBytes> {
         let found = self.tiles.get()?.get(&(shard, Block::Super(entry, sb)))?;
         match found.value() {
             Decoded::Tile(packed) => Some(packed.clone()),
@@ -5125,7 +4878,7 @@ impl DecodedCache {
     }
 
     /// Inserts a decoded superblock of `entry` on `shard` into the cache if it fits.
-    pub(super) fn put_super(&self, shard: u64, entry: u32, sb: usize, data: Arc<[u8]>) {
+    pub(super) fn put_super(&self, shard: u64, entry: u32, sb: usize, data: TileBytes) {
         self.insert((shard, Block::Super(entry, sb)), Decoded::Tile(data));
     }
 
@@ -5138,6 +4891,12 @@ impl DecodedCache {
             return;
         }
         self.pool_init(meta).insert(key, data);
+    }
+
+    fn remove(&self, id: u64, block: Block) {
+        if let Some(cache) = self.pool_get(Self::is_meta(block)) {
+            cache.remove(&(id, block));
+        }
     }
 
     pub(crate) fn limit_bytes(&self) -> usize {
@@ -5173,109 +4932,52 @@ fn decoded_with(bytes: usize) -> foyer::Cache<(u64, Block), Decoded> {
         .build()
 }
 
-/// Like `exact_chain`, over sorted pieces of one reference tile starting at `tile_start`.
-fn exact_tile_span<'a>(
-    mut pieces: impl Iterator<Item = &'a Placed>,
-    tile_start: u64,
-    range: &Range<u64>,
-) -> Option<ExactSpan> {
-    let first = pieces.next()?;
-    if first.script != 0 || first.start > range.start {
-        return None;
-    }
-    let reverse = first.flags & REVERSE != 0;
-    let pos = |piece: &Placed, at: u64| {
-        let rep = tile_start + u64::from(piece.rep_start);
-        match reverse {
-            true => rep + u64::from(piece.rep_length) - 1 - (at - piece.start),
-            false => rep + (at - piece.start),
-        }
-    };
-    let start_rep = pos(first, range.start);
-    let end = (first.start + u64::from(first.length)).min(range.end);
-    let mut expect = end;
-    let mut last = pos(first, end - 1);
-    if expect != range.end {
-        for piece in pieces {
-            let p_end = piece.start + u64::from(piece.length);
-            let ends = (piece.start.max(range.start), p_end.min(range.end));
-            if piece.script != 0 || (piece.flags & REVERSE != 0) != reverse || ends.0 != expect {
-                return None;
-            }
-            let here = pos(piece, ends.0);
-            let next = if reverse {
-                last.wrapping_sub(1)
-            } else {
-                last + 1
-            };
-            if next != here {
-                return None;
-            }
-            (expect, last) = (ends.1, pos(piece, ends.1 - 1));
-        }
-        if expect != range.end {
-            return None;
-        }
-    }
-    Some(match reverse {
-        true => ExactSpan {
-            reverse,
-            start: last,
-            end: start_rep + 1,
-        },
-        false => ExactSpan {
-            reverse,
-            start: start_rep,
-            end: last + 1,
-        },
-    })
+/// The reference bases that pieces of a member copy without a change, one after the other.
+#[derive(Default)]
+struct CopyChain {
+    span: Option<ExactSpan>,
+    /// Member position past the last copied base.
+    end: u64,
 }
 
-/// The reference bases that a chain of pieces (sorted, with the start of their tile) copies
-/// for member bases `range`, if they are exact, on one strand and follow each other.
-fn exact_chain(chain: &[(Placed, u64)], range: &Range<u64>) -> Option<ExactSpan> {
-    let (first, _) = chain.first()?;
-    let reverse = first.flags & REVERSE != 0;
-    // The reference position of a member base inside a piece.
-    let position = |(piece, tile): &(Placed, u64), at: u64| {
-        let rep = tile + u64::from(piece.rep_start);
-        match reverse {
-            true => rep + u64::from(piece.rep_length) - 1 - (at - piece.start),
-            false => rep + (at - piece.start),
+impl CopyChain {
+    /// Adds what piece `at` of `slice`, whose tile starts at `tile_start`, has of member bases
+    /// `range`. False when it changes any, or copies bases that do not follow those before.
+    fn push(&mut self, slice: &SliceIndex, at: usize, tile_start: u64, range: &Range<u64>) -> bool {
+        let (window, _) = slice.window_of(at, range);
+        let start = self.span.map_or(range.start, |_| self.end);
+        let Some(copied) = slice
+            .copied(at, window.clone())
+            .filter(|_| window.start == start)
+        else {
+            return false;
+        };
+        let (from, to) = (
+            tile_start + u64::from(copied.start),
+            tile_start + u64::from(copied.end),
+        );
+        let reverse = slice.reversed(at);
+        self.end = window.end;
+        match &mut self.span {
+            None => {
+                self.span = Some(ExactSpan {
+                    reverse,
+                    start: from,
+                    end: to,
+                });
+            }
+            Some(span) if span.reverse != reverse => return false,
+            Some(span) if reverse && to == span.start => span.start = from,
+            Some(span) if !reverse && from == span.end => span.end = to,
+            Some(_) => return false,
         }
-    };
-    let mut expect = range.start;
-    let mut last: Option<u64> = None;
-    for link in chain {
-        let piece = &link.0;
-        let end = piece.start + u64::from(piece.length);
-        let ends = (piece.start.max(range.start), end.min(range.end));
-        if piece.script != 0 || (piece.flags & REVERSE != 0) != reverse || ends.0 != expect {
-            return None;
-        }
-        let here = position(link, ends.0);
-        let next = last.map(|at| if reverse { at.wrapping_sub(1) } else { at + 1 });
-        if next.is_some_and(|next| next != here) {
-            return None;
-        }
-        (expect, last) = (ends.1, Some(position(link, ends.1 - 1)));
+        true
     }
-    if expect != range.end {
-        return None;
+
+    /// The copied reference bases, if they make all of `range`.
+    fn span_of(&self, range: &Range<u64>) -> Option<ExactSpan> {
+        self.span.filter(|_| self.end == range.end)
     }
-    let (start, end) = (position(&chain[0], range.start), last?);
-    Some(match reverse {
-        true => ExactSpan {
-            reverse,
-            start: end,
-            end: start + 1,
-        },
-        false => ExactSpan {
-            reverse,
-            start,
-            end: end + 1,
-        },
-    })
 }
 
 /// Where the bases of one entry are stored while encoding: per-row reference tiles, 2-bit
@@ -5300,32 +5002,6 @@ struct ContigMeta {
     input_order: Vec<u32>,
 }
 
-/// What describes the entries of a cluster beyond their placement, one kind for all of them:
-/// the contigs of whole entries, or the bases of each clean sequence of a slot pack.
-#[derive(Serialize, Deserialize)]
-enum Shapes {
-    Contigs(Vec<ContigMeta>),
-    Slots(Vec<u64>),
-}
-
-impl Shapes {
-    fn new(form: Form) -> Self {
-        match form {
-            Form::Contigs => Self::Contigs(Vec::new()),
-            Form::Slots => Self::Slots(Vec::new()),
-        }
-    }
-
-    fn push(&mut self, shape: Shape) -> Result<(), IndexError> {
-        match (self, shape) {
-            (Self::Contigs(metas), Shape::Contigs(meta, _)) => metas.push(meta),
-            (Self::Slots(bases), Shape::Slot(length)) => bases.push(length),
-            _ => return Err(layout_wrong()),
-        }
-        Ok(())
-    }
-}
-
 /// The shape of one entry while a cluster is encoded.
 enum Shape {
     Contigs(ContigMeta, Vec<Vec<u8>>),
@@ -5337,13 +5013,6 @@ impl Shape {
     fn set_order(&mut self, order: &[u32]) {
         if let Self::Contigs(meta, _) = self {
             meta.input_order = order.to_vec();
-        }
-    }
-
-    fn split_names(self) -> (Self, Vec<Vec<u8>>) {
-        match self {
-            Self::Contigs(meta, chunks) => (Self::Contigs(meta, Vec::new()), chunks),
-            Self::Slot(len) => (Self::Slot(len), Vec::new()),
         }
     }
 }
@@ -5370,130 +5039,55 @@ impl Form {
     }
 }
 
-/// The directory block: layout settings, stored bytes of every block, and the entries.
-#[derive(Serialize, Deserialize)]
-struct Directory {
-    tile_bases: u32,
-    group: u32,
-    /// Bases of the shared reference: the representative, then the new bases of members.
-    reference: u64,
-    /// Per reference tile: its stored bytes, raw-tile bitset, and nonempty slice count.
-    rep_tiles: Vec<u32>,
-    raw_rep_bits: Vec<u8>,
-    slice_counts: Vec<u32>,
-    /// The member groups of the nonempty slices of each tile that lacks some group: the first
-    /// absolute, then positive steps. Then the stored bytes of every slice, never zero.
-    slice_groups: Vec<u32>,
-    slice_bytes: Vec<u32>,
-    /// Stored bytes of every pooled literal tile after all reference tiles and slices.
-    literal_tiles: Vec<u32>,
-    /// Stored bytes of trailing 64-contig name chunks after literal tiles (empty in slot packs).
-    name_chunks: Vec<u32>,
-    /// Optional serialized shared `MarkovModel` for reference and literal tiles.
-    markov_model: Vec<u8>,
-    /// Entry shapes first so lengths are known before decoding columnar tile and literal streams.
-    shapes: Shapes,
-    /// Per `INDEX_BASES` row of entries 1..N: number of reference tiles.
-    row_counts: Vec<u32>,
-    /// Flattened reference tile ids: row firsts are zigzag-delta from previous row; rest are steps.
-    tile_steps: Vec<u32>,
-    /// Packed 2-bit slice-free certificate per `INDEX_BASES` row (`total_rows.div_ceil(4)` bytes).
-    row_certs: Vec<u8>,
-    /// Per entry 1..N: number of literal spans (entry 0 always has 0).
-    lit_counts: Vec<u32>,
-    /// Per literal span: length in bases.
-    lit_lens: Vec<u64>,
-    /// Per literal span: 0 = at 0, 1 = ends at entry length, 2+gap = gap after previous span.
-    lit_pos: Vec<u64>,
-}
-
-/// Compact root header of a `Form::Slots` pack (~1-4 KiB resident); 256-slot pages stay lazy.
+/// The directory block: layout settings and the stored bytes of every shared block and page.
 #[derive(Serialize, Deserialize)]
 struct PackHeader {
     tile_bases: u32,
     group: u32,
+    /// Bases of the shared reference: the representative, then the new bases of members.
     reference: u64,
     rep_bases: u64,
     entry_count: u32,
     lit_total: u64,
     page_sizes: Vec<u32>,
+    /// Per reference tile: its stored bytes, those of all its slices, and whether it is raw.
     rep_tiles: Vec<u32>,
     rep_slice_bytes: Vec<u32>,
     raw_rep_bits: Vec<u8>,
     literal_tiles: Vec<u32>,
+    /// Bytes of all name chunks, which end the file of whole entries.
+    names_bytes: u64,
     model_zstd: Vec<u8>,
 }
 
-/// Serialized body of one lazy 256-slot `SlotPage` block.
-#[derive(Serialize, Deserialize)]
-struct SlotPageSer {
+/// The stored form of a directory page: the members of whole slice groups, and in page 0 of
+/// whole entries first the contigs of the representative.
+#[derive(Default, Serialize, Deserialize)]
+struct StoredPage {
+    /// Where the literals and the names of the page start in the pool and the name chunks.
     pool_base: u64,
+    name_base: u64,
+    /// Whole entries: their contigs, and the stored bytes of their 64-contig name chunks.
+    metas: Vec<ContigMeta>,
+    name_chunks: Vec<u32>,
+    /// Slots: their bases.
     lengths: Vec<u64>,
+    /// Per `INDEX_BASES` row of each member: the number of reference tiles.
     row_counts: Vec<u32>,
+    /// Flattened reference tile ids: row firsts are zigzag-delta from previous row; rest are steps.
     tile_steps: Vec<u32>,
+    /// Packed 2-bit slice-free certificate per `INDEX_BASES` row (`total_rows.div_ceil(4)` bytes).
     row_certs: Vec<u8>,
     lit_counts: Vec<u32>,
     lit_lens: Vec<u64>,
+    /// Per literal span: 0 = at 0, 1 = ends at entry length, 2+gap = gap after previous span.
     lit_pos: Vec<u64>,
+    /// Per slice: its tile as a step, its group in the page, the bytes between it and the one
+    /// before, and its stored bytes.
     slice_tiles: Vec<u32>,
     slice_groups: Vec<u32>,
     slice_offs: Vec<u64>,
     slice_lens: Vec<u32>,
-}
-
-/// The postcard variant of `Shapes::Contigs`.
-const SHAPES_CONTIGS: u32 = 0;
-
-/// The postcard values of a directory that are not read yet, taken in the order of its fields.
-struct Values<'a>(&'a [u8]);
-
-impl<'a> Values<'a> {
-    #[inline(always)]
-    fn long(&mut self) -> Result<u64, IndexError> {
-        // Most values are tile steps and counts of one or two bytes.
-        let (value, used) = match *self.0 {
-            [low, ..] if low < 0x80 => (u64::from(low), 1),
-            [low, high, ..] if high < 0x80 => (u64::from(low & 0x7f) | u64::from(high) << 7, 2),
-            _ => u64::decode_var(self.0).ok_or_else(layout_wrong)?,
-        };
-        self.0 = &self.0[used..];
-        Ok(value)
-    }
-
-    #[inline(always)]
-    fn short(&mut self) -> Result<u32, IndexError> {
-        u32::try_from(self.long()?).map_err(|_| layout_wrong())
-    }
-
-    /// The length of a list. Each item takes a byte at least, so damage reserves no more.
-    fn count(&mut self) -> Result<usize, IndexError> {
-        let count = self.long()?;
-        match count <= self.0.len() as u64 {
-            true => Ok(count as usize),
-            false => Err(layout_wrong()),
-        }
-    }
-
-    fn list(&mut self) -> Result<Vec<u32>, IndexError> {
-        let count = self.count()?;
-        let mut items = Vec::with_capacity(count);
-        for _ in 0..count {
-            items.push(self.short()?);
-        }
-        Ok(items)
-    }
-
-    fn bytes(&mut self) -> Result<&'a [u8], IndexError> {
-        let count = self.count()?;
-        self.take(count)
-    }
-
-    /// The next `length` bytes.
-    fn take(&mut self, length: usize) -> Result<&'a [u8], IndexError> {
-        let (bytes, rest) = self.0.split_at_checked(length).ok_or_else(layout_wrong)?;
-        self.0 = rest;
-        Ok(bytes)
-    }
 }
 
 /// Compact `u32` sequence stored as `u16` while all values fit, promoting to `u32` on demand.
@@ -5619,30 +5213,19 @@ struct TileIndex {
 }
 
 impl TileIndex {
-    /// Decodes columnar `row_counts`, `tile_steps`, and `row_certs` for `lengths[len_range]` with
-    /// `pad_zero` leading empty entries (1 for whole-entry clusters, 0 for slot pages).
-    fn decode_from(
+    /// Decodes the row tile counts, tile steps, and certificates of the members with `lengths`.
+    fn decode(
         values: &mut Values<'_>,
         lengths: &Lengths,
-        len_range: Range<usize>,
-        pad_zero: usize,
         tiles: usize,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
-        let expected = len_range
-            .end
-            .checked_sub(len_range.start)
-            .ok_or_else(wrong)?;
-        let entries = pad_zero + expected;
-        let mut firsts = CompactU32::with_capacity(entries + 1);
-        for _ in 0..pad_zero {
-            firsts.push(0);
-        }
+        let mut firsts = CompactU32::with_capacity(lengths.len() + 1);
         let mut total_rows = 0u64;
-        for len_idx in len_range {
+        for entry in 0..lengths.len() {
             firsts.push(u32::try_from(total_rows).map_err(|_| wrong())?);
             total_rows = total_rows
-                .checked_add(lengths.at(len_idx).div_ceil(INDEX_BASES))
+                .checked_add(lengths.at(entry).div_ceil(INDEX_BASES))
                 .ok_or_else(wrong)?;
         }
         firsts.push(u32::try_from(total_rows).map_err(|_| wrong())?);
@@ -5676,8 +5259,8 @@ impl TileIndex {
             last_first = first;
             let mut prev = first;
             for _ in 1..count {
-                let next = ascending(Some(prev), values.short()?)
-                    .filter(|&t| (t as usize) < tiles)
+                let next = (prev.checked_add(values.short()?))
+                    .filter(|&t| t > prev && (t as usize) < tiles)
                     .ok_or_else(wrong)?;
                 tile_ids.push(next);
                 prev = next;
@@ -5697,14 +5280,6 @@ impl TileIndex {
             tiles: tile_ids,
             certs: cert_bytes.to_vec(),
         })
-    }
-
-    fn decode(
-        values: &mut Values<'_>,
-        lengths: &Lengths,
-        tiles: usize,
-    ) -> Result<Self, IndexError> {
-        Self::decode_from(values, lengths, 1..lengths.len(), 1, tiles)
     }
 
     /// 2-bit slice-free certificate (`CERT_EXACT`, `CERT_CONT`) of row `k` of `entry`.
@@ -5762,870 +5337,9 @@ impl TileIndex {
     }
 }
 
-/// Compact (`u16` group + `u32` offset relative to `base`) or wide storage of slice entries.
-enum SliceEntries {
-    Small {
-        base: u64,
-        groups: Vec<u16>,
-        starts: Vec<u32>,
-        lengths: Vec<u32>,
-    },
-    Large {
-        groups: Vec<u32>,
-        starts: Vec<u64>,
-        lengths: Vec<u32>,
-    },
-}
-
-/// The nonempty slices of each reference tile: tile t holds `rows[t]..rows[t + 1]`, with their
-/// member groups ascending, stored starts and stored lengths.
-struct SliceTable {
-    rows: Vec<u32>,
-    entries: SliceEntries,
-}
-
-impl SliceTable {
-    fn with_capacity(tiles: usize, slices: usize, base: u64, compact: bool) -> Self {
-        let mut rows = Vec::with_capacity(tiles + 1);
-        rows.push(0);
-        let entries = if compact {
-            SliceEntries::Small {
-                base,
-                groups: Vec::with_capacity(slices),
-                starts: Vec::with_capacity(slices),
-                lengths: Vec::with_capacity(slices),
-            }
-        } else {
-            SliceEntries::Large {
-                groups: Vec::with_capacity(slices),
-                starts: Vec::with_capacity(slices),
-                lengths: Vec::with_capacity(slices),
-            }
-        };
-        Self { rows, entries }
-    }
-
-    /// Adds a slice of the current tile.
-    fn push(&mut self, group: u32, start: u64, length: u32) -> Result<(), IndexError> {
-        match &mut self.entries {
-            SliceEntries::Small {
-                base,
-                groups,
-                starts,
-                lengths,
-            } => {
-                let g = u16::try_from(group).map_err(|_| layout_wrong())?;
-                let rel = start
-                    .checked_sub(*base)
-                    .and_then(|d| u32::try_from(d).ok())
-                    .ok_or_else(layout_wrong)?;
-                groups.push(g);
-                starts.push(rel);
-                lengths.push(length);
-            }
-            SliceEntries::Large {
-                groups,
-                starts,
-                lengths,
-            } => {
-                groups.push(group);
-                starts.push(start);
-                lengths.push(length);
-            }
-        }
-        Ok(())
-    }
-
-    fn len(&self) -> usize {
-        match &self.entries {
-            SliceEntries::Small { groups, .. } => groups.len(),
-            SliceEntries::Large { groups, .. } => groups.len(),
-        }
-    }
-
-    #[cfg(test)]
-    fn group_at(&self, at: usize) -> u32 {
-        match &self.entries {
-            SliceEntries::Small { groups, .. } => u32::from(groups[at]),
-            SliceEntries::Large { groups, .. } => groups[at],
-        }
-    }
-
-    #[cfg(test)]
-    fn length_at(&self, at: usize) -> u32 {
-        match &self.entries {
-            SliceEntries::Small { lengths, .. } => lengths[at],
-            SliceEntries::Large { lengths, .. } => lengths[at],
-        }
-    }
-
-    /// Ends the slices of the current tile.
-    fn close_tile(&mut self) {
-        self.rows.push(self.len() as u32);
-    }
-
-    /// The place in the directory of the slice of tile `t` and member group `group`, if stored.
-    fn find(&self, t: usize, group: usize) -> Option<usize> {
-        let (from, to) = (*self.rows.get(t)? as usize, *self.rows.get(t + 1)? as usize);
-        match &self.entries {
-            SliceEntries::Small { groups, .. } => {
-                let g = u16::try_from(group).ok()?;
-                groups[from..to].binary_search(&g).ok().map(|at| from + at)
-            }
-            SliceEntries::Large { groups, .. } => {
-                let g = u32::try_from(group).ok()?;
-                groups[from..to].binary_search(&g).ok().map(|at| from + at)
-            }
-        }
-    }
-
-    fn stored(&self, at: usize) -> Range<u64> {
-        match &self.entries {
-            SliceEntries::Small {
-                base,
-                starts,
-                lengths,
-                ..
-            } => {
-                let start = *base + u64::from(starts[at]);
-                start..start + u64::from(lengths[at])
-            }
-            SliceEntries::Large {
-                starts, lengths, ..
-            } => starts[at]..starts[at] + u64::from(lengths[at]),
-        }
-    }
-
-    fn shrink(&mut self) {
-        self.rows.shrink_to_fit();
-        match &mut self.entries {
-            SliceEntries::Small {
-                groups,
-                starts,
-                lengths,
-                ..
-            } => {
-                groups.shrink_to_fit();
-                starts.shrink_to_fit();
-                lengths.shrink_to_fit();
-            }
-            SliceEntries::Large {
-                groups,
-                starts,
-                lengths,
-            } => {
-                groups.shrink_to_fit();
-                starts.shrink_to_fit();
-                lengths.shrink_to_fit();
-            }
-        }
-    }
-
-    fn resident_bytes(&self) -> usize {
-        let entries = match &self.entries {
-            SliceEntries::Small {
-                groups,
-                starts,
-                lengths,
-                ..
-            } => capacity_bytes(groups) + capacity_bytes(starts) + capacity_bytes(lengths),
-            SliceEntries::Large {
-                groups,
-                starts,
-                lengths,
-            } => capacity_bytes(groups) + capacity_bytes(starts) + capacity_bytes(lengths),
-        };
-        capacity_bytes(&self.rows) + entries
-    }
-
-    /// Checks that every slice a member's tile lists need is stored, and that every stored
-    /// slice is needed: a missing slice would lose pieces, an extra one is damage.
-    #[cfg(test)]
-    fn check_required(&self, index: &TileIndex, group: usize) -> Result<(), IndexError> {
-        let mut used = vec![false; self.len()];
-        // Entries ascend by group as do the slices of a tile, so each tile keeps its place.
-        let mut next = self.rows.clone();
-        for entry in 1..index.firsts.len().saturating_sub(1) {
-            let group = ((entry - 1) / group) as u32;
-            for t in index.all(entry).iter() {
-                let (at, end) = (&mut next[t as usize], self.rows[t as usize + 1]);
-                while *at < end && self.group_at(*at as usize) < group {
-                    *at += 1;
-                }
-                if *at == end || self.group_at(*at as usize) != group {
-                    return Err(slices_wrong());
-                }
-                used[*at as usize] = true;
-            }
-        }
-        match used.contains(&false) {
-            true => Err(slices_wrong()),
-            false => Ok(()),
-        }
-    }
-}
-
-/// The next value of an ascending list stored as its first value, then positive steps.
-fn ascending(last: Option<u32>, step: u32) -> Option<u32> {
-    match last {
-        None => Some(step),
-        Some(last) if step > 0 => last.checked_add(step),
-        Some(_) => None,
-    }
-}
-
-/// The pieces of one reference tile and one member group, with their deduplicated edit scripts.
-/// Script 0 is the exact copy and is not stored.
-#[derive(Default)]
-struct Slice {
-    scripts: Vec<Vec<Edit>>,
-    pieces: Vec<Piece>,
-}
-
-/// Piece tags above the flags: an exact copy, a script stored after its piece, or the script
-/// stored with an earlier piece, by its number plus this.
-const TAG_SHIFT: u32 = 3;
-const TAG_EXACT: u64 = 0;
-const TAG_INLINE: u64 = 1;
-
-impl Slice {
-    /// The stored form before the block codec: the piece count, then per piece the steps of
-    /// its member, its entry offset, length, reference start step, reference length less length
-    /// and a tag of flags and script.
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 * self.pieces.len());
-        put(&mut out, self.pieces.len() as u64);
-        let mut stored = vec![0u64; self.scripts.len()];
-        let (mut written, mut last) = (0u64, Piece::default());
-        for piece in &self.pieces {
-            put(
-                &mut out,
-                zigzag(i64::from(piece.member) - i64::from(last.member)),
-            );
-            let same = piece.member == last.member;
-            let end = last.offset + u64::from(last.length);
-            match same {
-                true => put(&mut out, zigzag(piece.offset as i64 - end as i64)),
-                false => put(&mut out, piece.offset),
-            }
-            put(&mut out, u64::from(piece.length));
-            put(
-                &mut out,
-                zigzag(i64::from(piece.rep_start) - i64::from(last.rep_start)),
-            );
-            put(
-                &mut out,
-                zigzag(i64::from(piece.rep_length) - i64::from(piece.length)),
-            );
-            let flags = u64::from(piece.flags);
-            let id = piece.script as usize;
-            let kind = match id {
-                0 => TAG_EXACT,
-                _ if stored[id - 1] > 0 => TAG_INLINE + stored[id - 1],
-                _ => {
-                    written += 1;
-                    stored[id - 1] = written;
-                    TAG_INLINE
-                }
-            };
-            put(&mut out, kind << TAG_SHIFT | flags);
-            if kind == TAG_INLINE {
-                put_script(&mut out, &self.scripts[id - 1]);
-            }
-            last = piece.clone();
-        }
-        out
-    }
-}
-
-/// Edit heads: transitions (`xor == 2`) use bit 0 clear (`skip << 1`, 1 byte for skip 0..64);
-/// other edits set bit 0 and use bits 1..3 for transversion xor (1/5), Del (3), and Ins (7).
-const HEAD_TV1: u64 = 1;
-const HEAD_DEL: u64 = 3;
-const HEAD_TV3: u64 = 5;
-const HEAD_INS: u64 = 7;
-
-/// Appends the edit count of a script, then each edit as one head and, for a deletion or an
-/// insertion, its length and inserted bases at two bits each.
-fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
-    put(out, script.len() as u64);
-    for edit in script {
-        match edit {
-            Edit::Snp { skip, xor: 2 } => put(out, u64::from(*skip) << 1),
-            Edit::Snp { skip, xor: 1 } => put(out, u64::from(*skip) << 3 | HEAD_TV1),
-            Edit::Snp { skip, xor: 3 } => put(out, u64::from(*skip) << 3 | HEAD_TV3),
-            Edit::Snp { skip, xor } => {
-                debug_assert!((1..=3).contains(xor), "invalid snp xor {xor}");
-                put(out, u64::from(*skip) << 1);
-            }
-            Edit::Del { skip, length } => {
-                put(out, u64::from(*skip) << 3 | HEAD_DEL);
-                put(out, u64::from(*length));
-            }
-            Edit::Ins {
-                skip,
-                length,
-                packed,
-            } => {
-                put(out, u64::from(*skip) << 3 | HEAD_INS);
-                put(out, u64::from(*length));
-                out.extend_from_slice(packed);
-            }
-        }
-    }
-}
-
-/// The parts of a stored slice: its pieces (in tests), the steps of its scripts in order of
-/// first use, where each script ends among them, and the inserted bases at two bits each.
-#[derive(Default)]
-struct Parsed {
-    #[cfg(test)]
-    pieces: Vec<Piece>,
-    steps: Vec<Step>,
-    ends: Vec<u32>,
-    sums: Vec<(u64, u64)>,
-    inserted: Vec<u8>,
-}
-
-/// Compact 8-byte decoded edit step stored in `SliceIndex::steps`. Top 2 bits of `head` encode
-/// kind (`0` = Snp, `1` = Del, `2` = compact Ins with 20b skip/10b len, `3` = 2-word wide Ins).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Step {
-    head: u32,
-    val: u32,
-}
-
-const STEP_SNP: u32 = 0 << 30;
-const STEP_DEL: u32 = 1 << 30;
-const STEP_INS: u32 = 2 << 30;
-const STEP_WIDE: u32 = 3 << 30;
-const STEP_KIND: u32 = 3 << 30;
-const STEP_SKIP_MAX: u32 = (1 << 30) - 1;
-const INS_SKIP_MAX: u32 = (1 << 20) - 1;
-const INS_LEN_MAX: u32 = (1 << 10) - 1;
-
-/// Unpacked edit operation yielded by iterating compact `Step` records.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StepOp {
-    Snp { skip: u32, xor: u8 },
-    Del { skip: u32, length: u32 },
-    Ins { skip: u32, length: u32, at: u32 },
-}
-
-impl Step {
-    fn push_snp(out: &mut Vec<Self>, skip: u32, xor: u8) -> Result<(), IndexError> {
-        if skip > STEP_SKIP_MAX {
-            return Err(layout_wrong());
-        }
-        out.push(Self {
-            head: STEP_SNP | skip,
-            val: u32::from(xor),
-        });
-        Ok(())
-    }
-
-    fn push_del(out: &mut Vec<Self>, skip: u32, length: u32) -> Result<(), IndexError> {
-        if skip > STEP_SKIP_MAX {
-            return Err(layout_wrong());
-        }
-        out.push(Self {
-            head: STEP_DEL | skip,
-            val: length,
-        });
-        Ok(())
-    }
-
-    fn push_ins(out: &mut Vec<Self>, skip: u32, length: u32, at: u32) -> Result<(), IndexError> {
-        if skip > STEP_SKIP_MAX {
-            return Err(layout_wrong());
-        }
-        if skip <= INS_SKIP_MAX && length <= INS_LEN_MAX {
-            out.push(Self {
-                head: STEP_INS | (length << 20) | skip,
-                val: at,
-            });
-        } else {
-            out.push(Self {
-                head: STEP_WIDE | skip,
-                val: length,
-            });
-            out.push(Self { head: 0, val: at });
-        }
-        Ok(())
-    }
-}
-
-/// Iterator decoding 8-byte `Step` records into `StepOp` values.
-struct StepIter<'a> {
-    steps: &'a [Step],
-    at: usize,
-}
-
-impl Iterator for StepIter<'_> {
-    type Item = StepOp;
-
-    #[inline]
-    fn next(&mut self) -> Option<StepOp> {
-        let step = *self.steps.get(self.at)?;
-        self.at += 1;
-        Some(match step.head & STEP_KIND {
-            STEP_SNP => StepOp::Snp {
-                skip: step.head & STEP_SKIP_MAX,
-                xor: step.val as u8,
-            },
-            STEP_DEL => StepOp::Del {
-                skip: step.head & STEP_SKIP_MAX,
-                length: step.val,
-            },
-            STEP_INS => StepOp::Ins {
-                skip: step.head & INS_SKIP_MAX,
-                length: (step.head >> 20) & INS_LEN_MAX,
-                at: step.val,
-            },
-            _ => {
-                let next = self
-                    .steps
-                    .get(self.at)
-                    .copied()
-                    .unwrap_or(Step { head: 0, val: 0 });
-                self.at += 1;
-                StepOp::Ins {
-                    skip: step.head & STEP_SKIP_MAX,
-                    length: step.val,
-                    at: next.val,
-                }
-            }
-        })
-    }
-}
-
-fn step_ops(steps: &[Step]) -> StepIter<'_> {
-    StepIter { steps, at: 0 }
-}
-
-/// Reads the stored form of `Slice::encode`, all of its bytes, into its pieces and flat parts.
-#[cfg(test)]
-fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
-    let mut pieces = Vec::new();
-    let mut parsed = read_slice(bytes, |piece, _| {
-        pieces.push(piece.clone());
-        Ok(())
-    })?;
-    parsed.pieces = pieces;
-    Ok(parsed)
-}
-
-/// Reads the stored form of `Slice::encode`, all of its bytes: gives each piece to `take` with
-/// the count of pieces, and keeps the steps of all scripts and their inserted bases in one
-/// buffer each.
-fn read_slice(
-    bytes: &[u8],
-    mut take: impl FnMut(&Piece, usize) -> Result<(), IndexError>,
-) -> Result<Parsed, IndexError> {
-    let wrong = layout_wrong;
-    let mut values = Values(bytes);
-    let count = values.count()?;
-    let mut parsed = Parsed {
-        sums: vec![(0, 0)],
-        ..Parsed::default()
-    };
-    let mut last = Piece::default();
-    for _ in 0..count {
-        let member = add_zigzag(u64::from(last.member), values.long()?);
-        let member = member
-            .and_then(|m| u32::try_from(m).ok())
-            .ok_or_else(wrong)?;
-        let offset = match member == last.member {
-            true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
-            false => Some(values.long()?),
-        };
-        let length = values.short()?;
-        let rep_start = add_zigzag(u64::from(last.rep_start), values.long()?);
-        let rep_length = add_zigzag(u64::from(length), values.long()?);
-        let tag = values.long()?;
-        let scripts = parsed.ends.len() as u64;
-        let script = match tag >> TAG_SHIFT {
-            TAG_EXACT => 0,
-            TAG_INLINE => {
-                read_steps(&mut values, &mut parsed)?;
-                parsed.ends.len() as u32
-            }
-            id if id - TAG_INLINE <= scripts => (id - TAG_INLINE) as u32,
-            _ => return Err(wrong()),
-        };
-        let short = |value: Option<u64>| value.and_then(|v| u32::try_from(v).ok());
-        last = Piece {
-            member,
-            contig: 0,
-            offset: offset.ok_or_else(wrong)?,
-            length,
-            rep_start: short(rep_start).ok_or_else(wrong)?,
-            rep_length: short(rep_length).ok_or_else(wrong)?,
-            flags: (tag & ((1 << TAG_SHIFT) - 1)) as u8,
-            script,
-        };
-        take(&last, count)?;
-    }
-    match values.0.is_empty() {
-        true => Ok(parsed),
-        false => Err(wrong()),
-    }
-}
-
-/// Reads one script that `put_script` stored into the steps and inserted bytes of `parsed`,
-/// recording its `(passed, made)` totals in the same pass.
-fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexError> {
-    let count = values.count()?;
-    parsed.steps.reserve(count);
-    let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
-    let (mut passed, mut made) = (0u64, 0u64);
-    for _ in 0..count {
-        let head = values.long()?;
-        if head & 1 == 0 {
-            let skip = short(head >> 1)?;
-            let step = u64::from(skip) + 1;
-            passed += step;
-            made += step;
-            Step::push_snp(&mut parsed.steps, skip, 2)?;
-            continue;
-        }
-        let skip = short(head >> 3)?;
-        let skip_u64 = u64::from(skip);
-        match head & 7 {
-            HEAD_TV1 => {
-                passed += skip_u64 + 1;
-                made += skip_u64 + 1;
-                Step::push_snp(&mut parsed.steps, skip, 1)?;
-            }
-            HEAD_TV3 => {
-                passed += skip_u64 + 1;
-                made += skip_u64 + 1;
-                Step::push_snp(&mut parsed.steps, skip, 3)?;
-            }
-            HEAD_DEL => {
-                let length = values.short()?;
-                passed += skip_u64 + u64::from(length);
-                made += skip_u64;
-                Step::push_del(&mut parsed.steps, skip, length)?;
-            }
-            _ => {
-                let length = values.short()?;
-                passed += skip_u64;
-                made += skip_u64 + u64::from(length);
-                let at = short(parsed.inserted.len() as u64)?;
-                let packed = values.take((length as usize).div_ceil(4))?;
-                parsed.inserted.extend_from_slice(packed);
-                Step::push_ins(&mut parsed.steps, skip, length, at)?;
-            }
-        }
-    }
-    parsed.ends.push(short(parsed.steps.len() as u64)?);
-    parsed.sums.push((passed, made));
-    Ok(())
-}
-
-/// Appends `value` as a LEB128 varint.
-fn put(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push(value as u8 | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
-}
-
-/// A signed step as an unsigned varint value: small steps either way stay small.
-fn zigzag(step: i64) -> u64 {
-    ((step << 1) ^ (step >> 63)) as u64
-}
-
-/// `base` moved by the step that `zigzag` gave as `value`, if it stays within `u64`.
-fn add_zigzag(base: u64, value: u64) -> Option<u64> {
-    let step = (value >> 1) as i64 ^ -((value & 1) as i64);
-    base.checked_add_signed(step)
-}
-
-/// A decoded slice: its checked pieces in entry coordinates, by member and start, the steps,
-/// script ends and inserted bases of its scripts, and the bytes they take in memory.
-struct SliceIndex {
-    pieces: Vec<Placed>,
-    steps: Vec<Step>,
-    ends: Vec<u32>,
-    inserted: Vec<u8>,
-    bytes: usize,
-}
-
-/// A checked piece of a decoded slice: member bases `start..start + length` (entry coordinates).
-#[derive(Clone, Copy, Debug)]
-struct Placed {
-    member: u32,
-    start: u64,
-    length: u32,
-    rep_start: u32,
-    rep_length: u32,
-    flags: u8,
-    script: u32,
-}
-
-impl SliceIndex {
-    /// Decodes the slice of a tile and member group and checks every piece: its member is of
-    /// the group, it lies in its contig and in its tile, and its script rebuilds its length.
-    /// A stored slice holds pieces and uses every script; a missing one stores no bytes.
-    fn decode(
-        cluster: &ClusterSequence,
-        (t, group): (usize, usize),
-        stored: &[u8],
-        page: Option<&SlotPage>,
-    ) -> Result<Arc<Self>, IndexError> {
-        if stored.is_empty() {
-            return Err(slices_wrong());
-        }
-        let tile_bases = cluster.tile_bases(t);
-        let mut pieces: Vec<Placed> = Vec::new();
-        let place = |piece: &Piece, count: usize| {
-            let member = piece.member as usize;
-            if member == 0 || member >= cluster.entry_count || (member - 1) / cluster.group != group
-            {
-                return Err(layout_wrong());
-            }
-            let member_bases = match (&cluster.dir, page) {
-                (ClusterDir::Contigs(c), _) => c.lengths.at(member),
-                (ClusterDir::Slots(_), Some(p)) => p.member_len(member)?,
-                (ClusterDir::Slots(_), None) => return Err(layout_wrong()),
-            };
-            let start = piece.offset;
-            let end = start.checked_add(u64::from(piece.length));
-            let rep_end = u64::from(piece.rep_start) + u64::from(piece.rep_length);
-            if end.is_none_or(|end| end > member_bases)
-                || rep_end > tile_bases
-                || piece.length == 0
-                || piece.flags & !FLAGS != 0
-            {
-                return Err(layout_wrong());
-            }
-            if pieces.capacity() == 0 {
-                pieces.reserve_exact(count);
-            }
-            pieces.push(Placed {
-                member: piece.member,
-                start,
-                length: piece.length,
-                rep_start: piece.rep_start,
-                rep_length: piece.rep_length,
-                flags: piece.flags,
-                script: piece.script,
-            });
-            Ok(())
-        };
-        let slice = read_slice(&decode_block(stored, BLOCK_LIMIT)?, place)?;
-        // Each script must rebuild the length of every piece that names it.
-        let rebuilt = |piece: &Placed| {
-            let (passed, made) = slice.sums[piece.script as usize];
-            let rep_length = u64::from(piece.rep_length);
-            passed <= rep_length && made + rep_length - passed == u64::from(piece.length)
-        };
-        if pieces.is_empty() || !pieces.iter().all(rebuilt) {
-            return Err(layout_wrong());
-        }
-        // Members store their pieces in order, so most slices need no sort.
-        if !pieces.is_sorted_by_key(|piece| (piece.member, piece.start)) {
-            pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
-        }
-        // Pieces of a member must not overlap, so their ends ascend as `pieces_of` searches.
-        let overlap = |pair: &[Placed]| {
-            let (a, b) = (&pair[0], &pair[1]);
-            a.member == b.member && a.start + u64::from(a.length) > b.start
-        };
-        if pieces.windows(2).any(overlap) {
-            return Err(layout_wrong());
-        }
-        let Parsed {
-            steps,
-            ends,
-            inserted,
-            ..
-        } = slice;
-        let bytes = 64
-            + capacity_bytes(&pieces)
-            + capacity_bytes(&steps)
-            + capacity_bytes(&ends)
-            + capacity_bytes(&inserted);
-        Ok(Arc::new(Self {
-            pieces,
-            steps,
-            ends,
-            inserted,
-            bytes,
-        }))
-    }
-
-    /// The pieces of a member that overlap `range`, in member order.
-    fn pieces_of(&self, member: usize, range: &Range<u64>) -> impl Iterator<Item = &Placed> {
-        let member = member as u32;
-        let first = self.pieces.partition_point(|p| {
-            p.member < member
-                || (p.member == member && p.start + u64::from(p.length) <= range.start)
-        });
-        let end = range.end;
-        (self.pieces[first..].iter()).take_while(move |p| p.member == member && p.start < end)
-    }
-
-    fn script(&self, piece: &Placed) -> &[Step] {
-        script_steps(&self.steps, &self.ends, piece.script)
-    }
-}
-
-/// The steps of script `id` among `steps` that end at `ends`; none for the exact copy, id 0.
-/// A parsed slice names only scripts stored before.
-fn script_steps<'a>(steps: &'a [Step], ends: &[u32], id: u32) -> &'a [Step] {
-    match id as usize {
-        0 => &[],
-        1 => &steps[..ends[0] as usize],
-        id => &steps[ends[id - 2] as usize..ends[id - 1] as usize],
-    }
-}
-
-/// What each script of a slice passes and makes, the exact copy (script 0) first: the oriented
-/// reference bases its edits pass, and the member bases they make. A script fits `rep_length`
-/// bases when it passes no more, and then makes `made + rep_length - passed` member bases.
-#[cfg(test)]
-fn script_sums(steps: &[Step], ends: &[u32]) -> Vec<(u64, u64)> {
-    let mut sums = Vec::with_capacity(ends.len() + 1);
-    sums.push((0, 0));
-    let mut from = 0;
-    for &end in ends {
-        let (mut passed, mut made) = (0u64, 0u64);
-        for op in step_ops(&steps[from..end as usize]) {
-            match op {
-                StepOp::Snp { skip, .. } => {
-                    let skip = u64::from(skip);
-                    (passed, made) = (passed + skip + 1, made + skip + 1);
-                }
-                StepOp::Del { skip, length } => {
-                    let skip = u64::from(skip);
-                    (passed, made) = (passed + skip + u64::from(length), made + skip);
-                }
-                StepOp::Ins { skip, length, .. } => {
-                    let skip = u64::from(skip);
-                    (passed, made) = (passed + skip, made + skip + u64::from(length));
-                }
-            }
-        }
-        sums.push((passed, made));
-        from = end as usize;
-    }
-    sums
-}
-
-/// Appends member bases `window` (piece coordinates) of a checked piece as ASCII, from the packed
-/// codes of its reference tile, its script and the inserted bases of its slice.
-fn append_piece(
-    tile: &[u8],
-    piece: &Placed,
-    (script, inserted): (&[Step], &[u8]),
-    window: Range<u64>,
-    out: &mut Vec<u8>,
-) {
-    let (mut member, mut oriented) = (0u64, 0u64);
-    for op in step_ops(script) {
-        if member >= window.end {
-            return;
-        }
-        let skip = match op {
-            StepOp::Snp { skip, .. } | StepOp::Del { skip, .. } | StepOp::Ins { skip, .. } => {
-                u64::from(skip)
-            }
-        };
-        // A window deep in a long piece passes many edits before it: they only move on.
-        if member + skip > window.start {
-            append_oriented(tile, piece, (member, oriented, skip), &window, out);
-        }
-        (member, oriented) = (member + skip, oriented + skip);
-        match op {
-            StepOp::Snp { xor, .. } => {
-                if window.contains(&member) {
-                    let rep_start = u64::from(piece.rep_start);
-                    let pos = if piece.flags & REVERSE == 0 {
-                        rep_start + oriented
-                    } else {
-                        rep_start + u64::from(piece.rep_length) - 1 - oriented
-                    };
-                    let raw = (tile[(pos / 4) as usize] >> (2 * (pos % 4))) & 3;
-                    let ref_code = if piece.flags & REVERSE == 0 {
-                        raw
-                    } else {
-                        3 - raw
-                    };
-                    let alt_code = ref_code ^ xor;
-                    out.push(b"ACGT"[alt_code as usize]);
-                }
-                (member, oriented) = (member + 1, oriented + 1);
-            }
-            StepOp::Del { length, .. } => oriented += u64::from(length),
-            StepOp::Ins { length, at, .. } => {
-                let end = member + u64::from(length);
-                let (from, to) = (member.max(window.start), end.min(window.end));
-                if from < to {
-                    let packed = &inserted[at as usize..];
-                    unpack_2bit_slice(packed, 0, from - member..to - member, out);
-                }
-                member = end;
-            }
-        }
-    }
-    let rest = u64::from(piece.rep_length) - oriented;
-    append_oriented(tile, piece, (member, oriented, rest), &window, out);
-}
-
-/// Appends the part within `window` of `count` member bases at `member` that copy oriented
-/// reference bases at `oriented` of a piece.
-fn append_oriented(
-    tile: &[u8],
-    piece: &Placed,
-    run: (u64, u64, u64),
-    window: &Range<u64>,
-    out: &mut Vec<u8>,
-) {
-    let (member, oriented, count) = run;
-    let (start, end) = (member.max(window.start), (member + count).min(window.end));
-    if start >= end {
-        return;
-    }
-    let first = oriented + (start - member);
-    let last = first + (end - start);
-    let rep_start = u64::from(piece.rep_start);
-    if piece.flags & REVERSE == 0 {
-        unpack_2bit_slice(tile, 0, rep_start + first..rep_start + last, out);
-    } else {
-        // Oriented base o is reference base rep_start + rep_length - 1 - o, complemented.
-        let rep_end = rep_start + u64::from(piece.rep_length);
-        let mark = out.len();
-        unpack_2bit_slice(tile, 0, rep_end - last..rep_end - first, out);
-        let flipped = &mut out[mark..];
-        flipped.reverse();
-        for base in flipped {
-            *base = COMPLEMENT[usize::from(*base)];
-        }
-    }
-}
-
-/// One difference of a member piece from its oriented reference bases, `skip` bases after the
-/// previous one.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum Edit {
-    /// One base replaced by `oriented ^ xor` (`xor` in `1..=3`; `2` is a transition).
-    Snp { skip: u32, xor: u8 },
-    /// Reference bases left out.
-    Del { skip: u32, length: u32 },
-    /// Member bases (two bits each) put in before the next reference base.
-    Ins {
-        skip: u32,
-        length: u32,
-        packed: Vec<u8>,
-    },
-}
-
-/// One member stretch within one contig that copies bases of one reference tile.
-#[derive(Clone, Debug, Default)]
+/// One member stretch within one contig that copies bases of one reference tile, or that holds
+/// bases of its own beside a stretch that does, with no reference bases.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Piece {
     member: u32,
     contig: u32,
@@ -6636,8 +5350,7 @@ struct Piece {
     /// Reference bases `rep_start..rep_start + rep_length` within the tile.
     rep_start: u32,
     rep_length: u32,
-    flags: u8,
-    script: u32,
+    reverse: bool,
 }
 
 /// A piece while a cluster is encoded: its record with the reference start in reference
@@ -6672,14 +5385,11 @@ impl Drafted {
             .sum::<usize>()
     }
 
-    /// Places a piece found at offset `shift` of a contig of `length` bases of member `member`.
-    fn place(&mut self, member: u32, contig: usize, shift: u64, length: u64) {
+    /// Places a piece found at offset `shift` of contig `contig` of member `member`.
+    fn place(&mut self, member: u32, contig: usize, shift: u64) {
         let record = &mut self.record;
         (record.member, record.contig) = (member, contig as u32);
         record.offset += shift;
-        let end = record.offset + u64::from(record.length);
-        record.flags |= if record.offset == 0 { LEFT_EDGE } else { 0 };
-        record.flags |= if end == length { RIGHT_EDGE } else { 0 };
     }
 }
 
@@ -6760,8 +5470,77 @@ struct Draft {
     table: ContigTable,
     pieces: Vec<Drafted>,
     pending: Vec<PendingGap>,
-    /// Unmapped literal spans with their codes stashed in Pass A, avoiding a Pass B disk reread.
-    stashed: Option<Vec<(Range<u64>, Vec<u8>)>>,
+    /// The digest of all base codes of the member as it was mapped.
+    digest: u64,
+    /// Codes of the unmapped spans kept since Pass A, avoiding a Pass B disk reread.
+    stash: Option<Stash>,
+}
+
+/// Codes of unmapped spans of one member (entry coordinates), and the bytes that they took from
+/// the shared budget, which are the bytes that a release gives back.
+#[derive(Default)]
+struct Stash {
+    spans: Vec<(Range<u64>, Vec<u8>)>,
+    charged: usize,
+}
+
+impl Stash {
+    /// Keeps the codes of `span` while `left` has room. Without room the stash of the member is
+    /// dropped and refunded whole, so its literals are read again.
+    fn keep(slot: &mut Option<Self>, span: Range<u64>, codes: &[u8], left: &AtomicUsize) {
+        let Some(stash) = slot else {
+            return;
+        };
+        if codes.is_empty() {
+            return;
+        }
+        let took = left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(codes.len())
+            })
+            .is_ok();
+        if took {
+            stash.charged += codes.len();
+            stash.spans.push((span, codes.to_vec()));
+        } else {
+            Self::release(slot, left);
+        }
+    }
+
+    /// Drops the stash of a member and refunds what it took.
+    fn release(slot: &mut Option<Self>, left: &AtomicUsize) {
+        if let Some(stash) = slot.take() {
+            left.fetch_add(stash.charged, Ordering::Relaxed);
+        }
+    }
+
+    /// Appends the codes of `range` from the kept spans, sorted by start and without overlaps;
+    /// false when they lack any.
+    fn copy(&self, range: Range<u64>, out: &mut Vec<u8>) -> bool {
+        let mut at = range.start;
+        let first = self
+            .spans
+            .partition_point(|(span, _)| span.end <= range.start);
+        for (span, codes) in &self.spans[first..] {
+            if at >= range.end || span.start > at {
+                break;
+            }
+            let end = span.end.min(range.end);
+            out.extend_from_slice(&codes[(at - span.start) as usize..(end - span.start) as usize]);
+            at = end;
+        }
+        at >= range.end
+    }
+}
+
+/// A short unmapped stretch of a contig beside a mapped piece, and a place in that piece's tile.
+struct Gap {
+    contig: u32,
+    offset: u64,
+    length: u64,
+    /// Where the stretch starts in the entry.
+    start: u64,
+    rep_start: u32,
 }
 
 /// What one member adds to the cluster statistics.
@@ -6770,33 +5549,10 @@ struct MemberStats {
     pieces: u64,
     exact_pieces: u64,
     literal_bases: u64,
+    inline_bases: u64,
 }
 
 impl Draft {
-    /// Appends one final literal slice to `self.stashed` if within `stash_left`; on budget
-    /// exhaustion drops `self.stashed` and refunds its held bytes so Pass B rereads cleanly.
-    fn stash_span(&mut self, span: Range<u64>, codes: &[u8], stash_left: &AtomicUsize) {
-        let Some(chunks) = &mut self.stashed else {
-            return;
-        };
-        let len = codes.len();
-        if len == 0 {
-            return;
-        }
-        let took = stash_left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(len)
-            })
-            .is_ok();
-        if took {
-            chunks.push((span, codes.to_vec()));
-        } else {
-            let held: usize = chunks.iter().map(|(_, b)| b.len()).sum();
-            stash_left.fetch_add(held, Ordering::Relaxed);
-            self.stashed = None;
-        }
-    }
-
     /// Maps all trimmed pending gaps of the member against the already-oriented `fresh` batch
     /// reference first, then appends stretches still unmapped (`>= least`) to `fresh` as exact
     /// pieces (leaving `fresh.orient()` deferred until a later draft with pending gaps runs).
@@ -6812,7 +5568,6 @@ impl Draft {
         let mut mapped = Vec::with_capacity(pending.len());
         for pg in pending {
             let range = self.table.contig_range(pg.contig)?;
-            let (contig_start, contig_len) = (range.start, range.end - range.start);
             let mapper = Mapper {
                 reference: &*fresh,
                 tile,
@@ -6831,39 +5586,40 @@ impl Draft {
                     sub_gaps.push(covered..rel_start);
                 }
                 covered = rel_end;
-                piece.place(self.member, pg.contig, pg.gap.start, contig_len);
+                piece.place(self.member, pg.contig, pg.gap.start);
                 self.pieces.push(piece);
             }
             let gap_len = pg.codes.len() as u64;
             if gap_len > covered {
                 sub_gaps.push(covered..gap_len);
             }
-            mapped.push((pg, contig_start, contig_len, sub_gaps));
+            mapped.push((pg, range.start, sub_gaps));
         }
         let mut added = false;
-        for (pg, contig_start, contig_len, sub_gaps) in mapped {
+        for (pg, contig_start, sub_gaps) in mapped {
             for sub in sub_gaps {
                 let sub_codes = &pg.codes[sub.start as usize..sub.end as usize];
                 let stretch = pg.gap.start + sub.start..pg.gap.start + sub.end;
-                if sub.end - sub.start < least {
-                    let entry_start = contig_start + stretch.start;
-                    self.stash_span(
-                        entry_start..entry_start + (sub.end - sub.start),
-                        sub_codes,
-                        stash_left,
-                    );
-                    continue;
-                }
+                let entry_span = contig_start + stretch.start..contig_start + stretch.end;
                 let seeds = seeds_within(&pg.seeds, &sub, fresh.k);
-                let at = fresh.append(sub_codes, &seeds)?;
+                // Short stretches, and those past the room of the reference, stay literal.
+                let place = match sub.end - sub.start < least {
+                    true => None,
+                    false => fresh.append(sub_codes, &seeds),
+                };
+                let Some(at) = place else {
+                    Stash::keep(&mut self.stash, entry_span, sub_codes, stash_left);
+                    continue;
+                };
                 added = true;
                 for mut piece in exact_pieces(at, stretch, tile, true, min_piece) {
-                    piece.place(self.member, pg.contig, 0, contig_len);
+                    piece.place(self.member, pg.contig, 0);
                     if piece.literal {
                         let rel = (piece.record.offset - pg.gap.start) as usize;
                         let len = piece.record.length as usize;
                         let entry_start = contig_start + piece.record.offset;
-                        self.stash_span(
+                        Stash::keep(
+                            &mut self.stash,
                             entry_start..entry_start + len as u64,
                             &pg.codes[rel..rel + len],
                             stash_left,
@@ -6876,58 +5632,145 @@ impl Draft {
         Ok(added)
     }
 
-    /// Sets the tiles and literal spans of the member and returns its literal base codes and stats.
-    fn take_codes(&mut self, contigs: EntryContigs<'_>, tile: u64) -> (Vec<u8>, MemberStats) {
-        let codes = codes_of(contigs);
-        self.take_raw_codes(&codes, tile)
-    }
-
-    fn take_raw_codes(&mut self, codes: &[u8], tile: u64) -> (Vec<u8>, MemberStats) {
-        let (mut stats, mut literal) = self.collect_meta(tile);
-        for &(start, length) in &self.placement.literals {
-            literal.extend_from_slice(&codes[start as usize..(start + length) as usize]);
+    /// Stores the unmapped stretches of fewer than `most` bases beside a mapped piece with that
+    /// piece, so a window over them reads the slice it reads anyway and no literal tile.
+    fn inline_gaps<M: Members + ?Sized>(
+        &mut self,
+        members: &M,
+        at: usize,
+        most: u32,
+    ) -> Result<(), IndexError> {
+        let gaps = self.short_gaps(u64::from(most))?;
+        if gaps.is_empty() {
+            return Ok(());
         }
-        stats.literal_bases = literal.len() as u64;
-        (literal, stats)
-    }
-
-    /// As `take_codes`, using codes stashed in Pass A instead of rereading the member from disk.
-    fn take_stashed(&mut self, tile: u64) -> (Vec<u8>, MemberStats) {
-        let (mut stats, mut literal) = self.collect_meta(tile);
-        let mut stashed = self.stashed.take().unwrap_or_default();
-        stashed.sort_unstable_by_key(|(span, _)| span.start);
-        for (_, chunk) in stashed {
-            literal.extend_from_slice(&chunk);
+        let spans = gaps.iter().map(|gap| gap.start..gap.start + gap.length);
+        let codes = self.codes_of_spans(members, at, spans)?;
+        let mut codes = codes.as_slice();
+        for gap in gaps {
+            let (own, rest) = codes.split_at(gap.length as usize);
+            codes = rest;
+            self.pieces.push(Drafted {
+                record: Piece {
+                    member: self.member,
+                    contig: gap.contig,
+                    offset: gap.offset,
+                    length: gap.length as u32,
+                    rep_start: gap.rep_start,
+                    rep_length: 0,
+                    reverse: false,
+                },
+                script: vec![Edit::insert(0, own)],
+                literal: false,
+                novel_owner: false,
+            });
         }
-        debug_assert_eq!(
-            literal.len() as u64,
-            self.placement.literals.iter().map(|&(_, l)| l).sum::<u64>()
-        );
-        stats.literal_bases = literal.len() as u64;
-        (literal, stats)
+        Ok(())
     }
 
-    fn collect_meta(&mut self, tile: u64) -> (MemberStats, Vec<u8>) {
-        let kept = self.pieces.iter().filter(|piece| !piece.literal);
-        let stats = MemberStats {
-            pieces: kept.clone().count() as u64,
-            exact_pieces: kept.clone().filter(|piece| piece.script.is_empty()).count() as u64,
-            literal_bases: 0,
-        };
-        let spans: Vec<Range<u64>> = kept.map(|piece| piece.entry_span(&self.table)).collect();
+    /// The stretches of fewer than `most` bases that no kept piece holds, in contigs that have
+    /// one, each with a place in the tile of a piece beside it, best one of the same index row.
+    fn short_gaps(&self, most: u64) -> Result<Vec<Gap>, IndexError> {
+        let mut kept: Vec<Piece> = (self.pieces.iter())
+            .filter(|piece| !piece.literal)
+            .map(|piece| piece.record)
+            .collect();
+        kept.sort_unstable_by_key(|piece| (piece.contig, piece.offset));
+        let mut gaps = Vec::new();
+        for pieces in kept.chunk_by(|a, b| a.contig == b.contig) {
+            let contig = self.table.contig_range(pieces[0].contig as usize)?;
+            let mut covered = 0u64;
+            let mut before: Option<&Piece> = None;
+            for next in pieces.iter().map(Some).chain([None]) {
+                let end = next.map_or(contig.end - contig.start, |piece| piece.offset);
+                let row = |at: u64| (contig.start + at) / INDEX_BASES;
+                let beside = match before {
+                    Some(_) if next.is_some() && row(covered.max(1) - 1) < row(covered) => next,
+                    Some(before) => Some(before),
+                    None => next,
+                };
+                if let Some(beside) = beside
+                    && covered < end
+                    && end - covered < most
+                {
+                    gaps.push(Gap {
+                        contig: pieces[0].contig,
+                        offset: covered,
+                        length: end - covered,
+                        start: contig.start + covered,
+                        rep_start: beside.rep_start,
+                    });
+                }
+                if let Some(piece) = next {
+                    covered = piece.offset + u64::from(piece.length);
+                    before = next;
+                }
+            }
+        }
+        Ok(gaps)
+    }
+
+    /// The codes of `spans` (entry coordinates) one after the other, from the stash or, without
+    /// one, from member `at` read again.
+    fn codes_of_spans<M: Members + ?Sized>(
+        &mut self,
+        members: &M,
+        at: usize,
+        mut spans: impl Iterator<Item = Range<u64>>,
+    ) -> Result<Vec<u8>, IndexError> {
+        let mut out = Vec::new();
+        if let Some(stash) = &mut self.stash {
+            stash.spans.sort_unstable_by_key(|(span, _)| span.start);
+            return match spans.all(|span| stash.copy(span, &mut out)) {
+                true => Ok(out),
+                false => Err(IndexError::format(
+                    "the stash of a member lacks literal bases",
+                )),
+            };
+        }
+        with_member_codes(members, at, |codes| {
+            for span in spans {
+                let own = codes.get(span.start as usize..span.end as usize);
+                out.extend_from_slice(own.ok_or_else(layout_wrong)?);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Sets the tiles and literal spans of the member, `at` among `members`, and returns its
+    /// literal base codes and stats.
+    fn take_literals<M: Members + ?Sized>(
+        &mut self,
+        members: &M,
+        at: usize,
+        tile: u64,
+    ) -> Result<(Vec<u8>, MemberStats), IndexError> {
+        let mut stats = MemberStats::default();
+        let mut spans = Vec::new();
+        for piece in self.pieces.iter().filter(|piece| !piece.literal) {
+            spans.push(piece.entry_span(&self.table));
+            if piece.record.rep_length == 0 {
+                stats.inline_bases += u64::from(piece.record.length);
+            } else {
+                stats.pieces += 1;
+                stats.exact_pieces += u64::from(piece.script.is_empty());
+            }
+        }
         (
             self.placement.row_counts,
             self.placement.row_tiles,
             self.placement.row_certs,
         ) = member_tiles(&self.pieces, &self.table, tile);
         self.placement.literals = literal_spans(spans, self.table.bases());
-        let total: usize = self
-            .placement
-            .literals
-            .iter()
-            .map(|&(_, l)| l as usize)
-            .sum();
-        (stats, Vec::with_capacity(total))
+        let literals = self.placement.literals.clone();
+        if literals.is_empty() {
+            return Ok((Vec::new(), stats));
+        }
+        let spans = (literals.iter()).map(|&(start, length)| start..start + length);
+        let codes = self.codes_of_spans(members, at, spans)?;
+        stats.literal_bases = codes.len() as u64;
+        Ok((codes, stats))
     }
 }
 
@@ -6960,8 +5803,7 @@ fn exact_pieces(
             length: length as u32,
             rep_start: rep as u32,
             rep_length: length as u32,
-            flags: 0,
-            script: 0,
+            reverse: false,
         };
         let literal = length < min_piece;
         let script = Vec::new();
@@ -6982,8 +5824,8 @@ fn prune_lone(
     drafts: &mut [Draft],
     reference: &mut Reference,
     rep_bases: u64,
-    tile: u64,
-    min_piece: u64,
+    (tile, min_piece): (u64, u64),
+    stash_left: &AtomicUsize,
 ) {
     let mut kept = Vec::new();
     if rep_bases > 0 {
@@ -7026,20 +5868,13 @@ fn prune_lone(
             let old_end = old_start + rep_len;
             if piece.novel_owner {
                 let contig = piece.record.contig as usize;
-                let contig_range = draft.table.contig_range(contig).unwrap_or(0..0);
-                let contig_len = contig_range.end - contig_range.start;
-                let stash_sub =
-                    |stashed: &mut Option<Vec<(Range<u64>, Vec<u8>)>>, a: u64, b: u64| {
-                        if let Some(stashed) = stashed
-                            && b > a
-                        {
-                            let off = contig_range.start + piece.record.offset + (a - old_start);
-                            stashed.push((
-                                off..off + (b - a),
-                                old_forward[a as usize..b as usize].to_vec(),
-                            ));
-                        }
-                    };
+                let contig_start = draft.table.contig_range(contig).map_or(0, |r| r.start);
+                let mut keep_codes = |a: u64, b: u64| {
+                    let off = contig_start + piece.record.offset + (a - old_start);
+                    let codes = &old_forward[a as usize..b.max(a) as usize];
+                    let span = off..off + codes.len() as u64;
+                    Stash::keep(&mut draft.stash, span, codes, stash_left);
+                };
                 let mut at = runs.partition_point(|r| r.1 <= old_start);
                 let mut cursor = old_start;
                 while let Some(&(r_start, r_end, new_base)) = runs.get(at) {
@@ -7048,9 +5883,9 @@ fn prune_lone(
                     }
                     let ov_start = old_start.max(r_start);
                     let ov_end = old_end.min(r_end);
-                    stash_sub(&mut draft.stashed, cursor, ov_start);
+                    keep_codes(cursor, ov_start);
                     if ov_end - ov_start < min_piece {
-                        stash_sub(&mut draft.stashed, ov_start, ov_end);
+                        keep_codes(ov_start, ov_end);
                     } else {
                         let new_rep = new_base + (ov_start - r_start);
                         let sub_off = piece.record.offset + (ov_start - old_start);
@@ -7061,14 +5896,14 @@ fn prune_lone(
                             false,
                             0,
                         ) {
-                            sub.place(draft.member, contig, 0, contig_len);
+                            sub.place(draft.member, contig, 0);
                             rebuilt.push(sub);
                         }
                     }
                     cursor = ov_end;
                     at += 1;
                 }
-                stash_sub(&mut draft.stashed, cursor, old_end);
+                keep_codes(cursor, old_end);
                 continue;
             }
             let idx = runs.partition_point(|r| r.1 <= old_start);
@@ -7079,14 +5914,12 @@ fn prune_lone(
                 piece.record.rep_start = new_start as u32;
                 rebuilt.push(piece);
             } else {
-                split_piece(
-                    piece,
-                    new_start,
-                    tile,
-                    &old_forward,
-                    new_forward,
-                    &mut rebuilt,
-                );
+                let span = piece.entry_span(&draft.table);
+                match split_piece(&piece, new_start, tile, (&old_forward, new_forward)) {
+                    Ok(parts) => rebuilt.extend(parts),
+                    // Its bases turn literal: the check of the finished file finds none missing.
+                    Err(codes) => Stash::keep(&mut draft.stash, span, &codes, stash_left),
+                }
             }
         }
         draft.pieces = rebuilt;
@@ -7094,26 +5927,40 @@ fn prune_lone(
 }
 
 /// Splits a non-owner piece whose compacted reference span crosses one tile boundary into one or
-/// two tile-aligned pieces, dropping either half if all its reference bases are deleted.
+/// two tile-aligned pieces, without a half whose reference bases are all deleted. Gives the
+/// member codes instead when the parts would not rebuild them.
 fn split_piece(
-    piece: Drafted,
+    piece: &Drafted,
     new_start: u64,
     tile: u64,
-    _old_forward: &[u8],
-    _new_forward: &[u8],
-    out: &mut Vec<Drafted>,
-) {
-    #[cfg(debug_assertions)]
-    let expected = rebuild_from(_old_forward, &piece).expect("valid piece before split");
+    (old_forward, new_forward): (&[u8], &[u8]),
+) -> Result<Vec<Drafted>, Vec<u8>> {
+    let expected = rebuild_from(old_forward, piece).unwrap_or_default();
+    let parts = split_parts(piece, new_start, tile);
+    let mut rebuilt = Vec::with_capacity(expected.len());
+    for part in &parts {
+        match rebuild_from(new_forward, part) {
+            Ok(codes) => rebuilt.extend_from_slice(&codes),
+            Err(_) => return Err(expected),
+        }
+    }
+    match rebuilt == expected {
+        true => Ok(parts),
+        false => Err(expected),
+    }
+}
+
+/// The parts of `piece`, moved to reference place `new_start`, before and after the tile boundary.
+fn split_parts(piece: &Drafted, new_start: u64, tile: u64) -> Vec<Drafted> {
     let rep_len = u64::from(piece.record.rep_length);
-    let reverse = piece.record.flags & REVERSE != 0;
+    let reverse = piece.record.reverse;
     let cut = (new_start / tile + 1) * tile;
     let left_rep = cut - new_start;
     let right_rep = new_start + rep_len - cut;
     let split_at = if reverse { right_rep } else { left_rep };
     let (mut ori, mut mem1, mut last2) = (0u64, 0u64, split_at);
     let (mut script1, mut script2) = (Vec::new(), Vec::new());
-    for edit in piece.script {
+    for edit in piece.script.iter().cloned() {
         let skip = match &edit {
             Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => {
                 u64::from(*skip)
@@ -7198,54 +6045,26 @@ fn split_piece(
     } else {
         (new_start, left_rep, cut, right_rep)
     };
-    #[cfg(debug_assertions)]
-    let mark = out.len();
-    let base_flags = piece.record.flags & REVERSE;
+    let part = |offset: u64, length: u64, rep_start: u64, rep_length: u64, script| Drafted {
+        record: Piece {
+            offset: piece.record.offset + offset,
+            length: length as u32,
+            rep_start: rep_start as u32,
+            rep_length: rep_length as u32,
+            ..piece.record
+        },
+        script,
+        literal: false,
+        novel_owner: false,
+    };
+    let mut parts = Vec::with_capacity(2);
     if mem1 > 0 {
-        let mut flags = base_flags | (piece.record.flags & LEFT_EDGE);
-        if mem2 == 0 {
-            flags |= piece.record.flags & RIGHT_EDGE;
-        }
-        out.push(Drafted {
-            record: Piece {
-                length: mem1 as u32,
-                rep_start: rep1 as u32,
-                rep_length: len1 as u32,
-                flags,
-                ..piece.record
-            },
-            script: script1,
-            literal: false,
-            novel_owner: false,
-        });
+        parts.push(part(0, mem1, rep1, len1, script1));
     }
     if mem2 > 0 {
-        let mut flags = base_flags | (piece.record.flags & RIGHT_EDGE);
-        if mem1 == 0 {
-            flags |= piece.record.flags & LEFT_EDGE;
-        }
-        out.push(Drafted {
-            record: Piece {
-                offset: piece.record.offset + mem1,
-                length: mem2 as u32,
-                rep_start: rep2 as u32,
-                rep_length: len2 as u32,
-                flags,
-                ..piece.record
-            },
-            script: script2,
-            literal: false,
-            novel_owner: false,
-        });
+        parts.push(part(mem1, mem2, rep2, len2, script2));
     }
-    #[cfg(debug_assertions)]
-    {
-        let mut got = Vec::with_capacity(expected.len());
-        for part in &out[mark..] {
-            got.extend_from_slice(&rebuild_from(_new_forward, part).expect("valid split part"));
-        }
-        debug_assert_eq!(got, expected, "split_piece must preserve member bases");
-    }
+    parts
 }
 
 /// A stretch of the shared reference prepared for mapping: its codes on both strands from
@@ -7263,6 +6082,8 @@ struct Reference {
     k: u64,
     cut: u64,
     offset: u64,
+    /// Bases that the whole reference may reach.
+    most: u64,
 }
 
 /// Sentinel position for seeds that appear more than once in the shared reference; below it
@@ -7639,18 +6460,27 @@ fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
 }
 
 impl Reference {
-    #[cfg(test)]
-    fn new(rep: EntryContigs<'_>, seeder: &Seeder, rescue: bool) -> Result<Self, IndexError> {
-        let mut reference = Self {
-            forward: Vec::new(),
+    /// A reference without bases, with room for `bases`, that `append` grows to `most` bases at
+    /// most; `rescue` keeps the copies of repeated seeds.
+    fn empty(seeder: &Seeder, cut: u64, (rescue, most): (bool, u64), bases: usize) -> Self {
+        let seeds = (bases / 32).min(1 << 20);
+        Self {
+            forward: Vec::with_capacity(bases),
             reverse: Vec::new(),
             reverse_at: 0,
-            seeds: FastMap::default(),
+            seeds: FastMap::with_capacity_and_hasher(seeds, Default::default()),
             copies: rescue.then(FastMap::default),
-            k: u64::from(seeder.scheme().k),
-            cut: delta_cut(seeder, Form::Contigs),
+            k: u64::from(seeder.scheme().k.clamp(1, 31)),
+            cut,
             offset: 0,
-        };
+            most,
+        }
+    }
+
+    #[cfg(test)]
+    fn new(rep: EntryContigs<'_>, seeder: &Seeder, rescue: bool) -> Result<Self, IndexError> {
+        let cut = delta_cut(seeder, Form::Contigs);
+        let mut reference = Self::empty(seeder, cut, (rescue, REFERENCE_CAP), 0);
         let mut scratch = SeedScratch::new(seeder.scheme());
         let mut codes = Vec::new();
         let mut seeds = Vec::new();
@@ -7662,7 +6492,7 @@ impl Reference {
                     seeds.push(seed);
                 }
             });
-            reference.append(&codes, &seeds)?;
+            reference.lead(&codes, &seeds)?;
         }
         reference.orient();
         Ok(reference)
@@ -7672,27 +6502,15 @@ impl Reference {
         rep: EntryContigs<'_>,
         seeder: &Seeder,
         cut: u64,
-        rescue: bool,
+        limits: (bool, u64),
     ) -> Result<Self, IndexError> {
-        let k = usize::from(seeder.scheme().k).clamp(1, 31);
-        let total: usize = rep.iter().map(|(_, b)| b.len()).sum();
-        let est = (total / 32).min(1 << 20);
-        let mut reference = Self {
-            forward: Vec::with_capacity(total),
-            reverse: Vec::new(),
-            reverse_at: 0,
-            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
-            copies: rescue.then(FastMap::default),
-            k: k as u64,
-            cut,
-            offset: 0,
-        };
-        let mut codes = Vec::new();
-        let mut seeds = Vec::new();
+        let total = rep.iter().map(|(_, b)| b.len()).sum();
+        let mut reference = Self::empty(seeder, cut, limits, total);
+        let (mut codes, mut seeds) = (Vec::new(), Vec::new());
         for &(_, bases) in rep {
             fill_base_codes(bases, &mut codes);
-            scan_delta_seeds(&codes, k, cut, &mut seeds);
-            reference.append(&codes, &seeds)?;
+            scan_delta_seeds(&codes, reference.k as usize, cut, &mut seeds);
+            reference.lead(&codes, &seeds)?;
         }
         reference.orient();
         Ok(reference)
@@ -7702,21 +6520,9 @@ impl Reference {
         rep: &RawMember,
         seeder: &Seeder,
         cut: u64,
-        rescue: bool,
+        limits: (bool, u64),
     ) -> Result<Self, IndexError> {
-        let k = usize::from(seeder.scheme().k).clamp(1, 31);
-        let total = rep.codes.len();
-        let est = (total / 32).min(1 << 20);
-        let mut reference = Self {
-            forward: Vec::with_capacity(total),
-            reverse: Vec::new(),
-            reverse_at: 0,
-            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
-            copies: rescue.then(FastMap::default),
-            k: k as u64,
-            cut,
-            offset: 0,
-        };
+        let mut reference = Self::empty(seeder, cut, limits, rep.codes.len());
         let mut seeds = Vec::new();
         let mut ranges = Vec::with_capacity(CONTIG_BLOCK);
         for block in 0..rep.table.contig_count().div_ceil(CONTIG_BLOCK) {
@@ -7724,8 +6530,8 @@ impl Reference {
                 .block_contigs(block, |_, range| ranges.push(range))?;
             for range in ranges.drain(..) {
                 let slice = &rep.codes[range.start as usize..range.end as usize];
-                scan_delta_seeds(slice, k, cut, &mut seeds);
-                reference.append(slice, &seeds)?;
+                scan_delta_seeds(slice, reference.k as usize, cut, &mut seeds);
+                reference.lead(slice, &seeds)?;
             }
         }
         reference.orient();
@@ -7736,23 +6542,12 @@ impl Reference {
         codes: &[u8],
         seeder: &Seeder,
         cut: u64,
-        rescue: bool,
+        limits: (bool, u64),
     ) -> Result<Self, IndexError> {
-        let k = usize::from(seeder.scheme().k).clamp(1, 31);
-        let est = (codes.len() / 16).min(1 << 20);
-        let mut reference = Self {
-            forward: Vec::with_capacity(codes.len()),
-            reverse: Vec::new(),
-            reverse_at: 0,
-            seeds: FastMap::with_capacity_and_hasher(est, Default::default()),
-            copies: rescue.then(FastMap::default),
-            k: k as u64,
-            cut,
-            offset: 0,
-        };
+        let mut reference = Self::empty(seeder, cut, limits, codes.len());
         let mut seeds = Vec::new();
-        scan_delta_seeds(codes, k, cut, &mut seeds);
-        reference.append(codes, &seeds)?;
+        scan_delta_seeds(codes, reference.k as usize, cut, &mut seeds);
+        reference.lead(codes, &seeds)?;
         reference.orient();
         Ok(reference)
     }
@@ -7768,6 +6563,7 @@ impl Reference {
             k: before.k,
             cut: before.cut,
             offset: before.offset + before.length(),
+            most: before.most,
         }
     }
 
@@ -7775,15 +6571,33 @@ impl Reference {
         self.forward.len() as u64
     }
 
-    /// Adds bases with codes `codes` and their seeds `seeds` (by position in them) after the last
-    /// base; the reverse strand follows at `orient`. Gives the reference position of the first.
-    fn append(&mut self, codes: &[u8], seeds: &[Seed]) -> Result<u64, IndexError> {
-        let start = self.length();
-        if self.offset + start + codes.len() as u64 >= u64::from(REPEATED) {
+    /// Adds bases of the representative, which the reference holds whole whatever its limit.
+    fn lead(&mut self, codes: &[u8], seeds: &[Seed]) -> Result<(), IndexError> {
+        if self.length() + codes.len() as u64 >= u64::from(REPEATED) {
             return Err(IndexError::Input(
-                "a cluster reference needs fewer than 4 Gbp".into(),
+                "a cluster representative needs fewer than 4 Gbp".into(),
             ));
         }
+        self.extend(codes, seeds);
+        Ok(())
+    }
+
+    /// Adds new bases of a member and gives the reference position of the first; `None` when the
+    /// reference has no room for them, so they stay literal and the cluster still encodes.
+    fn append(&mut self, codes: &[u8], seeds: &[Seed]) -> Option<u64> {
+        let start = self.offset + self.length();
+        let end = start + codes.len() as u64;
+        if end >= u64::from(REPEATED) || end > self.most {
+            return None;
+        }
+        self.extend(codes, seeds);
+        Some(start)
+    }
+
+    /// Adds bases with codes `codes` and their seeds `seeds` (by position in them) after the last
+    /// base; the reverse strand follows at `orient`.
+    fn extend(&mut self, codes: &[u8], seeds: &[Seed]) {
+        let start = self.length();
         self.forward.extend_from_slice(codes);
         for &seed in seeds {
             let hash = seed.hash();
@@ -7805,7 +6619,6 @@ impl Reference {
                 }
             }
         }
-        Ok(self.offset + start)
     }
 
     /// Extends the reverse strand by the bases added since the last call.
@@ -8012,7 +6825,6 @@ impl Mapper<'_> {
     ) -> Result<Draft, IndexError> {
         let (mut pieces, mut pending) = (Vec::new(), Vec::new());
         let mut final_lits: Vec<Range<u64>> = Vec::new();
-        let mut final_bytes = 0usize;
         let mut found = Vec::new();
         let mut ranges = Vec::with_capacity(CONTIG_BLOCK);
         let k = self.reference.k;
@@ -8025,7 +6837,7 @@ impl Mapper<'_> {
                 scan_delta_seeds(contig_codes, k as usize, cut, &mut found);
                 let mark = pieces.len();
                 for mut piece in self.span(&found, contig_codes, allow_rescue) {
-                    piece.place(member, contig, 0, contig_len);
+                    piece.place(member, contig, 0);
                     pieces.push(piece);
                 }
                 let kept: Vec<Range<u64>> = pieces[mark..]
@@ -8045,34 +6857,24 @@ impl Mapper<'_> {
                     } else {
                         let abs = range.start + g_start;
                         final_lits.push(abs..abs + g_len);
-                        final_bytes += g_len as usize;
                     }
                 }
             }
         }
-        let took = final_bytes == 0
-            || stash_left
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    left.checked_sub(final_bytes)
-                })
-                .is_ok();
-        let stashed = took.then(|| {
-            final_lits
-                .into_iter()
-                .map(|span| {
-                    let chunk = codes[span.start as usize..span.end as usize].to_vec();
-                    (span, chunk)
-                })
-                .collect()
-        });
+        let mut stash = Some(Stash::default());
+        for span in final_lits {
+            let own = &codes[span.start as usize..span.end as usize];
+            Stash::keep(&mut stash, span, own, stash_left);
+        }
         Ok(Draft {
             member,
             placement: Placement::default(),
             shape,
             table,
+            digest: digest_codes(codes),
             pieces,
             pending,
-            stashed,
+            stash,
         })
     }
 
@@ -8626,8 +7428,8 @@ fn bridge(anchors: &[Anchor], index: usize, member: u64, rep: u64, reverse: bool
 }
 
 /// Adds the changes that turn reference bases `from.1..to.1` into member bases `from.0..to.0`:
-/// matches kept on both diagonals, substitutions, then one indel. Returns `false` if the inner
-/// gap is frame-shifted (>25% mismatches over >=32 bp), leaving `changes` unchanged.
+/// matches kept on both diagonals, then substitutions and one indel, or the whole inner stretch
+/// replaced where that takes fewer bytes. `false`, without changes, when it replaces a long one.
 fn bridge_gap(
     oriented: &[u8],
     codes: &[u8],
@@ -8655,20 +7457,27 @@ fn bridge_gap(
             });
         }
     }
-    if paired >= 32 && (changes.len() - mark) * 4 > paired {
+    let (mut same, mut replaced) = (paired, 0);
+    // A substitution takes about a byte, as do four replaced bases, which add an indel record.
+    if (changes.len() - mark) > paired / 4 + 4 {
         changes.truncate(mark);
-        return false;
+        if inner_member as u64 > MAX_REPLACED {
+            return false;
+        }
+        (same, replaced) = (0, inner_rep);
     }
-    let at = (r + prefix + paired) as u64;
-    if inner_rep > paired {
+    let deleted = replaced.max(inner_rep - same);
+    let at = (r + prefix + same) as u64;
+    if deleted > 0 {
         changes.push(Change {
             at,
-            kind: ChangeKind::Del((inner_rep - paired) as u64),
+            kind: ChangeKind::Del(deleted as u64),
         });
-    } else if inner_member > paired {
-        let inserted = codes[m + prefix + paired..m + prefix + inner_member].to_vec();
+    }
+    if inner_member > same {
+        let inserted = codes[m + prefix + same..m + prefix + inner_member].to_vec();
         changes.push(Change {
-            at,
+            at: at + deleted as u64,
             kind: ChangeKind::Ins(inserted),
         });
     }
@@ -8676,13 +7485,14 @@ fn bridge_gap(
 }
 
 /// Cuts a segment at the reference tile boundaries into pieces with block-local scripts. Each
-/// piece is rebuilt and compared in debug builds; one that costs too much stays literal.
+/// piece is rebuilt and compared with its member bases; one that differs, which no input should
+/// cause, or that costs too much stays literal.
 fn cut_segment(
     reference: &Reference,
     segment: Segment,
     tile: u64,
     min_piece: u64,
-    _codes: &[u8],
+    codes: &[u8],
 ) -> Vec<Drafted> {
     let Segment {
         member,
@@ -8695,7 +7505,6 @@ fn cut_segment(
     let mut pieces = Vec::new();
     let (mut cursor, mut next) = (member.start, 0usize);
     let mut start = rep.start;
-    #[cfg(debug_assertions)]
     let mut rebuilt = Vec::new();
     while start < rep.end {
         let cut = if reverse {
@@ -8740,11 +7549,7 @@ fn cut_segment(
                     }
                 }
                 ChangeKind::Ins(bases) => {
-                    script.push(Edit::Ins {
-                        skip,
-                        length: bases.len() as u32,
-                        packed: pack_codes(bases),
-                    });
+                    script.push(Edit::insert(skip, bases));
                     (last, cursor) = (change.at, cursor + bases.len() as u64);
                 }
             }
@@ -8761,27 +7566,20 @@ fn cut_segment(
                 length: member_bases as u32,
                 rep_start: rep_start as u32,
                 rep_length: (end - start) as u32,
-                flags: if reverse { REVERSE } else { 0 },
-                script: 0,
+                reverse,
             },
             script,
             literal: false,
             novel_owner: false,
         };
-        #[cfg(debug_assertions)]
-        let exact = {
-            let expected = &_codes[piece_start as usize..cursor as usize];
-            let ok = rebuild(
-                &oriented[start as usize..end as usize],
-                &drafted.script,
-                &mut rebuilt,
-            )
-            .is_ok_and(|()| rebuilt == expected);
-            debug_assert!(ok, "a delta piece must rebuild its member bases");
-            ok
-        };
-        #[cfg(not(debug_assertions))]
-        let exact = true;
+        let expected = &codes[piece_start as usize..cursor as usize];
+        let exact = rebuild(
+            &oriented[start as usize..end as usize],
+            &drafted.script,
+            &mut rebuilt,
+        )
+        .is_ok_and(|()| rebuilt == expected);
+        debug_assert!(exact, "a delta piece must rebuild its member bases");
         let costly = drafted.weight() as u64 * 4 > member_bases;
         drafted.literal = !exact || costly || member_bases < min_piece;
         if member_bases > 0 {
@@ -8932,41 +7730,36 @@ fn cap_slice(
     pieces: &[(usize, usize)],
     drafts: &[Draft],
     starts: &[Vec<u64>],
-    tile: u64,
+    (tile, tile_bases): (u64, u64),
     cap: u32,
 ) -> Result<Capped, IndexError> {
-    let encode_kept = |kept: &[(usize, usize)]| -> Result<Vec<u8>, IndexError> {
+    // No bytes for no pieces, and none at all past the cap.
+    let encode_kept = |kept: &[(usize, usize)]| -> Result<Option<Vec<u8>>, IndexError> {
         if kept.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        let mut slice = Slice::default();
-        let mut ids: FastMap<&[Edit], u32> = FastMap::default();
-        for &(index, at) in kept {
-            let piece = &drafts[index].pieces[at];
-            let mut record = piece.record.clone();
-            if let Some(member_starts) = starts.get(index) {
-                record.offset += member_starts[record.contig as usize];
-            }
-            record.contig = 0;
-            record.rep_start = (u64::from(record.rep_start) % tile) as u32;
-            record.script = match piece.script.is_empty() {
-                true => 0,
-                false => *ids.entry(piece.script.as_slice()).or_insert_with(|| {
-                    slice.scripts.push(piece.script.clone());
-                    slice.scripts.len() as u32
-                }),
-            };
-            slice.pieces.push(record);
-        }
-        let encoded = slice.encode();
-        let mut stored = Vec::new();
-        encode_block(&encoded, &mut stored)?;
-        Ok(stored)
+        let stored: Vec<SlicePiece<'_>> = (kept.iter())
+            .map(|&(index, at)| {
+                let Drafted { record, script, .. } = &drafts[index].pieces[at];
+                let contig = (starts.get(index)).map_or(0, |starts| starts[record.contig as usize]);
+                SlicePiece {
+                    member: record.member,
+                    start: contig + record.offset,
+                    length: record.length,
+                    rep_start: (u64::from(record.rep_start) % tile) as u32,
+                    rep_length: record.rep_length,
+                    reverse: record.reverse,
+                    script,
+                }
+            })
+            .collect();
+        let mut block = Vec::new();
+        encode_block(&encode_slice(&stored, tile_bases), &mut block)?;
+        Ok(Some(block).filter(|block| block.len() <= cap as usize))
     };
-    let whole = encode_kept(pieces)?;
-    if whole.len() <= cap as usize {
+    if let Some(stored) = encode_kept(pieces)? {
         return Ok(Capped {
-            stored: whole,
+            stored,
             dropped: Vec::new(),
         });
     }
@@ -8974,7 +7767,7 @@ fn cap_slice(
     order.sort_unstable_by_key(|&(index, at)| {
         (Reverse(drafts[index].pieces[at].weight()), index, at)
     });
-    let encode_drop = |dropped: usize| -> Result<Vec<u8>, IndexError> {
+    let encode_drop = |dropped: usize| {
         let mut kept = order[dropped..].to_vec();
         kept.sort_unstable();
         encode_kept(&kept)
@@ -8983,14 +7776,14 @@ fn cap_slice(
     let (mut low, mut high) = (1, order.len());
     while low < high {
         let middle = (low + high) / 2;
-        match encode_drop(middle)?.len() <= cap as usize {
+        match encode_drop(middle)?.is_some() {
             true => high = middle,
             false => low = middle + 1,
         }
     }
     let dropped = order[..low].to_vec();
     Ok(Capped {
-        stored: encode_drop(low)?,
+        stored: encode_drop(low)?.unwrap_or_default(),
         dropped,
     })
 }
@@ -9012,15 +7805,12 @@ struct KeptSpan {
     rep_start: u64,
     rep_len: u64,
     reverse: bool,
-    exact: bool,
 }
 
-/// Whether two adjacent exact pieces in the same contig are contiguous in reference coordinates
-/// on the same strand (no deletion junction, reference jump, or strand flip).
+/// Whether two adjacent pieces in the same contig are contiguous in reference coordinates on
+/// the same strand (no deletion junction, reference jump, or strand flip).
 fn seamless(a: &KeptSpan, b: &KeptSpan) -> bool {
-    a.exact
-        && b.exact
-        && a.contig == b.contig
+    a.contig == b.contig
         && a.end == b.start
         && a.reverse == b.reverse
         && if !a.reverse {
@@ -9030,9 +7820,56 @@ fn seamless(a: &KeptSpan, b: &KeptSpan) -> bool {
         }
 }
 
+/// Where the pieces of a member (entry coordinates) do not copy the reference: the bases that
+/// they change or insert, and the places between two bases where they skip reference bases.
+#[derive(Default)]
+struct Breaks {
+    changed: Vec<Range<u64>>,
+    skips: Vec<u64>,
+}
+
+impl Breaks {
+    fn add(&mut self, piece: &Drafted, start: u64) {
+        let mut at = start;
+        for edit in &piece.script {
+            match edit {
+                Edit::Snp { skip, .. } => {
+                    at += u64::from(*skip) + 1;
+                    self.changed.push(at - 1..at);
+                }
+                Edit::Del { skip, .. } => {
+                    at += u64::from(*skip);
+                    self.skips.push(at);
+                }
+                Edit::Ins { skip, length, .. } => {
+                    at += u64::from(*skip) + u64::from(*length);
+                    self.changed.push(at - u64::from(*length)..at);
+                }
+            }
+        }
+    }
+
+    fn sort(&mut self) {
+        self.changed.sort_unstable_by_key(|range| range.start);
+        self.skips.sort_unstable();
+    }
+
+    /// Whether a change or skip lies within `row`; a skip at its start is of the row before.
+    fn within(&self, row: &Range<u64>) -> bool {
+        let changed = self.changed.partition_point(|range| range.end <= row.start);
+        let skip = self.skips.partition_point(|&at| at <= row.start);
+        (self.changed.get(changed)).is_some_and(|range| range.start < row.end)
+            || self.skips.get(skip).is_some_and(|&at| at < row.end)
+    }
+
+    fn skips_at(&self, at: u64) -> bool {
+        self.skips.binary_search(&at).is_ok()
+    }
+}
+
 /// For each `INDEX_BASES` member bases, how many reference tiles (of `tile` bases) its kept
 /// pieces use, the ascending reference tile ids concatenated across rows, and 2-bit slice-free
-/// certificates (`CERT_EXACT`, `CERT_CONT`) derived strictly from final kept pieces.
+/// certificates (`CERT_EXACT`, `CERT_CONT`): a row copies as a whole though its pieces do not.
 fn member_tiles(
     pieces: &[Drafted],
     table: &ContigTable,
@@ -9040,29 +7877,32 @@ fn member_tiles(
 ) -> (Vec<u32>, Vec<u32>, Vec<u8>) {
     let mut cells = Vec::new();
     let mut kept = Vec::new();
+    let mut breaks = Breaks::default();
     for piece in pieces.iter().filter(|piece| !piece.literal) {
         let span = piece.entry_span(table);
         if span.is_empty() {
             continue;
         }
         let rep_start = u64::from(piece.record.rep_start);
-        let rep_len = u64::from(piece.record.rep_length);
         let t = (rep_start / tile) as u32;
         let rows = span.start / INDEX_BASES..=(span.end - 1) / INDEX_BASES;
         cells.extend(rows.map(|k| (k, t)));
-        kept.push(KeptSpan {
-            start: span.start,
-            end: span.end,
-            contig: piece.record.contig,
-            rep_start,
-            rep_len,
-            reverse: piece.record.flags & REVERSE != 0,
-            exact: piece.script.is_empty() && piece.record.length == piece.record.rep_length,
-        });
+        breaks.add(piece, span.start);
+        if piece.record.rep_length > 0 {
+            kept.push(KeptSpan {
+                start: span.start,
+                end: span.end,
+                contig: piece.record.contig,
+                rep_start,
+                rep_len: u64::from(piece.record.rep_length),
+                reverse: piece.record.reverse,
+            });
+        }
     }
     cells.sort_unstable();
     cells.dedup();
     kept.sort_unstable_by_key(|p| p.start);
+    breaks.sort();
     let bases = table.bases();
     let rows = bases.div_ceil(INDEX_BASES) as usize;
     let mut counts = Vec::with_capacity(rows);
@@ -9084,28 +7924,22 @@ fn member_tiles(
         }
         let mut exact_ok = !row_tiles.is_empty()
             && row_tiles.len() <= LEND_TILES
-            && row_tiles.windows(2).all(|w| w[1] == w[0] + 1);
+            && row_tiles.windows(2).all(|w| w[1] == w[0] + 1)
+            && !breaks.within(&(row_start..row_end));
         if exact_ok {
             let mut cursor = row_start;
             let mut prev: Option<&KeptSpan> = None;
-            let mut j = idx;
-            while j < kept.len() && kept[j].start < row_end {
-                let cur = &kept[j];
-                if !cur.exact
-                    || cur.start > cursor
+            for cur in kept[idx..].iter().take_while(|cur| cur.start < row_end) {
+                if cur.start > cursor
                     || (prev.is_some() && cur.start != cursor)
                     || prev.is_some_and(|p| p.contig == cur.contig && !seamless(p, cur))
                 {
-                    exact_ok = false;
                     break;
                 }
                 cursor = cur.end.min(row_end);
                 prev = Some(cur);
-                j += 1;
             }
-            if cursor != row_end {
-                exact_ok = false;
-            }
+            exact_ok = cursor == row_end;
         }
         let cont_ok = if k == 0 {
             false
@@ -9115,13 +7949,9 @@ fn member_tiles(
         {
             true
         } else if let Some(right) = kept.get(idx) {
-            if right.start < row_start {
-                right.exact
-            } else if right.start == row_start {
-                idx > 0 && seamless(&kept[idx - 1], right)
-            } else {
-                false
-            }
+            !breaks.skips_at(row_start)
+                && (right.start < row_start
+                    || (right.start == row_start && idx > 0 && seamless(&kept[idx - 1], right)))
         } else {
             false
         };
@@ -9212,14 +8042,6 @@ fn join_ranges(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     joined
 }
 
-/// The complement of each upper case ASCII base.
-const COMPLEMENT: [u8; 256] = {
-    let mut table = [0u8; 256];
-    (table[b'A' as usize], table[b'C' as usize]) = (b'T', b'G');
-    (table[b'G' as usize], table[b'T' as usize]) = (b'C', b'A');
-    table
-};
-
 /// Rebuilds one drafted piece's member codes from `reference.forward` and its script.
 fn rebuild_piece(reference: &Reference, piece: &Drafted) -> Result<Vec<u8>, IndexError> {
     rebuild_from(&reference.forward, piece)
@@ -9231,7 +8053,7 @@ fn rebuild_from(forward: &[u8], piece: &Drafted) -> Result<Vec<u8>, IndexError> 
     let end = start + piece.record.rep_length as usize;
     let raw = forward.get(start..end).ok_or_else(layout_wrong)?;
     let mut out = Vec::with_capacity(piece.record.length as usize);
-    if piece.record.flags & REVERSE == 0 {
+    if !piece.record.reverse {
         rebuild(raw, &piece.script, &mut out)?;
     } else {
         let rev: Vec<u8> = raw.iter().rev().map(|&c| 3 - c).collect();

@@ -10,8 +10,8 @@ use super::contig_table::{CONTIG_BLOCK, ContigTable};
 #[cfg(test)]
 use super::delta::encode_slots;
 use super::delta::{
-    BATCH, ClusterStats, CodeSlots, DeltaOptions, EntryContigs, Members, RawMember, STASH_CAP,
-    encode_raw, encode_slots_guarded,
+    BATCH, ClusterStats, CodeSlots, DeltaOptions, EntryContigs, MAX_ENTRY, Members, RawMember,
+    STASH_CAP, encode_raw, encode_slots_guarded,
 };
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
@@ -21,9 +21,9 @@ use super::order::{
     ContigMaps, EntryOrder, OrderPlan, Profile, contig_n50, plan_layouts, plan_order,
 };
 use super::packed::{
-    BLOCK_BYTES, MarkovModel, PackedSequence, PackedWriter, encode_superblocks, frame_bytes,
-    patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_codes, unpack_2bit_slice,
-    unpack_raw_frames,
+    BLOCK_BYTES, MIN_COMPRESSED, PackedSequence, PackedWriter, compress_packed, encode_superblocks,
+    frame_bytes, patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_codes,
+    unpack_2bit_slice, unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
@@ -193,14 +193,14 @@ pub fn build_shard(
         let slabs = (options.singleton && !options.sketch_only)
             .then(|| {
                 let dir = pieces.as_ref().expect("pieces tempdir").path();
-                SlabStore::create(dir, options.threads.clamp(1, 32))
+                SlabStore::create(dir, "slab", options.threads.clamp(1, 32))
             })
             .transpose()?;
         let mut context = Context {
             seeder: Seeder::new(options.parameters.scheme)?,
             parameters: options.parameters,
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
-            slabs: slabs.as_ref(),
+            slabs,
             spill: SeedSpill::create(temporary, widths, similar, positions)?,
             positions,
             compress_pass1,
@@ -213,7 +213,7 @@ pub fn build_shard(
             } else {
                 index_files(inputs, &context)?
             };
-            if let Some(slabs) = &slabs {
+            if let Some(slabs) = &context.slabs {
                 slabs.flush()?;
             }
             rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
@@ -244,9 +244,8 @@ pub fn build_shard(
             let names = &names[..chunk_paths.len()];
             let output = Output {
                 pieces,
-                slabs: slabs.as_ref(),
+                slabs: context.slabs.as_ref(),
                 paths: chunk_paths,
-                names,
                 maps: maps.as_ref(),
             };
             // Encode clusters and slot packs first so their working sets drop before seed
@@ -258,20 +257,25 @@ pub fn build_shard(
                 &context.seeder,
                 !context.compress_pass1,
             )?;
-            let remove_inputs = slabs.is_none();
+            let remove_inputs = output.slabs.is_none();
+            let (spill, slabs) = (context.spill, context.slabs);
+            // The raw pieces of singletons leave the disk before the chunks take their place.
+            if let Some(slabs) = slabs.filter(|_| stored.settled) {
+                slabs.remove()?;
+            }
             let parameters = options.parameters;
             let (seeds, copied) = std::thread::scope(|scope| {
-                let (paths, names) = (output.paths, output.names);
                 let copying = scope.spawn(move || {
                     let (pieces, places) = (&stored.pieces, &stored.places);
-                    let files = write_sequence_files(paths, names, pieces, places, remove_inputs)?;
+                    let files =
+                        write_sequence_files(chunk_paths, names, pieces, places, remove_inputs)?;
                     Ok::<_, IndexError>((files, stored))
                 });
                 let remap = (plan.as_ref())
                     .filter(|plan| !plan.is_identity())
                     .map(|plan| plan.to_physical.as_slice());
                 let bucket_bits = options.bucket_bits;
-                let (spill, kind) = (context.spill, (locators, remap, maps.as_ref()));
+                let kind = (locators, remap, maps.as_ref());
                 let seeds = write_seeds(index, parameters, &entries, spill, bucket_bits, kind);
                 let copied = copying
                     .join()
@@ -319,7 +323,6 @@ struct Output<'a> {
     pieces: &'a Path,
     slabs: Option<&'a SlabStore>,
     paths: &'a [PathBuf],
-    names: &'a [String],
     maps: Option<&'a ContigMaps>,
 }
 
@@ -332,6 +335,8 @@ struct Stored {
     refs: Vec<Option<ClusterRef>>,
     mixed: Vec<Option<Box<MixedRecord>>>,
     clusters: Vec<ClusterRecord>,
+    /// Whether no piece lies in the slabs of Pass 1 any more.
+    settled: bool,
 }
 
 /// Encodes each group of several entries that `stored_groups` forms into one cluster file, then
@@ -435,22 +440,19 @@ fn store_sequences(
     }
     // Compress remaining final standalone raw pieces only when Markov-rANS passes the 1/16 gate,
     // and compute the canonical SHA-256 on surviving raw pieces whose Pass-1 digest was skipped.
-    if raw_pieces && !output.paths.is_empty() {
+    let settled = raw_pieces && !output.paths.is_empty();
+    let kept = match output.slabs.filter(|_| settled) {
+        Some(slabs) => Some(SlabStore::create(output.pieces, "kept", slabs.paths.len())?),
+        None => None,
+    };
+    if settled {
         let updated = (0..entries.len())
             .into_par_iter()
             .filter(|&e| refs[e].is_none() && mixed[e].is_none() && sequences[e].is_some())
             .map(|e| {
                 let record = sequences[e].as_ref().ok_or(IndexError::SketchOnly)?;
-                if let Some(slabs) = output.slabs {
-                    if let Some(compressed) = compress_slab_piece(slabs, e, record)? {
-                        return Ok((e, Some(compressed)));
-                    }
-                    if record.sha256.is_empty() {
-                        let mut next = record.clone();
-                        next.sha256 = sha256_slab(slabs, record)?;
-                        return Ok((e, Some(next)));
-                    }
-                    return Ok((e, None));
+                if let (Some(slabs), Some(kept)) = (output.slabs, &kept) {
+                    return Ok((e, Some(settle_slab_piece((slabs, kept), e, record)?)));
                 }
                 let path = piece_path(e);
                 if let Some(compressed) = compress_piece(&path, record)? {
@@ -464,8 +466,8 @@ fn store_sequences(
                 Ok((e, None))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
-        if let Some(slabs) = output.slabs {
-            slabs.flush()?;
+        if let Some(kept) = &kept {
+            kept.flush()?;
         }
         for (e, next) in updated {
             if let Some(record) = next {
@@ -491,7 +493,7 @@ fn store_sequences(
                 Some((path.clone(), 0..0, bases, Err(at.cluster as usize)))
             }
             (None, Some(sequence), _) => {
-                let path = match output.slabs {
+                let path = match kept.as_ref().or(output.slabs) {
                     Some(slabs) => slabs.paths[sequence.file].clone(),
                     None => piece_path(physical),
                 };
@@ -548,6 +550,7 @@ fn store_sequences(
         refs,
         mixed,
         clusters,
+        settled,
     })
 }
 
@@ -571,11 +574,11 @@ struct ShareCounts {
     repairs: u64,
     kept: u64,
     /// Packs that their guard, a repair or their cohort dropped, and those of the guard with
-    /// their stored bytes and the bytes of their contigs at two bits each.
+    /// their stored bytes and the bytes that their contigs take on their own.
     declined_packs: u64,
     guard_packs: u64,
     guard_bytes: u64,
-    guard_raw: u64,
+    guard_alone: u64,
     /// Bases of the contigs of the kept packs, and where their stored bytes go.
     packed_bases: u64,
     packed: ClusterStats,
@@ -598,7 +601,7 @@ impl ShareCounts {
             "jam: routing: units {} contigs {} postings {} hot_keys {} votes {} weak {} \
              followers {} deep {} groups {} links {}; packs {} encodes {} repairs {} kept {} \
              declined_packs {} packed_bases {}; samples hopeless {} declined {} cohort {} \
-             mixed {}; guard declined {} packs of {} bytes for {} at 2 bits; kept packs \
+             mixed {}; guard declined {} packs of {} bytes for {} alone; kept packs \
              directory {} reference {} slices {} literals {} bytes, novel {} literal {} bases, \
              pieces {} exact {}",
             route.units,
@@ -623,7 +626,7 @@ impl ShareCounts {
             self.mixed,
             self.guard_packs,
             self.guard_bytes,
-            self.guard_raw,
+            self.guard_alone,
             self.packed.directory_bytes,
             self.packed.rep_bytes,
             self.packed.slice_bytes,
@@ -651,14 +654,14 @@ const REPAIR_ROUNDS: usize = 4;
 /// at most: varints and a 64-character digest. A sample adds five for each pack it names.
 const PACK_RECORD_BYTES: u64 = 128;
 const MIXED_RECORD_BYTES: u64 = 32;
-/// Share of the bytes of its contigs at two bits each that a slot pack stores at most, with 4
+/// Share of the bytes that its contigs take on their own that a slot pack stores at most, with 4
 /// placement bytes per slot and a block of padding: a pack of low return would cost each cold
 /// search that reads it more than it saves.
 const PACK_SHARE: (u64, u64) = (19, 20);
 /// Bytes of the contig tables of pieces that the encodes keep in memory at most.
 const TABLE_BYTES: u64 = 256 << 20;
 /// Slots whose pieces share one delta slice; keeps slice decode fast and slice RAM lean.
-const SLOT_GROUP: u32 = 24;
+const SLOT_GROUP: u32 = 48;
 
 /// A slot pack that its encode kept: its record, file, contigs (leaders first), and leader count.
 struct KeptPack {
@@ -669,8 +672,44 @@ struct KeptPack {
     leaders: usize,
 }
 
-/// What the encodes of slot packs read: the routes, the pieces and the seeder of anchors.
-type Sources<'a> = (&'a Routes, &'a Pieces<'a>, &'a Seeder);
+/// What the encodes of slot packs read: the routes, the pieces, what each sample stores without
+/// packs, and the seeder of anchors.
+type Sources<'a> = (&'a Routes, &'a Pieces<'a>, &'a [Alone], &'a Seeder);
+
+/// What a sample stores without packs, which packing has to beat: its bases as superblocks where
+/// these save enough, by an estimate from a sample of them, else as raw frames.
+#[derive(Clone, Copy, Debug)]
+struct Alone {
+    bases: u64,
+    base_bytes: u64,
+    /// The names and all else that the sample stores whatever its bases take.
+    name_bytes: u64,
+}
+
+impl Alone {
+    /// Stored bytes past the metadata.
+    fn bytes(&self) -> u64 {
+        self.base_bytes + self.name_bytes
+    }
+
+    /// What `bases` of its bases take on their own, at the rate of the sample.
+    fn share(&self, bases: u64) -> u64 {
+        let raw = bases.div_ceil(4);
+        match frame_bytes(self.bases) {
+            0 => raw,
+            whole => (u128::from(raw) * u128::from(self.base_bytes) / u128::from(whole)) as u64,
+        }
+    }
+
+    /// What the frames of `bases` of its bases take once packs hold the others.
+    fn frames(&self, bases: u64) -> u64 {
+        let raw = frame_bytes(bases);
+        match bases < MIN_COMPRESSED || self.base_bytes >= frame_bytes(self.bases) {
+            true => raw,
+            false => raw.min((self.base_bytes * bases).div_ceil(self.bases)),
+        }
+    }
+}
 
 /// Routes the contigs of the multi-contig `samples` into slot packs within `caps`, from the
 /// pieces that `piece_path` gives. A pack is kept only when every sample with a contig in it, and
@@ -695,10 +734,13 @@ fn share_contigs(
         ..ShareCounts::default()
     };
     let mut out = vec![false; samples.len()];
-    counts.hopeless = drop_hopeless(&mut routes, &pieces, &records, &mut out)?;
+    let alone = (records.par_iter().enumerate())
+        .map(|(sample, record)| pieces.alone(sample, record))
+        .collect::<Result<Vec<_>, _>>()?;
+    counts.hopeless = drop_hopeless(&mut routes, &alone, &mut out);
     let groups = pack_group_lists(&routes, caps);
     counts.packs = groups.len() as u64;
-    let sources = (&routes, &pieces, dense);
+    let sources = (&routes, &pieces, &alone[..], dense);
     let mut packs: Vec<Option<KeptPack>> = (0..groups.len()).map(|_| None).collect();
     let all = groups
         .into_iter()
@@ -708,11 +750,10 @@ fn share_contigs(
     for (at, pack) in encode_packs(all, sources, (directory, 0), &mut counts)? {
         packs[at] = pack;
     }
-    let settled = (&records[..], &mut out[..]);
-    let sizes = settle_samples(&mut packs, sources, settled, directory, &mut counts)?;
+    let sizes = settle_samples(&mut packs, sources, &mut out, directory, &mut counts)?;
     drop(pieces);
-    drop_cohorts(&mut packs, &sizes, &records, &mut counts)?;
-    let sources = (&paths[..], &records[..], &routes);
+    drop_cohorts(&mut packs, &sizes, &alone, &mut counts)?;
+    let sources = (&paths[..], &records[..], &alone[..], &routes);
     let commit = ((packs, &sizes[..]), (first, directory));
     let mut shared = commit_mixed(samples, commit.0, sources, commit.1, &mut counts)?;
     shared.counts = counts;
@@ -723,15 +764,10 @@ fn share_contigs(
 /// Drops from `routes` the samples that could not shrink even if every packable routed contig
 /// of theirs went into one pack: as others leave, groups shrink too, so this repeats until none
 /// is left. Marks them `out` and gives their number.
-fn drop_hopeless(
-    routes: &mut Routes,
-    pieces: &Pieces<'_>,
-    records: &[&SequenceRecord],
-    out: &mut [bool],
-) -> Result<u64, IndexError> {
+fn drop_hopeless(routes: &mut Routes, alone: &[Alone], out: &mut [bool]) -> u64 {
     let mut dropped = 0;
     loop {
-        let mut routed = vec![(0u64, 0usize); records.len()];
+        let mut routed = vec![(0u64, 0usize); alone.len()];
         for group in routes.groups().filter(|g| g.len() >= MIN_GROUP) {
             for &member in group {
                 let sample = parts(member).0;
@@ -744,13 +780,13 @@ fn drop_hopeless(
             if bases == 0 {
                 continue;
             }
-            let best = own_size(sample, (bases, contigs, 1), routes, pieces, records[sample])?;
-            if !shrinks(&best, records[sample]) {
+            let best = own_size(sample, (bases, contigs, 1), routes, &alone[sample]);
+            if !shrinks(&best, &alone[sample]) {
                 (out[sample], hopeless, dropped) = (true, true, dropped + 1);
             }
         }
         if !hopeless {
-            return Ok(dropped);
+            return dropped;
         }
         routes.drop_samples(out);
     }
@@ -762,25 +798,25 @@ fn drop_hopeless(
 fn settle_samples(
     packs: &mut [Option<KeptPack>],
     sources: Sources<'_>,
-    (records, out): (&[&SequenceRecord], &mut [bool]),
+    out: &mut [bool],
     directory: &Path,
     counts: &mut ShareCounts,
 ) -> Result<Vec<Option<MixedSize>>, IndexError> {
-    let routes = sources.0;
+    let (routes, alone) = (sources.0, sources.2);
     let mut round = 0;
     loop {
-        let placed = placements(packs, records.len());
-        let mut sizes = Vec::with_capacity(records.len());
+        let placed = placements(packs, alone.len());
+        let mut sizes = Vec::with_capacity(alone.len());
         let mut declined = Vec::new();
         for (sample, placed) in placed.iter().enumerate() {
             if placed.is_empty() {
                 sizes.push(None);
                 continue;
             }
-            let size = mixed_size(sample, placed, routes, sources.1, records[sample])?;
+            let size = mixed_size(sample, placed, routes, &alone[sample]);
             if !size
                 .as_ref()
-                .is_some_and(|size| shrinks(size, records[sample]))
+                .is_some_and(|size| shrinks(size, &alone[sample]))
             {
                 declined.push(sample);
             }
@@ -871,10 +907,10 @@ fn placements(packs: &[Option<KeptPack>], samples: usize) -> Vec<Vec<(usize, u32
 fn drop_cohorts(
     packs: &mut [Option<KeptPack>],
     sizes: &[Option<MixedSize>],
-    records: &[&SequenceRecord],
+    alone: &[Alone],
     counts: &mut ShareCounts,
 ) -> Result<(), IndexError> {
-    let mut parent: Vec<usize> = (0..records.len()).collect();
+    let mut parent: Vec<usize> = (0..alone.len()).collect();
     for pack in packs.iter().flatten() {
         let first = parts(pack.owners[0]).0;
         for &owner in &pack.owners[1..] {
@@ -885,7 +921,7 @@ fn drop_cohorts(
             parent[one.max(other)] = one.min(other);
         }
     }
-    let (mut before, mut after) = (vec![0u64; records.len()], vec![0u64; records.len()]);
+    let (mut before, mut after) = (vec![0u64; alone.len()], vec![0u64; alone.len()]);
     for pack in packs.iter().flatten() {
         let cohort = cohort_of(&mut parent, parts(pack.owners[0]).0);
         after[cohort] += aligned(pack.record.bytes) + PACK_RECORD_BYTES;
@@ -893,7 +929,7 @@ fn drop_cohorts(
     for (sample, size) in sizes.iter().enumerate() {
         if let Some(size) = size {
             let cohort = cohort_of(&mut parent, sample);
-            before[cohort] += aligned(records[sample].bytes);
+            before[cohort] += aligned(alone[sample].bytes());
             after[cohort] += aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * size.packs as u64;
         }
     }
@@ -929,10 +965,10 @@ fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(BLOCK_BYTES)
 }
 
-/// Whether a mixed sample of `size` stores fewer bytes than its piece of `record` alone,
-/// counting the 4 KiB alignment and its manifest record.
-fn shrinks(size: &MixedSize, record: &SequenceRecord) -> bool {
-    aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * (size.packs as u64) < aligned(record.bytes)
+/// Whether a mixed sample of `size` stores fewer bytes than the sample `alone` does, counting
+/// the 4 KiB alignment and its manifest record.
+fn shrinks(size: &MixedSize, alone: &Alone) -> bool {
+    aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * (size.packs as u64) < aligned(alone.bytes())
 }
 
 /// Removes the files of encoded slot packs that no sample takes.
@@ -1220,7 +1256,7 @@ fn encode_packs(
     (directory, round): (&Path, usize),
     counts: &mut ShareCounts,
 ) -> Result<Vec<(usize, Option<KeptPack>)>, IndexError> {
-    let (routes, pieces, dense) = sources;
+    let (routes, pieces, alone, dense) = sources;
     let batches = pack_batches(&packs, routes);
     let mut encoded = Vec::with_capacity(packs.len());
     let encode_batch = |slice: &[(usize, PackInput)], held: &[(Owner, Vec<u8>)]| {
@@ -1238,7 +1274,7 @@ fn encode_packs(
                     }
                     PackInput::Ordered(owners, leaders) => (owners.clone(), *leaders),
                 };
-                encode_pack(&owners, held, (routes, &path), dense, &stash_left, leaders)
+                encode_pack(&owners, held, (alone, &path), dense, &stash_left, leaders)
                     .map(|guard| (guard, path))
             })
             .collect::<Result<Vec<_>, IndexError>>()
@@ -1265,9 +1301,9 @@ fn encode_packs(
     for (guard, _) in encoded.iter().filter(|(guard, _)| guard.kept.is_none()) {
         counts.declined_packs += 1;
         counts.guard_packs += 1;
-        (counts.guard_bytes, counts.guard_raw) = (
+        (counts.guard_bytes, counts.guard_alone) = (
             counts.guard_bytes + guard.bytes,
-            counts.guard_raw + guard.raw,
+            counts.guard_alone + guard.alone,
         );
     }
     let kept = (packs.into_iter().zip(encoded)).map(|((at, _), (guard, path))| {
@@ -1289,7 +1325,7 @@ fn encode_packs(
 fn commit_mixed(
     samples: &[usize],
     (packs, sizes): (Vec<Option<KeptPack>>, &[Option<MixedSize>]),
-    (paths, records, routes): (&[PathBuf], &[&SequenceRecord], &Routes),
+    (paths, records, alone, routes): (&[PathBuf], &[&SequenceRecord], &[Alone], &Routes),
     (first, directory): (usize, &Path),
     counts: &mut ShareCounts,
 ) -> Result<Shared, IndexError> {
@@ -1308,7 +1344,7 @@ fn commit_mixed(
     let mut before = 0;
     for (sample, size) in sizes.iter().enumerate() {
         if let Some(size) = size.as_ref().filter(|_| !placed[sample].is_empty()) {
-            before += aligned(records[sample].bytes);
+            before += aligned(alone[sample].bytes());
             after += aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * size.packs as u64;
         }
     }
@@ -1357,26 +1393,25 @@ struct MixedSize {
 }
 
 /// The size of the own region of `sample` whose contigs `placed` (contig, pack, slot) lie in
-/// slot packs, from the lengths of `routes` and its `record`. `None` when its placement map
-/// cannot name the slots.
+/// slot packs, from the lengths of `routes` and what it stores `alone`. `None` when its placement
+/// map cannot name the slots.
 fn mixed_size(
     sample: usize,
     placed: &[(usize, u32, u32)],
     routes: &Routes,
-    pieces: &Pieces<'_>,
-    record: &SequenceRecord,
-) -> Result<Option<MixedSize>, IndexError> {
+    alone: &Alone,
+) -> Option<MixedSize> {
     let mut packs: Vec<u32> = placed.iter().map(|&(_, pack, _)| pack).collect();
     packs.sort_unstable();
     packs.dedup();
     if packs.len() > MAX_PACKS || placed.iter().any(|&(.., slot)| slot as usize >= MAX_SLOTS) {
-        return Ok(None);
+        return None;
     }
     let clustered = (placed.iter())
         .map(|&(contig, ..)| routes.length(owner(sample, contig)))
         .sum();
     let placements = (clustered, placed.len(), packs.len());
-    own_size(sample, placements, routes, pieces, record).map(Some)
+    Some(own_size(sample, placements, routes, alone))
 }
 
 /// The size of the own region of `sample` with `clustered` bases in `placements` slots of
@@ -1385,27 +1420,12 @@ fn own_size(
     sample: usize,
     (clustered, placements, packs): (u64, usize, usize),
     routes: &Routes,
-    pieces: &Pieces<'_>,
-    record: &SequenceRecord,
-) -> Result<MixedSize, IndexError> {
-    let bases = routes.bases[sample];
-    let layout = || IndexError::format("piece layout");
-    let raw = frame_bytes(bases);
-    let stored_bases = pieces.base_bytes(sample)?;
-    let names = (record.bytes.checked_sub(stored_bases)).ok_or_else(layout)?;
-    let local = bases.checked_sub(clustered).ok_or_else(layout)?;
-    let local_frames = if stored_bases == raw || bases == 0 {
-        frame_bytes(local)
-    } else if local == 0 {
-        0
-    } else {
-        (stored_bases * local)
-            .div_ceil(bases)
-            .min(frame_bytes(local))
-    };
+    alone: &Alone,
+) -> MixedSize {
+    let frames = alone.frames(alone.bases.saturating_sub(clustered));
     let map = Placement::encoded_size(routes.contigs(sample) as usize, placements) as u64;
-    let bytes = local_frames + names + map;
-    Ok(MixedSize { bytes, packs })
+    let bytes = frames + alone.name_bytes + map;
+    MixedSize { bytes, packs }
 }
 
 /// The bases of every contig of `packs` (place, contigs), read from `pieces` one sample at a
@@ -1436,20 +1456,20 @@ fn gather_contigs(
 }
 
 /// What the guard of `encode_pack` made of one pack: its record and stats when kept, the bytes
-/// it would store and the bytes of its contigs at two bits each.
+/// it would store and the bytes that its contigs take on their own.
 struct Guarded {
     kept: Option<(ClusterRecord, ClusterStats, Vec<Owner>, usize)>,
     bytes: u64,
-    raw: u64,
+    alone: u64,
 }
 
 /// Encodes the slot pack of the contigs `pack`, its leader first, from their bases `held`, into
-/// a file at `path`; no file unless it stores at most `PACK_SHARE` of their bytes at two bits
-/// each, counting 4 placement bytes per slot and a block of padding.
+/// a file at `path`; no file unless it stores at most `PACK_SHARE` of what they take in their
+/// samples `alone`, counting 4 placement bytes per slot and a block of padding.
 fn encode_pack(
     pack: &[Owner],
     held: &[(Owner, Vec<u8>)],
-    (routes, path): (&Routes, &Path),
+    (alone, path): (&[Alone], &Path),
     seeder: &Seeder,
     stash_left: &std::sync::atomic::AtomicUsize,
     leaders: usize,
@@ -1466,10 +1486,18 @@ fn encode_pack(
         group: SLOT_GROUP,
         ..DeltaOptions::default()
     };
-    let raw_all: u64 = pack
-        .iter()
-        .map(|&owner| routes.length(owner).div_ceil(4))
-        .sum();
+    let codes_of = |owner: Owner| bases_of(owner).map(|codes| codes.len() as u64);
+    let sizes = (pack.iter())
+        .map(|&owner| {
+            let bases = codes_of(owner)?;
+            Ok((bases.div_ceil(4), alone[parts(owner).0].share(bases)))
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let (raw_all, alone_all) =
+        (sizes.iter()).fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
+    // The encoder sums raw bytes, so its share scales by what all contigs take of theirs.
+    let (share, whole) = PACK_SHARE;
+    let guard = (share * alone_all.max(1), whole * raw_all.max(1));
     let Some((encoded, kept_slots)) = encode_slots_guarded(
         rep,
         &CodeSlots(&slots),
@@ -1477,33 +1505,30 @@ fn encode_pack(
         &options,
         Some(stash_left),
         leaders,
-        Some(PACK_SHARE),
+        Some(guard),
     )?
     else {
         return Ok(Guarded {
             kept: None,
-            bytes: raw_all,
-            raw: raw_all,
+            bytes: alone_all,
+            alone: alone_all,
         });
     };
     let mut kept_owners = Vec::with_capacity(1 + kept_slots.len());
     kept_owners.push(pack[0]);
     let mut kept_leaders = usize::from(leaders > 0);
+    let mut kept_alone = sizes[0].1;
     for idx in kept_slots {
         kept_owners.push(pack[1 + idx]);
+        kept_alone += sizes[1 + idx].1;
         if idx + 1 < leaders {
             kept_leaders += 1;
         }
     }
-    let raw: u64 = kept_owners
-        .iter()
-        .map(|&owner| routes.length(owner).div_ceil(4))
-        .sum();
-    let (share, whole) = PACK_SHARE;
     let overhead = 4 * kept_owners.len() as u64 + BLOCK_BYTES;
     let bytes = encoded.bytes.len() as u64;
     let cost = bytes + overhead;
-    let kept = match cost * whole > raw * share {
+    let kept = match cost * whole > kept_alone * share {
         true => None,
         false => Some((
             write_encoded(path, &encoded, kept_owners.len() as u32)?,
@@ -1512,11 +1537,12 @@ fn encode_pack(
             kept_leaders,
         )),
     };
-    Ok(Guarded { kept, bytes, raw })
+    Ok(Guarded {
+        kept,
+        bytes,
+        alone: kept_alone,
+    })
 }
-
-/// Bases per compressed superblock in packed sequences (`8 KiB` raw 2-bit).
-const SUPER_BASES: u64 = 32_768;
 
 /// Appends `len` LSB-first 2-bit bases starting at base offset `src_off` in `src` onto `dst`,
 /// which holds `dst_bases` bases with unused high bits of its last byte zeroed.
@@ -1580,21 +1606,6 @@ fn append_packed_bits(
         }
         dst.push(byte);
     }
-}
-
-/// Gates and encodes contiguous 2-bit `packed` bases with Markov-rANS; returns `None` when
-/// below 16 KiB or failing the `1/16` saving gate before allocating superblocks.
-fn try_compress_packed(packed: &[u8], bases: u64) -> Result<Option<Vec<u8>>, IndexError> {
-    if bases < 16_384 {
-        return Ok(None);
-    }
-    let order = if bases >= 262_144 { 5 } else { 4 };
-    let blocks = bases.div_ceil(SUPER_BASES) as usize;
-    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
-    let Some(model) = MarkovModel::train_packed(packed, bases as usize, order, overhead) else {
-        return Ok(None);
-    };
-    encode_superblocks(packed, bases, &model)
 }
 
 /// Streams contiguous 2-bit `packed` bytes as 4 KiB CRC-checked frames into `out` and `digest`
@@ -1693,7 +1704,7 @@ fn write_mixed(
             }
         }
         debug_assert_eq!(copied, own_bases);
-        if let Some(comp) = try_compress_packed(&packed, copied)? {
+        if let Some(comp) = compress_packed(&packed, copied)? {
             drop(packed);
             let meta = patch_meta_frames(&meta, true, comp.len() as u64)?;
             out.write_all(&meta).at(output)?;
@@ -1951,6 +1962,22 @@ impl<'a> Pieces<'a> {
             self.held.fetch_sub(bytes, Ordering::Relaxed);
         }
         Ok((table, frames_at, compressed))
+    }
+
+    /// What `sample` stores without packs, where the final pass compresses a raw piece.
+    fn alone(&self, sample: usize, record: &SequenceRecord) -> Result<Alone, IndexError> {
+        let (table, frames_at, compressed) = self.table_info(sample)?;
+        let (stored, bases) = (self.base_bytes(sample)?, table.bases());
+        let estimate = match compressed {
+            true => None,
+            false => train_raw_frames(&LocalFile::open(&self.paths[sample])?, frames_at, bases)?,
+        };
+        Ok(Alone {
+            bases,
+            base_bytes: estimate.map_or(stored, |(_, bytes)| bytes.min(stored)),
+            name_bytes: (record.bytes.checked_sub(stored))
+                .ok_or_else(|| IndexError::format("piece layout"))?,
+        })
     }
 
     /// Stored base-frame bytes of the Pass 1 piece of `sample`.
@@ -2245,6 +2272,15 @@ fn stored_groups(plan: &OrderPlan, entries: &[EntryRecord]) -> Vec<StoredGroup> 
         let small = bases <= PACK_BASES
             && span.len() <= PACK_ENTRIES
             && (largest <= SMALL_BASES || plasmids);
+        if largest > MAX_ENTRY {
+            // No shared reference holds such an entry, so its cluster stores each one alone.
+            groups.extend(members.map(|entry| StoredGroup {
+                members: vec![entry],
+                spans: vec![0],
+                rescue: false,
+            }));
+            continue;
+        }
         if !small {
             let members = members.collect();
             let (spans, rescue) = (vec![0], plasmids);
@@ -2317,10 +2353,8 @@ fn keep_pieces(groups: &mut Vec<StoredGroup>, entries: usize, chunks: usize) {
 /// The input contigs of a physical entry in their stored order, when they move.
 type ContigOrder<'a> = dyn Fn(usize) -> Option<&'a [u32]> + 'a;
 
-/// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
-/// from their packed sequences of Pass 1, so no input is read again, and removes these. Each
-/// member stores its contigs in the order that `order_of` gives; `bases` are those of all.
-/// Append-only slab files storing Pass-1 singleton packed sequences without per-entry temp files.
+/// Append-only slab files of singleton packed sequences, which take no file per entry: one set
+/// for the raw pieces of Pass 1, another for those that no cluster stores.
 struct SlabStore {
     paths: Vec<PathBuf>,
     writers: Vec<Mutex<(std::io::BufWriter<std::fs::File>, u64)>>,
@@ -2328,12 +2362,12 @@ struct SlabStore {
 }
 
 impl SlabStore {
-    fn create(dir: &Path, count: usize) -> Result<Self, IndexError> {
+    fn create(dir: &Path, name: &str, count: usize) -> Result<Self, IndexError> {
         let mut paths = Vec::with_capacity(count);
         let mut writers = Vec::with_capacity(count);
         let mut readers = Vec::with_capacity(count);
         for i in 0..count {
-            let path = dir.join(format!("slab{i}"));
+            let path = dir.join(format!("{name}{i}"));
             let file = std::fs::File::create_new(&path).at(&path)?;
             writers.push(Mutex::new((
                 std::io::BufWriter::with_capacity(1 << 20, file),
@@ -2400,6 +2434,14 @@ impl SlabStore {
     fn flush(&self) -> Result<(), IndexError> {
         for (i, writer) in self.writers.iter().enumerate() {
             lock(writer).0.flush().at(&self.paths[i])?;
+        }
+        Ok(())
+    }
+
+    /// Removes the files and closes them, which gives back their disk space.
+    fn remove(self) -> Result<(), IndexError> {
+        for path in &self.paths {
+            std::fs::remove_file(path).at(path)?;
         }
         Ok(())
     }
@@ -2471,6 +2513,9 @@ impl Members for SlabMembers<'_> {
     }
 }
 
+/// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
+/// from their packed sequences of Pass 1, so no input is read again, and removes these. Each
+/// member stores its contigs in the order that `order_of` gives; `bases` are those of all.
 fn encode_members<'a>(
     path: &Path,
     (members, bases): (&[u32], u64),
@@ -2850,14 +2895,14 @@ fn finish_index(
 }
 
 /// What every entry job needs.
-struct Context<'a> {
+struct Context {
     seeder: Seeder,
     parameters: Parameters,
     /// The directory of each entry's packed sequence until the sequence file is written; none
     /// when they are not written.
     packed: Option<PathBuf>,
     /// Optional slab store replacing per-entry temp files in `--singleton` mode.
-    slabs: Option<&'a SlabStore>,
+    slabs: Option<SlabStore>,
     spill: SeedSpill,
     /// Whether seed records hold positions in the entry instead of bins.
     positions: bool,
@@ -2869,7 +2914,7 @@ struct Context<'a> {
     waiting: AtomicU64,
 }
 
-impl Context<'_> {
+impl Context {
     /// The bits that a record drops of a seed's position: none while records hold positions.
     fn shift(&self, coarse: bool) -> u32 {
         match self.positions && !coarse {
@@ -2887,10 +2932,7 @@ struct BuiltEntry {
 
 /// One entry per file: files run in parallel, in the order of `spread_by_size`. Threads read files
 /// ahead of the ones that index them, so these find small files in the page cache.
-fn index_files(
-    inputs: &[EntryInput],
-    context: &Context<'_>,
-) -> Result<Vec<BuiltEntry>, IndexError> {
+fn index_files(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntry>, IndexError> {
     let sizes: Vec<Result<u64, IndexError>> = (inputs.par_iter())
         .map(|input| Ok(std::fs::metadata(&input.path).at(&input.path)?.len()))
         .collect();
@@ -3025,10 +3067,7 @@ fn read_ahead(
 }
 
 /// One entry per record: records are read in order and indexed in parallel rounds.
-fn index_records(
-    inputs: &[EntryInput],
-    context: &Context<'_>,
-) -> Result<Vec<BuiltEntry>, IndexError> {
+fn index_records(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntry>, IndexError> {
     let mut built = Vec::new();
     let mut round: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut round_bytes = 0usize;
@@ -3137,7 +3176,7 @@ struct BatchError(Mutex<Option<IndexError>>);
 
 /// Collects the contigs of one entry: its packed sequence and its current seed batch.
 struct EntryBuilder<'a> {
-    context: &'a Context<'a>,
+    context: &'a Context,
     entry: u32,
     packed: PackedWriter,
     records: Vec<(u64, u32)>,
@@ -3152,7 +3191,7 @@ struct EntryBuilder<'a> {
 }
 
 impl<'a> EntryBuilder<'a> {
-    fn new(context: &'a Context<'a>, entry: usize) -> Self {
+    fn new(context: &'a Context, entry: usize) -> Self {
         let route_sink = context.route_keys.then(|| {
             let dir = context.packed.as_deref().unwrap_or(Path::new(""));
             Arc::new(RouteSink::new(route_path(&dir.join(entry.to_string()))))
@@ -3337,7 +3376,7 @@ impl<'a> EntryBuilder<'a> {
 
 /// Adds the seed records of the contigs of a batch, their positions shifted by `shift`.
 fn seed_batch(
-    context: &Context<'_>,
+    context: &Context,
     batch: &Batch,
     records: &mut Vec<(u64, u32)>,
     shift: u32,
@@ -3361,7 +3400,7 @@ thread_local! {
 /// Adds the seed records of a contig that starts at `start` in the entry: its seed positions in
 /// the entry shifted by `shift`, so bins or positions.
 fn seed_contig(
-    context: &Context<'_>,
+    context: &Context,
     start: u64,
     sequence: &[u8],
     records: &mut Vec<(u64, u32)>,
@@ -3438,66 +3477,54 @@ fn write_packed(
     })
 }
 
-/// Streams the bytes of `record` inside `slabs` into SHA-256 and returns the lowercase hex digest.
-fn sha256_slab(slabs: &SlabStore, record: &SequenceRecord) -> Result<String, IndexError> {
-    let source = slabs.slice(record)?;
-    let mut digest = Sha256::new();
-    let total = source.size();
-    let mut buf = vec![0u8; (total as usize).min(256 << 10)];
-    let mut at = 0u64;
-    while at < total {
-        let len = ((total - at) as usize).min(buf.len());
-        source.read_exact_at(at, &mut buf[..len])?;
-        digest.update(&buf[..len]);
-        at += len as u64;
-    }
-    Ok(hex::encode(digest.finalize()))
-}
-
-/// Compresses a standalone raw singleton piece inside `slabs`, appending the compressed bytes to
-/// the slab if Markov-rANS saves at least `1/16`.
-fn compress_slab_piece(
-    slabs: &SlabStore,
+/// Moves a singleton piece that no cluster stores from the raw slabs to those kept for the
+/// chunks: as superblocks if Markov-rANS saves at least `1/16`, else as it is.
+fn settle_slab_piece(
+    (raw, kept): (&SlabStore, &SlabStore),
     entry: usize,
     record: &SequenceRecord,
-) -> Result<Option<SequenceRecord>, IndexError> {
-    let source = slabs.slice(record)?;
+) -> Result<SequenceRecord, IndexError> {
+    let source = raw.slice(record)?;
+    let meta_bytes = record.meta_bytes;
+    let read = |at: u64, length: u64| {
+        let mut bytes = vec![0; length as usize];
+        source.read_exact_at(at, &mut bytes).map(|()| bytes)
+    };
+    let mut meta = read(0, meta_bytes)?;
     let (table, header_names) = read_table_header(source.as_ref())?;
-    if header_names.base_bytes.is_some() {
-        return Ok(None);
-    }
     let bases = table.bases();
-    let Some(model) = train_raw_frames(source.as_ref(), record.meta_bytes, bases)? else {
-        return Ok(None);
+    let trained = match header_names.base_bytes {
+        Some(_) => None,
+        None => train_raw_frames(source.as_ref(), meta_bytes, bases)?,
     };
-    let packed = unpack_raw_frames(source.as_ref(), record.meta_bytes, bases)?;
-    let Some(comp_bytes) = encode_superblocks(&packed, bases, &model)? else {
-        return Ok(None);
+    let compressed = match trained {
+        Some((model, _)) => {
+            let packed = unpack_raw_frames(source.as_ref(), meta_bytes, bases)?;
+            encode_superblocks(&packed, bases, &model)?
+        }
+        None => None,
     };
-    let mut meta = vec![0; record.meta_bytes as usize];
-    source.read_exact_at(0, &mut meta)?;
-    let meta = patch_meta_frames(&meta, true, comp_bytes.len() as u64)?;
-    let names_at = record.meta_bytes + frame_bytes(bases);
-    let mut names = vec![0; (source.size() - names_at) as usize];
-    if !names.is_empty() {
-        source.read_exact_at(names_at, &mut names)?;
+    let mut names_at = meta_bytes;
+    let body = compressed.unwrap_or_default();
+    if !body.is_empty() {
+        meta = patch_meta_frames(&meta, true, body.len() as u64)?;
+        names_at += frame_bytes(bases);
     }
+    let rest = read(names_at, source.size() - names_at)?;
+    let parts = [&meta[..], &body[..], &rest[..]];
     let mut digest = Sha256::new();
-    for part in [&meta[..], &comp_bytes[..], &names[..]] {
-        digest.update(part);
-    }
-    let slab = entry % slabs.writers.len();
-    let offset = slabs.append_parts(slab, &[&meta, &comp_bytes, &names])?;
-    let meta_bytes = meta.len() as u64;
-    Ok(Some(SequenceRecord {
+    parts.iter().for_each(|part| digest.update(part));
+    let slab = entry % kept.writers.len();
+    let offset = kept.append_parts(slab, &parts)?;
+    Ok(SequenceRecord {
         file: slab,
         meta_offset: offset,
-        meta_bytes,
-        offset: offset + meta_bytes,
-        bytes: (comp_bytes.len() + names.len()) as u64,
+        meta_bytes: meta.len() as u64,
+        offset: offset + meta.len() as u64,
+        bytes: (body.len() + rest.len()) as u64,
         sha256: hex::encode(digest.finalize()),
         ..record.clone()
-    }))
+    })
 }
 
 /// Streams the full file at `path` into SHA-256 and returns the lowercase hex digest.
@@ -3527,7 +3554,7 @@ fn compress_piece(
         return Ok(None);
     }
     let bases = table.bases();
-    let Some(model) = train_raw_frames(&source, record.meta_bytes, bases)? else {
+    let Some((model, _)) = train_raw_frames(&source, record.meta_bytes, bases)? else {
         return Ok(None);
     };
     let packed = unpack_raw_frames(&source, record.meta_bytes, bases)?;

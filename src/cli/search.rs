@@ -296,6 +296,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     let pages: u64 = shards.iter_mut().map(|s| s.shard.reserve_pages(room)).sum();
     let taken = storage.ram_budget().saturating_add(plan.held(pages));
     config.align.memory_budget = align_budget_from(free, taken, at_once);
+    // A lone query reads each cluster in one go, and nothing after it reads them again.
+    config.release_clusters = inputs.query.is_file() && !multiple_queries(inputs.query);
     let mut searchers = shards
         .iter()
         .map(|open| Searcher::new(&open.shard))

@@ -1001,6 +1001,76 @@ fn pack_caps_hold() {
     assert_eq!(shapes, [(11, true), (2, true)]);
 }
 
+/// A cluster with an entry too long for a shared reference stores every entry alone, and the
+/// open pack stays open past it.
+#[test]
+fn giants_stored_alone() {
+    let plan = spans_plan(&[1, 3, 1, 2]);
+    let sizes = [
+        (1, 5_000),
+        (4, 9_000_000),
+        (9, MAX_ENTRY + 1),
+        (4, 9_000_000),
+        (1, 6_000),
+        (9, MAX_ENTRY),
+        (4, 9_000_000),
+    ];
+    let groups = stored_groups(&plan, &sized_records(&sizes));
+    let members: Vec<&[u32]> = groups.iter().map(|g| g.members.as_slice()).collect();
+    assert_eq!(members, [&[1][..], &[2], &[3], &[5, 6], &[0, 4]]);
+}
+
+/// Pieces that no cluster stores move from the raw slabs into their own, packed smaller where
+/// that pays and byte for byte otherwise, and read back once the raw slabs are gone.
+#[test]
+fn settled_slabs_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0x51ab);
+    let entries: Vec<Vec<u8>> = vec![
+        at_coding_dna(&mut random, 90_000),
+        random_bases(&mut random, 40_000),
+        random_bases(&mut random, 300),
+        at_coding_dna(&mut random, 150_001),
+    ];
+    let raw = SlabStore::create(dir.path(), "raw", 2).unwrap();
+    let kept = SlabStore::create(dir.path(), "kept", 2).unwrap();
+    let mut records = Vec::new();
+    for (at, bases) in entries.iter().enumerate() {
+        let mut writer = PackedWriter::new();
+        writer
+            .add_contig(format!("c{at}").as_bytes(), bases)
+            .unwrap();
+        records.push(raw.write_packed(at, writer, false).unwrap());
+    }
+    raw.flush().unwrap();
+    let settled: Vec<SequenceRecord> = (records.iter().enumerate())
+        .map(|(at, record)| settle_slab_piece((&raw, &kept), at, record).unwrap())
+        .collect();
+    let files = |name: &str| {
+        (std::fs::read_dir(dir.path()).unwrap())
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|file| file.starts_with(name))
+            .count()
+    };
+    assert_eq!((files("raw"), files("kept")), (2, 2));
+    raw.remove().unwrap();
+    kept.flush().unwrap();
+    assert_eq!((files("raw"), files("kept")), (0, 2));
+    for (at, (record, bases)) in settled.iter().zip(&entries).enumerate() {
+        let smaller = record.bytes < records[at].bytes;
+        assert_eq!(smaller, at % 3 == 0, "entry {at}");
+        let source = kept.slice(record).unwrap();
+        let mut bytes = vec![0; source.size() as usize];
+        source.read_exact_at(0, &mut bytes).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), record.sha256);
+        let (table, names) = read_table_header(source.as_ref()).unwrap();
+        let packed = PackedSequence::open_checked(source, Arc::new(table), names);
+        let mut out = Vec::new();
+        packed.read_bases(0..bases.len() as u64, &mut out).unwrap();
+        assert!(out == *bases, "entry {at}");
+    }
+}
+
 /// Packs split at the boundaries of their logical clusters, the largest first, until each chunk
 /// gets a file; only then a cluster splits in half, until every entry may stand alone.
 #[test]
@@ -1428,7 +1498,7 @@ fn declined_sample_repaired() {
     assert_eq!((counts.kept, counts.declined_packs), (3, 1));
     assert_eq!((counts.hopeless, counts.declined_samples), (0, 1));
     assert_eq!((counts.cohort_samples, counts.mixed), (0, 11));
-    assert!(counts.guard_packs == 1 && counts.guard_raw > 0 && counts.guard_bytes > 0);
+    assert!(counts.guard_packs == 1 && counts.guard_alone > 0 && counts.guard_bytes > 0);
     let packed = &counts.packed;
     let stored = packed.directory_bytes + packed.rep_bytes + packed.slice_bytes;
     let records: u64 = shared.packs.iter().map(|(record, ..)| record.bytes).sum();
@@ -2462,7 +2532,7 @@ fn spire_strain_bench() {
         c.kept,
         c.guard_packs,
         c.guard_bytes,
-        c.guard_raw,
+        c.guard_alone,
         c.packed_bases,
         c.packed.literal_bases,
         c.packed.novel_bases,

@@ -256,7 +256,7 @@ pub(crate) struct RouteCounts {
 }
 
 /// Groups of related contigs in packing order, each led by its longest member, with the bases
-/// of every contig and sample.
+/// of every contig.
 pub(crate) struct Routes {
     /// Members of all groups in order, each group's leader first.
     members: Vec<Owner>,
@@ -266,8 +266,6 @@ pub(crate) struct Routes {
     starts: Vec<u64>,
     /// Bases of every contig by its place among all contigs, at most `u32::MAX`.
     lengths: Vec<u32>,
-    /// Bases of every sample.
-    pub bases: Vec<u64>,
     pub counts: RouteCounts,
 }
 
@@ -331,14 +329,12 @@ fn route_units(samples: &impl Samples, scratch: &Path, unit: u64) -> Result<Rout
     for extent in &extents {
         starts.push(starts[starts.len() - 1] + extent.contigs);
     }
-    let bases: Vec<u64> = extents.iter().map(|extent| extent.bases).collect();
     let k = KEY_BASES;
     let mut routes = Routes {
         members: Vec::new(),
         bounds: vec![0],
         lengths: Vec::with_capacity(starts[extents.len()] as usize),
         starts,
-        bases,
         counts: RouteCounts::default(),
     };
     let mut first = 0;
