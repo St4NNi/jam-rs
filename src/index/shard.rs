@@ -334,7 +334,6 @@ impl OpenPacks {
     fn new(bytes: usize) -> Self {
         let cache = foyer::CacheBuilder::new(bytes.max(1))
             .with_shards(1)
-            .with_eviction_config(foyer::SieveConfig {})
             .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
             .build();
         Self { cache, bytes }
@@ -631,6 +630,22 @@ impl SlotPacks {
                 continue;
             };
             let base = slot.record.offset;
+            if advised_hint && source.kernel_advice() {
+                for (page, range) in pack.missing_pages(requests) {
+                    let len = (range.end - range.start) as usize;
+                    let est = len.saturating_mul(2).max(4 << 10);
+                    if total_bytes.saturating_add(est) > budget {
+                        break;
+                    }
+                    total_bytes += est;
+                    by_file.entry(slot.record.file).or_default().push((
+                        base + range.start,
+                        len,
+                        (Arc::clone(&pack), page),
+                    ));
+                }
+                continue;
+            }
             let (pages, claim, pending) = pack.claim_pages(requests, &mut total_bytes, budget);
             claims.push(claim);
             waits.extend(pending);
@@ -654,18 +669,18 @@ impl SlotPacks {
                     .map(|&(off, len, _)| (off, off.saturating_add(len as u64)))
                     .collect();
                 will_need_ranges(source.as_ref(), &mut ranges);
-                for (_, _, (pack, page)) in jobs {
-                    pack.warm_page(page);
-                }
+                jobs.par_iter().for_each(|(_, _, (pack, page))| {
+                    pack.warm_page(*page);
+                });
                 continue;
             }
             let cost = source.read_cost();
             read_coalesced(
                 source.as_ref(),
                 &jobs,
-                cost.join_gap(),
+                cost.join_gap().min(16 << 10),
                 cost.join_limit(),
-                8 << 20,
+                2 << 20,
                 |(pack, page), bytes| pack.install_page(*page, bytes),
             );
         }
@@ -737,9 +752,9 @@ impl SlotPacks {
             read_coalesced(
                 source.as_ref(),
                 &jobs,
-                cost.join_gap(),
+                cost.join_gap().min(16 << 10),
                 cost.join_limit(),
-                8 << 20,
+                2 << 20,
                 |(pack, tile, group, page_idx), bytes| {
                     pack.install_slice(*tile, *group, *page_idx, bytes);
                 },
@@ -786,9 +801,9 @@ impl SlotPacks {
             read_coalesced(
                 source.as_ref(),
                 &jobs,
-                cost.join_gap(),
+                cost.join_gap().min(16 << 10),
                 cost.join_limit(),
-                16 << 20,
+                4 << 20,
                 |(pack, is_lit, tile), bytes| {
                     if let Some(decoded) = pack.decode_tile_block(*is_lit, *tile, bytes) {
                         lits.insert((pack.id(), *tile), decoded);
@@ -936,7 +951,6 @@ fn table_shards(bytes: usize) -> usize {
 fn table_cache(bytes: usize) -> TableCache {
     let entries = foyer::CacheBuilder::new(bytes.max(1))
         .with_shards(table_shards(bytes))
-        .with_eviction_config(foyer::SieveConfig {})
         .with_weighter(|_: &(u64, u32), table: &KeptTable| table_weight(table))
         .build();
     TableCache {
@@ -1680,31 +1694,7 @@ impl Shard {
                 ))
             }
         };
-        let slot_hints: Vec<_> = slots.into_par_iter().filter_map(plan).collect();
-        if !self.is_network() && !self.is_remote() {
-            let mut local_by_file = BTreeMap::<usize, Vec<(u64, u64)>>::new();
-            for (file, ranges) in slot_hints {
-                local_by_file.entry(file).or_default().extend(ranges);
-            }
-            for (index, mut ranges) in local_by_file {
-                let Ok(file) = self.files.sequence(index) else {
-                    continue;
-                };
-                if file.read_cost() != ReadCost::Local {
-                    hints.push((index, ranges));
-                    continue;
-                }
-                ranges.sort_unstable();
-                crate::storage::hint_joined(
-                    ranges.into_iter().map(|(s, e)| s..e),
-                    ReadCost::Local.join_gap(),
-                    ReadCost::Local.join_limit(),
-                    |off, len| file.will_need(off, len),
-                );
-            }
-        } else {
-            hints.extend(slot_hints);
-        }
+        hints.extend(slots.into_par_iter().filter_map(plan).collect::<Vec<_>>());
         hints
     }
 

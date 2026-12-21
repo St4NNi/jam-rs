@@ -3807,3 +3807,37 @@ fn word_extend_parity() {
         assert_eq!(ms, es, "suffix case={case}");
     }
 }
+
+#[test]
+fn delta_seeds_avx2() {
+    let mut random = rng(0x9182);
+    for &k in &[15usize, 21, 25, 31] {
+        let mask = (1u64 << (2 * k)) - 1;
+        let shift = 2 * (k - 1);
+        let hom_mask = (1u64 << (2 * (k - 1))) - 1;
+        let di_mask = (1u64 << (2 * (k - 2))) - 1;
+        for &len in &[256usize, 257, 300, 1023, 1024, 2051] {
+            let codes: Vec<u8> = (0..len).map(|_| random.random_range(0u8..4)).collect();
+            for &cut in &[u64::MAX / 64, u64::MAX / 16, u64::MAX / 4, u64::MAX] {
+                let mut got = Vec::new();
+                scan_delta_seeds(&codes, k, cut, &mut got);
+                let mut exp = Vec::new();
+                let (mut fwd, mut rev) = seed_prefix(&codes[..k - 1], shift);
+                for (pos, &c) in codes[k - 1..].iter().enumerate() {
+                    let b = u64::from(c);
+                    fwd = ((fwd << 2) | b) & mask;
+                    rev = (rev >> 2) | ((3 ^ b) << shift);
+                    let canon = fwd.min(rev);
+                    let h = mix_delta(canon);
+                    if h <= cut {
+                        push_delta_seed(h, canon, pos, rev < fwd, hom_mask, di_mask, &mut exp);
+                    }
+                }
+                if exp.is_empty() {
+                    scan_delta_min(&codes, k, &mut exp);
+                }
+                assert_eq!(got, exp, "k={k} len={len} cut={cut:#x}");
+            }
+        }
+    }
+}
