@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::buckets::{NO_POSTING, Posting, decode_joined, posting_end, posting_stats};
+use super::buckets::{NO_POSTING, Posting, decode_joined, posting_end};
 use hashbrown::HashTable;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -13,23 +13,25 @@ use std::ops::Range;
 
 /// Logical bytes of a block of postings; a longer posting fills a block of its own.
 pub(crate) const SET_BLOCK: usize = 16 << 10;
-/// Minimum byte length for a single-use small-delta posting to enter the table.
+/// Minimum bytes of a posting that enters the table even when it occurs once: next to similar
+/// ones in content order it compresses far better than among the seeds of its bucket.
 pub(crate) const LARGE_POSTING: usize = 64;
 /// Maximum queued blocks and total bytes per parallel zstd compression batch.
 const PACK_BATCH: usize = 64;
 const PACK_BYTES: usize = 4 << 20;
-/// The least and most bytes that the posting counters of a shard take, a quarter of the free
-/// RAM between them. Postings first seen past it keep their lists in their buckets.
-const COUNT_FLOOR: u64 = 64 << 20;
-const COUNT_CEILING: u64 = 384 << 20;
+/// Bytes that the posting counters of a shard take at most. Postings first seen past it stay in
+/// their buckets, so the bytes of a shard depend on it: it never follows the RAM of the host.
+pub(crate) const COUNT_BUDGET: usize = 384 << 20;
+/// Bytes that single-use postings take on top of it, so that they never displace repeated ones.
+pub(crate) const LONE_BUDGET: usize = 512 << 20;
 /// Minimum and maximum bytes of the split-block Bloom gate in [`SetTable`].
 const BLOOM_MIN_BYTES: usize = 4 << 10;
 const BLOOM_MAX_BYTES: usize = 4 << 20;
 /// Bytes of one directory row: the first posting id and the logical bytes of a block (u32
 /// each), then its stored end (u64).
 pub(crate) const ROW_BYTES: usize = 16;
-/// The zstd level of posting blocks.
-const BLOCK_LEVEL: i32 = 3;
+/// The zstd level of posting blocks; reads cost the same at every level.
+const BLOCK_LEVEL: i32 = 12;
 /// Ids per entry of the index from ids to blocks: the block found there is the one of the id
 /// or lies a few blocks before it.
 const INDEX_SHIFT: u32 = 6;
@@ -53,36 +55,19 @@ pub(crate) fn hash_posting(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
 }
 
-/// Whether a posting occurring `count` times belongs in Section 9: repeated postings that beat
-/// their table-id overhead, or large single-use postings with small deltas that cluster well.
+/// Whether a posting occurring `count` times belongs in Section 9: one that repeats often enough
+/// to pay for its id, or a large one.
 pub(crate) fn admits(count: u32, posting: &[u8]) -> bool {
-    if count >= 3 || (count == 2 && posting.len() >= 6) {
-        return true;
-    }
-    if posting.len() < LARGE_POSTING {
-        return false;
-    }
-    let Some((pairs, values, delta_bytes)) = posting_stats(posting) else {
-        return false;
-    };
-    pairs >= 8 && values >= 24 && (delta_bytes as u64) * 4 <= values * 5
+    count >= 3 || (count == 2 && posting.len() >= 6) || posting.len() >= LARGE_POSTING
 }
 
-/// The bytes that the posting counters of a shard may take, from the free RAM.
-pub(crate) fn count_budget() -> usize {
-    budget_of(crate::cli::memory::free_room())
-}
-
-/// A quarter of `free` bytes, from `COUNT_FLOOR` to `COUNT_CEILING`; the ceiling when unknown.
-fn budget_of(free: Option<u64>) -> usize {
-    let budget = free.map_or(COUNT_CEILING, |free| free / 4);
-    budget.clamp(COUNT_FLOOR, COUNT_CEILING) as usize
-}
-
-/// The capacity of a vector of `length` items in `capacity` once `more` are pushed.
+/// The capacity of a vector of `length` items in `capacity` once `more` are pushed: double, or
+/// a quarter more past `STEADY` items.
 fn grown(length: usize, capacity: usize, more: usize) -> usize {
+    const STEADY: usize = 32 << 20;
     match length + more <= capacity {
         true => capacity,
+        false if capacity >= STEADY => (capacity + capacity / 4).max(length + more),
         false => (2 * capacity).max(length + more).max(8),
     }
 }
@@ -103,8 +88,12 @@ pub(crate) struct SetCounter {
     index: HashTable<u32>,
     /// Optional 64-bit hash pre-filter for count-1 postings not admitted on first sight.
     seen: Option<HashTable<u64>>,
-    /// Bytes past which new postings are not counted.
+    /// Bytes past which new postings are not counted, beside those of single-use ones.
     budget: usize,
+    /// Bytes that single-use postings take and may take. A counter without room for them counts
+    /// them like others, for one that it merges into to decide.
+    lone: usize,
+    lone_budget: usize,
 }
 
 impl SetCounter {
@@ -115,6 +104,16 @@ impl SetCounter {
             index: HashTable::new(),
             seen: None,
             budget,
+            lone: 0,
+            lone_budget: 0,
+        }
+    }
+
+    /// This counter with `budget` bytes of its own for single-use postings.
+    pub(crate) fn with_lone(self, budget: usize) -> Self {
+        Self {
+            lone_budget: budget,
+            ..self
         }
     }
 
@@ -144,7 +143,7 @@ impl SetCounter {
             false => (2 * self.index.allocation_size()).max(64),
         };
         let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
-        arena + slots + index + seen <= self.budget
+        arena + slots + index + seen <= self.budget.saturating_add(self.lone)
     }
 
     fn bytes(&self, slot: &Slot) -> &[u8] {
@@ -152,23 +151,34 @@ impl SetCounter {
     }
 
     /// Counts `posting` `count` more times; a new posting only while the counter holds fewer
-    /// bytes than its budget and fewer postings than ids exist.
+    /// bytes than its budgets and fewer postings than ids exist.
     pub(crate) fn add(&mut self, posting: &[u8], count: u32) {
+        self.add_known(posting, count, false);
+    }
+
+    /// [`SetCounter::add`], where `known` says that the posting was added before, so that one
+    /// refused as single-use enters as a repeated one.
+    pub(crate) fn add_known(&mut self, posting: &[u8], count: u32, known: bool) {
         let hash = hash_posting(posting);
         let (arena, slots) = (&self.arena, &self.slots);
         let same = |&slot: &u32| {
             let slot = slots[slot as usize];
             &arena[slot.start as usize..][..slot.length as usize] == posting
         };
+        let taken = posting.len() + size_of::<Slot>();
         if let Some(&slot) = self.index.find(hash, same) {
             let slot = &mut self.slots[slot as usize];
+            if slot.count == 1 && self.lone_budget > 0 {
+                self.lone -= taken;
+            }
             slot.count = slot.count.saturating_add(count);
             return;
         }
-        let mut effective = count;
+        let mut effective = count + u32::from(known);
+        let roomy = self.lone.saturating_add(taken) <= self.lone_budget;
         if let Some(seen) = self.seen.as_mut()
-            && count == 1
-            && !admits(1, posting)
+            && effective == 1
+            && !(admits(1, posting) && (roomy || self.lone_budget == 0))
         {
             if let Ok(entry) = seen.find_entry(hash, |&h| h == hash) {
                 entry.remove();
@@ -182,15 +192,27 @@ impl SetCounter {
                 let base = self.arena.capacity()
                     + self.slots.capacity() * size_of::<Slot>()
                     + self.index.allocation_size();
-                if next_seen <= self.budget / 2 && base + next_seen <= self.budget {
+                let budget = self.budget.saturating_add(self.lone);
+                if next_seen <= self.budget / 2 && base + next_seen <= budget {
                     seen.insert_unique(hash, hash, |&h| h);
                 }
                 return;
             }
         }
+        let lone = match effective == 1 && self.lone_budget > 0 {
+            true if !roomy => return,
+            true => taken,
+            false => 0,
+        };
+        self.lone += lone;
         if !self.fits(posting.len()) || self.slots.len() >= NO_POSTING as usize - 1 {
+            self.lone -= lone;
             return;
         }
+        let room = grown(self.arena.len(), self.arena.capacity(), posting.len());
+        self.arena.reserve_exact(room - self.arena.len());
+        let room = grown(self.slots.len(), self.slots.capacity(), 1);
+        self.slots.reserve_exact(room - self.slots.len());
         let slot = self.slots.len() as u32;
         self.slots.push(Slot {
             start: self.arena.len() as u64,
@@ -841,48 +863,59 @@ mod tests {
         }
     }
 
-    /// Single-use admission rejects high-entropy metagenome postings and admits clonal ones.
+    /// Single-use postings enter from 64 bytes on, repeated ones once they pay for their id.
     #[test]
-    fn admits_filters_entropy() {
+    fn admits_by_size() {
+        let encoded = |bins: &[u32]| {
+            let mut bytes = Vec::new();
+            encode_posting(&vec![1; bins.len()], bins, &mut Vec::new(), &mut bytes);
+            bytes
+        };
         let mut draws = rng(0x5e78);
-        // High-entropy uncorrelated bins across 24 samples (>= 64 B, ~3 B/val delta).
-        let lengths = vec![1u32; 24];
-        let random_bins: Vec<u32> = (0..24).map(|_| draws.random_range(0..200_000)).collect();
-        let mut noisy = Vec::new();
-        encode_posting(&lengths, &random_bins, &mut Vec::new(), &mut noisy);
-        assert!(noisy.len() >= LARGE_POSTING);
-        assert!(!admits(1, &noisy));
-        assert!(admits(2, &noisy));
-        // Clonal posting across 36 strains with small deltas (~1 B/val delta, >= 64 B).
-        let clonal_lens = vec![1u32; 36];
-        let clonal_bins: Vec<u32> = (0..36).map(|i| 500 + (i % 4)).collect();
-        let mut clonal = Vec::new();
-        encode_posting(&clonal_lens, &clonal_bins, &mut Vec::new(), &mut clonal);
-        assert!(clonal.len() >= LARGE_POSTING);
-        assert!(admits(1, &clonal));
-        // Short single-use posting (< 64 B) stays inline.
-        let short_lens = vec![1u32; 16];
-        let short_bins: Vec<u32> = (0..16).map(|i| 500 + (i % 4)).collect();
-        let mut short = Vec::new();
-        encode_posting(&short_lens, &short_bins, &mut Vec::new(), &mut short);
-        assert!(short.len() < LARGE_POSTING);
-        assert!(!admits(1, &short));
-        // Tiny 2-use posting (< 6 B) does not beat its table-id overhead, 3-use does.
-        let mut tiny = Vec::new();
-        encode_posting(&[1, 1], &[10, 11], &mut Vec::new(), &mut tiny);
-        assert!(tiny.len() < 6);
-        assert!(!admits(2, &tiny));
-        assert!(admits(3, &tiny));
+        let noisy: Vec<u32> = (0..24).map(|_| draws.random_range(0..200_000)).collect();
+        let clonal: Vec<u32> = (0..36).map(|i| 500 + (i % 4)).collect();
+        for large in [encoded(&noisy), encoded(&clonal)] {
+            assert!(large.len() >= LARGE_POSTING && admits(1, &large));
+        }
+        let short = encoded(&clonal[..16]);
+        assert!(short.len() < LARGE_POSTING && !admits(1, &short) && admits(2, &short));
+        let tiny = encoded(&[10, 11]);
+        assert!(tiny.len() < 6 && !admits(2, &tiny) && admits(3, &tiny));
     }
 
-    /// Counters take a quarter of the free RAM within their floor and ceiling.
+    /// Single-use postings fill only their own budget: repeated ones that come later still enter,
+    /// also those first refused as single-use, whether the counter or its caller remembers them.
     #[test]
-    fn budgets_follow_ram() {
-        let gib = 1u64 << 30;
-        assert_eq!(budget_of(None), 384 << 20);
-        assert_eq!(budget_of(Some(16 * gib)), 384 << 20);
-        assert_eq!(budget_of(Some(gib)), 256 << 20);
-        assert_eq!(budget_of(Some(100 << 20)), 64 << 20);
+    fn lone_postings_bounded() {
+        let mut draws = rng(0x5e79);
+        let mut pool = postings(&mut draws, 4_000, 90);
+        pool.retain(|posting| posting.len() >= LARGE_POSTING);
+        pool.sort();
+        pool.dedup();
+        let (late, lone) = pool.split_at(200);
+        let (budget, room) = (256 << 10, 32 << 10);
+        let bytes = |items: &[Vec<u8>]| items.iter().map(Vec::len).sum::<usize>();
+        assert!(bytes(lone) > 4 * room && bytes(late) < budget / 4);
+        for remembers in [true, false] {
+            let mut counter = match remembers {
+                true => SetCounter::with_seen(budget),
+                false => SetCounter::new(budget),
+            }
+            .with_lone(room);
+            for posting in lone.iter().chain(late) {
+                counter.add(posting, 1);
+                assert!(counter.lone <= room && counter.held_bytes() <= budget + room);
+            }
+            for posting in late {
+                counter.add_known(posting, 1, !remembers);
+            }
+            let table = counter.finish();
+            let kept = lone.iter().filter(|p| table.id_of(p) != NO_POSTING);
+            let kept: usize = kept.map(Vec::len).sum();
+            assert!(kept > room / 2 && kept <= room, "{kept}");
+            assert!(late.iter().all(|p| table.id_of(p) != NO_POSTING));
+            assert!(table.slots.iter().filter(|s| s.count == 2).count() == late.len());
+        }
     }
 
     /// The 64-bit `seen_once` pre-filter shrinks arena usage on single-use postings while keeping

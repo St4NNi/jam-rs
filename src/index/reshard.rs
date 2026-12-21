@@ -8,7 +8,7 @@ use super::buckets::{
 };
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
-use super::locator_sets::{SetCounter, SetTable, count_budget};
+use super::locator_sets::{COUNT_BUDGET, LONE_BUDGET, SetCounter, SetTable};
 use super::manifest::{
     ClusterRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names,
     choose_bucket_bits, sha256_hex,
@@ -1997,8 +1997,8 @@ fn write_shard(
                 let local_spill = matches!(dest, ShardDestination::Local { .. })
                     && !active.iter().any(|input| input.is_s3);
                 let spill_dir = local_spill.then(|| options.temporary_directory.clone());
-                let budget = count_budget() / 2;
-                let mut counter = SetCounter::with_seen(budget);
+                let mut counter = SetCounter::with_seen(COUNT_BUDGET / 2).with_lone(LONE_BUDGET);
+                let budget = COUNT_BUDGET / 2 + LONE_BUDGET;
                 let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
                 let mut main_replay = ReplayStore::new(
                     1usize << main.slice_bits,
@@ -2319,9 +2319,10 @@ fn fanout_wave(
     if locators {
         let local_spill = matches!(dest, ShardDestination::Local { .. }) && !input.is_s3();
         let spill_dir = local_spill.then(|| options.temporary_directory.clone());
-        let per_budget = (count_budget() / 2 / wave_len).max(16 << 20);
+        let per_budget = (COUNT_BUDGET / 2 / wave_len).max(16 << 20);
+        let per_lone = LONE_BUDGET / wave_len;
         let mut set_counters: Vec<SetCounter> = (0..wave_len)
-            .map(|_| SetCounter::with_seen(per_budget))
+            .map(|_| SetCounter::with_seen(per_budget).with_lone(per_lone))
             .collect();
         let main_ram = if any_ov {
             REPLAY_RAM_CAP * 3 / 4
@@ -2344,7 +2345,7 @@ fn fanout_wave(
             ctx,
             (false, widths.main, main_slice_bits),
             &main_bits,
-            (&mut set_counters, per_budget),
+            (&mut set_counters, per_budget + per_lone),
             &mut main_replays,
         )?;
         if let Some(prefetch) = &input.prefetch {
@@ -2364,7 +2365,7 @@ fn fanout_wave(
                 ctx,
                 (true, widths.overflow, ov_slice_bits),
                 &ov_bits,
-                (&mut set_counters, per_budget),
+                (&mut set_counters, per_budget + per_lone),
                 &mut stores,
             )?;
             if let Some(prefetch) = &input.prefetch {
@@ -2775,7 +2776,6 @@ fn fanout_locators(
     let check_bits: Vec<u32> = (out_bits.iter())
         .map(|&b| if b == 0 { 0 } else { key_bits - u32::from(b) })
         .collect();
-    let slice_budget = (per_budget / LOCAL_SLICE_WINDOW).max(1 << 20);
     run_sliding_slices(
         1usize << slice_bits,
         ctx.workers,
@@ -2796,9 +2796,8 @@ fn fanout_locators(
                 seed_offsets.push(seed_hits.len());
                 Ok(())
             })?;
-            let mut counted: Vec<_> = (0..wave_len)
-                .map(|_| SetCounter::new(slice_budget))
-                .collect();
+            // A slice counts all of its postings: they lie in its replay bytes anyway.
+            let mut counted: Vec<_> = (0..wave_len).map(|_| SetCounter::new(per_budget)).collect();
             if seed_hits.is_empty() {
                 return Ok((counted, vec![(Vec::new(), 0); wave_len]));
             }
@@ -3371,7 +3370,8 @@ fn count_and_replay(
         workers,
         window,
         |slice| {
-            let mut counted = SetCounter::new(budget / LOCAL_SLICE_WINDOW);
+            // A slice counts all of its postings: they lie in its replay bytes anyway.
+            let mut counted = SetCounter::new(budget);
             let mut scratch = (Vec::new(), Vec::new());
             let mut raw = Vec::new();
             let on_bucket = |bucket: usize, lists: (&[u32], &[u32], &[u32])| {
@@ -5042,7 +5042,7 @@ mod tests {
     }
 
     /// The postings that the slices of a tier count within a small budget are the same for every
-    /// thread count, and fewer than within an open budget.
+    /// thread count; a budget that holds those admitted loses none to a slice that lists more.
     #[test]
     fn slice_postings_exact() {
         let directory = tempfile::tempdir().unwrap();
@@ -5073,7 +5073,7 @@ mod tests {
         };
         let table = |threads: usize, budget: usize| -> Vec<Vec<u8>> {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
-            let mut counter = SetCounter::new(budget);
+            let mut counter = SetCounter::with_seen(budget);
             count_postings(
                 &active,
                 tier,
@@ -5083,15 +5083,11 @@ mod tests {
             .unwrap();
             counter.finish().postings().map(<[u8]>::to_vec).collect()
         };
-        let (open, small) = (table(1, usize::MAX), table(1, 8 << 10));
-        assert!(
-            !small.is_empty() && small.len() < open.len(),
-            "{}",
-            open.len()
-        );
+        let (open, small) = (table(1, usize::MAX), table(1, 2 << 10));
+        assert!(!small.is_empty() && small.len() < open.len());
         for threads in [2, 5] {
-            assert!(table(threads, 8 << 10) == small, "{threads} threads");
-            assert!(table(threads, usize::MAX) == open, "{threads} threads");
+            assert!(table(threads, 2 << 10) == small, "{threads} threads");
+            assert!(table(threads, 16 << 10) == open, "{threads} threads");
         }
     }
 
