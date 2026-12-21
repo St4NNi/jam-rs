@@ -563,9 +563,9 @@ unsafe fn fill_narrow<const TRACEBACK: bool, const BEST: bool>(
                     _mm256_storeu_si256(tmp[0].as_mut_ptr().cast(), cur_h);
                     _mm256_storeu_si256(tmp[1].as_mut_ptr().cast(), cur_d);
                     _mm256_storeu_si256(tmp[2].as_mut_ptr().cast(), cur_i);
-                    for state in 0..3 {
-                        let s = Offset16(tmp[state][width - 1]).read(base);
-                        best.exit_scores[state] = best.exit_scores[state].max(s);
+                    for (dst, row) in best.exit_scores.iter_mut().zip(&tmp) {
+                        let s = Offset16(row[width - 1]).read(base);
+                        *dst = (*dst).max(s);
                     }
                 }
             }
