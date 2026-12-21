@@ -1043,8 +1043,6 @@ pub struct SeedFile {
     warmed: [OnceLock<()>; 2],
     /// The most bytes of one lent span, `MAP_BYTES`.
     map_bytes: u64,
-    /// Whether verified spans on local disk may use `with_warm_mapped` zero-copy reads.
-    warm_map: bool,
     /// Number of page CRC-32 hashes computed in `read_checked_ranges` (for tests).
     #[cfg(test)]
     page_crc_checks: AtomicU64,
@@ -1058,11 +1056,6 @@ pub struct SeedFile {
 }
 
 impl SeedFile {
-    /// Disables local-disk warm `mmap` so streaming full-section scans keep RSS bounded.
-    pub(crate) fn disable_warm_map(&mut self) {
-        self.warm_map = false;
-    }
-
     /// Reads and checks the header, bucket tables, page CRCs and overflow filter.
     pub fn open(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
         let mut header = [0u8; SEED_HEADER_BYTES];
@@ -1331,7 +1324,6 @@ impl SeedFile {
             warm_limit: OnceLock::new(),
             warmed: Default::default(),
             map_bytes: MAP_BYTES,
-            warm_map: true,
             #[cfg(test)]
             page_crc_checks: AtomicU64::new(0),
             #[cfg(test)]
@@ -3226,7 +3218,7 @@ impl SeedFile {
             let gap = join_gap;
             let limit = cost.join_limit();
             let mut warm_buf = Vec::new();
-            let warm_mapped = (self.warm_map || memory_backed)
+            let warm_mapped = memory_backed
                 && spans
                     .iter()
                     .find(|span| !span.has_unverified)
@@ -3420,9 +3412,7 @@ impl SeedFile {
 
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
-        while (self.warm_map || memory_backed)
-            && let Some(first_span) = spans.get(span_idx)
-        {
+        while memory_backed && let Some(first_span) = spans.get(span_idx) {
             if first_span.range.end - first_span.range.start > self.map_bytes {
                 let members = first_span.members.clone();
                 let first_r = &ranges[non_empty[members.start]];

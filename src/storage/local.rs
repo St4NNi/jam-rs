@@ -671,7 +671,7 @@ impl ReadAt for LocalFile {
     }
 
     fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-        if self.on_ceph {
+        if !self.on_tmpfs {
             return false;
         }
         self.with_mapped(offset, length, visit)
@@ -837,7 +837,7 @@ mod tests {
         let mut disk = file;
         disk.on_tmpfs = false;
         assert!(!disk.is_memory_backed());
-        assert!(disk.with_warm_mapped(9700, 300, &mut |bytes| assert_eq!(bytes, &data[9700..])));
+        assert!(!disk.with_warm_mapped(9700, 300, &mut |_| panic!()));
         let mut ram = LocalFile::open(&path).unwrap();
         ram.on_tmpfs = true;
         assert!(ram.is_memory_backed());

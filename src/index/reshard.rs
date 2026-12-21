@@ -1373,8 +1373,7 @@ fn open_one_input(
     let (origin, mut seeds, prefetch) = match location {
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
-            let mut seeds = SeedFile::open(Arc::new(file))?;
-            seeds.disable_warm_map();
+            let seeds = SeedFile::open(Arc::new(file))?;
             let canonical = std::fs::canonicalize(&path).at(&path)?;
             (InputOrigin::Local(canonical), seeds, None)
         }
