@@ -1216,7 +1216,7 @@ fn encode_packs(
                     PackInput::Ordered(owners) => (owners.clone(), 0),
                 };
                 encode_pack(&owners, held, (routes, &path), dense, &stash_left, leaders)
-                    .map(|guard| (guard, path, owners))
+                    .map(|guard| (guard, path))
             })
             .collect::<Result<Vec<_>, IndexError>>()
     };
@@ -1239,7 +1239,7 @@ fn encode_packs(
         }
     }
     counts.encodes += packs.len() as u64;
-    for (guard, _, _) in encoded.iter().filter(|(guard, _, _)| guard.kept.is_none()) {
+    for (guard, _) in encoded.iter().filter(|(guard, _)| guard.kept.is_none()) {
         counts.declined_packs += 1;
         counts.guard_packs += 1;
         (counts.guard_bytes, counts.guard_raw) = (
@@ -1247,8 +1247,8 @@ fn encode_packs(
             counts.guard_raw + guard.raw,
         );
     }
-    let kept = (packs.into_iter().zip(encoded)).map(|((at, _), (guard, path, owners))| {
-        let pack = guard.kept.map(|(record, stats)| KeptPack {
+    let kept = (packs.into_iter().zip(encoded)).map(|((at, _), (guard, path))| {
+        let pack = guard.kept.map(|(record, stats, owners)| KeptPack {
             record,
             stats,
             path,
@@ -1414,7 +1414,7 @@ fn gather_contigs(
 /// What the guard of `encode_pack` made of one pack: its record and stats when kept, the bytes
 /// it would store and the bytes of its contigs at two bits each.
 struct Guarded {
-    kept: Option<(ClusterRecord, ClusterStats)>,
+    kept: Option<(ClusterRecord, ClusterStats, Vec<Owner>)>,
     bytes: u64,
     raw: u64,
 }
@@ -1442,36 +1442,45 @@ fn encode_pack(
         group: SLOT_GROUP,
         ..DeltaOptions::default()
     };
-    let raw: u64 = pack
+    let raw_all: u64 = pack
         .iter()
         .map(|&owner| routes.length(owner).div_ceil(4))
         .sum();
-    let (share, whole) = PACK_SHARE;
-    let overhead = 4 * pack.len() as u64 + BLOCK_BYTES;
-    let max_bytes = (raw * share / whole).saturating_sub(overhead);
-    let Some(encoded) = encode_slots_guarded(
+    let Some((encoded, kept_slots)) = encode_slots_guarded(
         rep,
         &CodeSlots(&slots),
         seeder,
         &options,
         Some(stash_left),
         leaders,
-        Some(max_bytes),
+        Some(PACK_SHARE),
     )?
     else {
         return Ok(Guarded {
             kept: None,
-            bytes: raw,
-            raw,
+            bytes: raw_all,
+            raw: raw_all,
         });
     };
+    let mut kept_owners = Vec::with_capacity(1 + kept_slots.len());
+    kept_owners.push(pack[0]);
+    for idx in kept_slots {
+        kept_owners.push(pack[1 + idx]);
+    }
+    let raw: u64 = kept_owners
+        .iter()
+        .map(|&owner| routes.length(owner).div_ceil(4))
+        .sum();
+    let (share, whole) = PACK_SHARE;
+    let overhead = 4 * kept_owners.len() as u64 + BLOCK_BYTES;
     let bytes = encoded.bytes.len() as u64;
     let cost = bytes + overhead;
     let kept = match cost * whole > raw * share {
         true => None,
         false => Some((
-            write_encoded(path, &encoded, pack.len() as u32)?,
+            write_encoded(path, &encoded, kept_owners.len() as u32)?,
             encoded.stats,
+            kept_owners,
         )),
     };
     Ok(Guarded { kept, bytes, raw })

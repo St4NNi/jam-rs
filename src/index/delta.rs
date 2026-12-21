@@ -381,6 +381,7 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
         0,
         None,
     )?
+    .map(|(encoded, _)| encoded)
     .ok_or_else(layout_wrong)
 }
 
@@ -401,6 +402,7 @@ pub(crate) fn encode_raw<M: Members + ?Sized>(
         0,
         None,
     )?
+    .map(|(encoded, _)| encoded)
     .ok_or_else(layout_wrong)
 }
 
@@ -428,11 +430,12 @@ pub(crate) fn encode_slots_with<S: Slots + ?Sized>(
     leader_count: usize,
 ) -> Result<EncodedCluster, IndexError> {
     encode_slots_guarded(rep, slots, seeder, options, stash_left, leader_count, None)?
+        .map(|(encoded, _)| encoded)
         .ok_or_else(layout_wrong)
 }
 
-/// Encodes a slot pack, aborting early before slicing and tile coding when the post-prune
-/// lower bound on packed bytes already exceeds `max_bytes`.
+/// Encodes a slot pack, pruning non-compressing slots when `pack_share` is given and aborting
+/// early when the post-prune lower bound exceeds that share; returns `(encoded, kept_slots)`.
 pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
     rep: &[u8],
     slots: &S,
@@ -440,8 +443,8 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
     options: &DeltaOptions,
     stash_left: Option<&AtomicUsize>,
     leader_count: usize,
-    max_bytes: Option<u64>,
-) -> Result<Option<EncodedCluster>, IndexError> {
+    pack_share: Option<(u64, u64)>,
+) -> Result<Option<(EncodedCluster, Vec<usize>)>, IndexError> {
     let members = SlotMembers(slots);
     let rep_in = if slots.is_codes() {
         RepInput::SlotCodes(rep)
@@ -456,7 +459,7 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
         Form::Slots,
         stash_left,
         leader_count,
-        max_bytes,
+        pack_share,
     )
 }
 
@@ -471,8 +474,8 @@ fn encode<M: Members + ?Sized>(
     form: Form,
     stash_budget: Option<&AtomicUsize>,
     leader_count: usize,
-    max_bytes: Option<u64>,
-) -> Result<Option<EncodedCluster>, IndexError> {
+    pack_share: Option<(u64, u64)>,
+) -> Result<Option<(EncodedCluster, Vec<usize>)>, IndexError> {
     options.validate()?;
     let cut = delta_cut(seeder, form);
     let (mut rep_shape, mut reference) = match rep {
@@ -641,15 +644,79 @@ fn encode<M: Members + ?Sized>(
             };
         }
     }
+    let release_stash = |draft: &mut Draft| {
+        if let Some(stashed) = draft.stashed.take() {
+            let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
+            stash_left.fetch_add(held, Ordering::Relaxed);
+        }
+    };
+    let mut keep_flags = Vec::new();
+    if form == Form::Slots && pack_share.is_some() {
+        keep_flags.resize(drafts.len(), true);
+        for (at, draft) in drafts.iter_mut().enumerate() {
+            if draft.pieces.iter().any(|p| p.novel_owner) {
+                continue;
+            }
+            let len = draft.table.bases();
+            let mut mapped = 0u64;
+            let mut edit_bytes = 0u64;
+            for piece in &draft.pieces {
+                if !piece.literal {
+                    mapped += u64::from(piece.record.length);
+                    edit_bytes += piece.weight() as u64;
+                }
+            }
+            let raw = len.div_ceil(4);
+            let cost = len.saturating_sub(mapped).div_ceil(4) + edit_bytes + 10;
+            if mapped == 0 || cost * 10 > raw * 7 {
+                keep_flags[at] = false;
+                draft.pieces.clear();
+                release_stash(draft);
+            }
+        }
+    }
     prune_lone(&mut drafts, &mut reference, rep_bases, tile, min_piece);
     // Free mapping hash tables immediately before slice and tile encoding to cut peak build RAM.
     (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
     let _ = std::mem::take(&mut reference.seeds);
     reference.copies = None;
-    if let Some(cap) = max_bytes {
+    let mut kept_slots: Option<Vec<usize>> = None;
+    if form == Form::Slots
+        && let Some((share, whole)) = pack_share
+    {
+        let mut orig = Vec::with_capacity(drafts.len());
+        let mut next = Vec::with_capacity(drafts.len());
+        for (at, mut draft) in drafts.into_iter().enumerate() {
+            let mapped: u64 = draft
+                .pieces
+                .iter()
+                .filter(|p| !p.literal)
+                .map(|p| u64::from(p.record.length))
+                .sum();
+            if !keep_flags[at] || mapped < 64 {
+                release_stash(&mut draft);
+                continue;
+            }
+            let member = (next.len() + 1) as u32;
+            draft.member = member;
+            for piece in &mut draft.pieces {
+                piece.record.member = member;
+            }
+            orig.push(at);
+            next.push(draft);
+        }
+        drafts = next;
+        if drafts.is_empty() {
+            return Ok(None);
+        }
         let mut mapped_bases = 0u64;
         let mut piece_count = 0u64;
+        let mut kept_bases = 0u64;
+        let mut kept_raw = rep_bases.div_ceil(4);
         for draft in &drafts {
+            let len = draft.table.bases();
+            kept_bases += len;
+            kept_raw += len.div_ceil(4);
             for piece in &draft.pieces {
                 if !piece.literal {
                     mapped_bases += u64::from(piece.record.length);
@@ -657,33 +724,34 @@ fn encode<M: Members + ?Sized>(
                 }
             }
         }
-        let lit_bases = members.bases().saturating_sub(mapped_bases);
+        let overhead = 4 * (1 + drafts.len() as u64) + super::packed::BLOCK_BYTES;
+        let cap = (kept_raw * share / whole).saturating_sub(overhead);
+        let lit_bases = kept_bases.saturating_sub(mapped_bases);
         let floor = (reference.length() + lit_bases).div_ceil(4) * 74 / 100 + piece_count * 6;
         if floor > cap {
             for draft in &mut drafts {
-                if let Some(stashed) = draft.stashed.take() {
-                    let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
-                    stash_left.fetch_add(held, Ordering::Relaxed);
-                }
+                release_stash(draft);
             }
             return Ok(None);
         }
+        kept_slots = Some(orig);
     }
     let slot_pack = form == Form::Slots;
     let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
     let collected = (drafts.par_iter_mut().enumerate())
         .map(|(at, draft)| {
+            let orig_at = kept_slots.as_ref().map_or(at, |orig| orig[at]);
             if let Some(stashed) = &draft.stashed {
                 let held: usize = stashed.iter().map(|(_, b)| b.len()).sum();
                 stash_left.fetch_add(held, Ordering::Relaxed);
                 Ok(draft.take_stashed(tile))
             } else if form == Form::Contigs
                 && let Some(res) =
-                    members.with_codes(at, |raw| Ok(draft.take_raw_codes(&raw.codes, tile)))?
+                    members.with_codes(orig_at, |raw| Ok(draft.take_raw_codes(&raw.codes, tile)))?
             {
                 Ok(res)
             } else {
-                members.with_member(at, |contigs| {
+                members.with_member(orig_at, |contigs| {
                     if raw_slots {
                         let codes = contigs.first().map_or(&[][..], |&(_, b)| b);
                         Ok(draft.take_raw_codes(codes, tile))
@@ -727,7 +795,7 @@ fn encode<M: Members + ?Sized>(
         _ => Vec::new(),
     };
     if form == Form::Slots {
-        return finish_slots(
+        let encoded = finish_slots(
             tile,
             options.group,
             reference.length(),
@@ -739,8 +807,9 @@ fn encode<M: Members + ?Sized>(
             &markov_model,
             &drafts,
             stats,
-        )
-        .map(Some);
+        )?;
+        let slots = kept_slots.unwrap_or_else(|| (0..count).collect());
+        return Ok(Some((encoded, slots)));
     }
     let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
     let mut raw_rep_bits = vec![0u8; rep_blocks.len().div_ceil(8)];
@@ -866,7 +935,7 @@ fn encode<M: Members + ?Sized>(
     for chunk in &name_blocks {
         bytes.extend_from_slice(chunk);
     }
-    Ok(Some(EncodedCluster { bytes, stats }))
+    Ok(Some((EncodedCluster { bytes, stats }, Vec::new())))
 }
 
 /// Serializes a `Form::Slots` pack as a tiny `PackHeader` plus lazy 256-slot `SlotPage` blocks,
