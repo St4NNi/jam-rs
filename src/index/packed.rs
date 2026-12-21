@@ -355,17 +355,27 @@ pub(crate) fn encode_superblocks(
     let blocks = bases.div_ceil(SUB_BASES) as usize;
     let encoded: Vec<Vec<u8>> = (0..blocks)
         .into_par_iter()
-        .map(|sb| {
-            let first = sb as u64 * SUB_BASES;
-            let sb_bases = (bases - first).min(SUB_BASES) as usize;
-            let byte_start = sb * SUB_PACKED;
-            let byte_end = (byte_start + sb_bases.div_ceil(4)).min(packed.len());
-            let mut codes = Vec::with_capacity(sb_bases);
-            unpack_codes_into(&packed[byte_start..byte_end], sb_bases, &mut codes);
-            let mut out = Vec::new();
-            encode_tile_model(&codes, Some(model), &mut out)?;
-            Ok(out)
-        })
+        .map_init(
+            || Vec::with_capacity(SUB_BASES as usize),
+            |codes, sb| {
+                let first = sb as u64 * SUB_BASES;
+                let sb_bases = (bases - first).min(SUB_BASES) as usize;
+                let byte_start = sb * SUB_PACKED;
+                let byte_end = (byte_start + sb_bases.div_ceil(4)).min(packed.len());
+                let raw_slice = &packed[byte_start..byte_end];
+                unpack_codes_into(raw_slice, sb_bases, codes);
+                let mut out = Vec::new();
+                encode_tile_inner(
+                    codes,
+                    sb_bases.is_multiple_of(4).then_some(raw_slice),
+                    Some((0, model)),
+                    BLOCK_SAVING,
+                    false,
+                    &mut out,
+                )?;
+                Ok(out)
+            },
+        )
         .collect::<Result<Vec<_>, IndexError>>()?;
     let model_zstd = zstd_compress(&model.to_bytes(), BLOCK_LEVEL)?;
     let hdr_len = 12 + model_zstd.len() + 4 * blocks + 4;
@@ -988,6 +998,37 @@ impl MarkovModel {
         let _ = self.encode_bounded(codes, usize::MAX, out);
     }
 
+    /// Samples four 256-base windows to skip full rANS encoding on tiles clearly above `limit`.
+    fn likely_fits(&self, codes: &[u8], limit: usize) -> bool {
+        let len = codes.len();
+        if len < 4_096 || limit == usize::MAX {
+            return true;
+        }
+        let ord = usize::from(self.order);
+        let enc = self.enc_table();
+        let bits_lut = neg_log2_q8();
+        let span = 256usize;
+        let stride = (len - span - ord) / 4;
+        let mut sum_q8 = 0u64;
+        for w in 0..4 {
+            let start = w * stride;
+            let mut ctx = 0usize;
+            for &b in &codes[start..start + ord] {
+                ctx = (ctx << 2) | usize::from(b & 3);
+            }
+            ctx &= self.mask;
+            for &b in &codes[start + ord..start + ord + span] {
+                let sym = usize::from(b & 3);
+                let freq = usize::from(enc[(ctx << 2) | sym].freq);
+                sum_q8 += u64::from(bits_lut[freq]);
+                ctx = ((ctx << 2) | sym) & self.mask;
+            }
+        }
+        // `sum_q8` is bits*256 across 1,024 bases; allow +4% headroom for uneven tile entropy.
+        let est_bytes = ((sum_q8 * len as u64) >> 21) as usize + RANS_HEAD;
+        est_bytes <= limit + limit / 25
+    }
+
     /// Encodes `codes` into 8-way interleaved rANS bytes appended to `out`, aborting early and
     /// returning `false` if the output would reach `limit` bytes.
     pub(crate) fn encode_bounded(&self, codes: &[u8], limit: usize, out: &mut Vec<u8>) -> bool {
@@ -1547,6 +1588,7 @@ pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexEr
 }
 
 /// As `encode_tile`, using `model` when supplied so tiles pay zero per-tile model overhead.
+#[cfg(test)]
 pub(crate) fn encode_tile_model(
     codes: &[u8],
     model: Option<&MarkovModel>,
@@ -1554,6 +1596,7 @@ pub(crate) fn encode_tile_model(
 ) -> Result<(), IndexError> {
     encode_tile_inner(
         codes,
+        None,
         model.map(|m| (0usize, m)),
         BLOCK_SAVING,
         model.is_none(),
@@ -1569,11 +1612,27 @@ pub(crate) fn encode_tile_bank(
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
     let picked = bank.and_then(|b| b.pick(codes));
-    encode_tile_inner(codes, picked, saving, false, out)
+    encode_tile_inner(codes, None, picked, saving, false, out)
+}
+
+fn neg_log2_q8() -> &'static [u16; 257] {
+    static LUT: OnceLock<[u16; 257]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u16; 257];
+        for (f, slot) in table.iter_mut().enumerate().skip(1) {
+            *slot = (-(f as f64 / 256.0).log2() * 256.0).round() as u16;
+        }
+        table
+    })
+}
+
+thread_local! {
+    static TILE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn encode_tile_inner(
     codes: &[u8],
+    raw_packed: Option<&[u8]>,
     picked: Option<(usize, &MarkovModel)>,
     saving: usize,
     allow_inline: bool,
@@ -1594,9 +1653,16 @@ fn encode_tile_inner(
         }
     }
     if let Some((idx, shared)) = picked {
-        if codes.len() >= 128 {
-            let mut buf = Vec::with_capacity(best_len);
-            if shared.encode_bounded(codes, best_len, &mut buf) {
+        if codes.len() >= 128 && shared.likely_fits(codes, best_len) {
+            let kept = TILE_BUF.with_borrow_mut(|buf| {
+                buf.clear();
+                if shared.encode_bounded(codes, best_len, buf) {
+                    Some(buf.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(buf) = kept {
                 best_tag = BLOCK_MODEL + idx as u8;
                 best_payload = Some(buf);
             }
@@ -1626,8 +1692,10 @@ fn encode_tile_inner(
             out.push(best_tag);
         }
         None => {
-            let packed = pack_codes(codes);
-            out.extend_from_slice(&packed);
+            match raw_packed {
+                Some(raw) if raw.len() == raw_len => out.extend_from_slice(raw),
+                _ => pack_codes_into(codes, out),
+            }
             out.push(BLOCK_RAW);
         }
     }
@@ -1759,13 +1827,18 @@ pub(crate) fn decode_tile_models<'a>(
 
 /// Packs codes four per byte, the first lowest, as packed sequences do.
 pub(crate) fn pack_codes(codes: &[u8]) -> Vec<u8> {
-    let (quads, tail) = codes.as_chunks::<4>();
     let mut packed = Vec::with_capacity(codes.len().div_ceil(4));
-    packed.extend((quads.iter()).map(|&[a, b, c, d]| a | b << 2 | c << 4 | d << 6));
-    if !tail.is_empty() {
-        packed.push((tail.iter().enumerate()).fold(0, |byte, (at, &c)| byte | c << (2 * at)));
-    }
+    pack_codes_into(codes, &mut packed);
     packed
+}
+
+fn pack_codes_into(codes: &[u8], out: &mut Vec<u8>) {
+    let (quads, tail) = codes.as_chunks::<4>();
+    out.reserve(codes.len().div_ceil(4));
+    out.extend((quads.iter()).map(|&[a, b, c, d]| a | b << 2 | c << 4 | d << 6));
+    if !tail.is_empty() {
+        out.push((tail.iter().enumerate()).fold(0, |byte, (at, &c)| byte | c << (2 * at)));
+    }
 }
 
 /// Appends one stored block of the split-tile layout: the smaller of `bytes` and their zstd
