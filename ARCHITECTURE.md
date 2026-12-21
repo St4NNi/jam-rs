@@ -18,8 +18,9 @@ See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](B
 - [Stage 3 alignment and decision algorithms](#stage-3-alignment-and-decision-algorithms)
 - [Flipping the index for `jam screen`](#flipping-the-index-for-jam-screen)
 - [Sensitivity and `--max-miss`](#sensitivity-and---max-miss)
+- [Similarity ordering and cross-shard partitioning](#similarity-ordering-and-cross-shard-partitioning)
 - [On-disk index format (`.jam`)](#on-disk-index-format-jam)
-- [Packed sequences (`.jamseq`) and screen filters (`.jamfilter`)](#packed-sequences-jamseq-and-screen-filters-jamfilter)
+- [Packed sequences, delta clusters, slot packs, and screen filters](#packed-sequences-delta-clusters-slot-packs-and-screen-filters)
 - [S3 storage, caching, and warming](#s3-storage-caching-and-warming)
 - [Distributed search servers (`jam serve`)](#distributed-search-servers-jam-serve)
 - [Streaming resharding (`jam index reshard`)](#streaming-resharding-jam-index-reshard)
@@ -36,13 +37,14 @@ On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds inde
 - **Why `megablast` slows down**: `BLAST` scans dense lookup tables and large sequence volumes without a colored minimizer funnel, reading gigabytes of index and database blocks and saturating OS page cache on cold storage.
 - **Why `LexicMap` builds larger and reads more**: `LexicMap` (Shen et al., 2025) indexes variable-length prefixes across 20,000 lexicographic masks, producing a ~971 GB GTDB index in 10 h 21 min (~258 GB on `n1000` in 3 h 38 min). Queries must probe across mask partitions and materialize larger candidate sets (`5.5-6.5 GiB` RSS on GTDB `Plasmid` and `16S`).
 
-jam-rs avoids that overhead through five design choices:
+jam-rs avoids that overhead through six design choices:
 
 1. **Query filtering in RAM**. The rank gate (`--gate-ranks`, default `1024` of 8,192 ranks) sends most selected seeds to the Main tier. Most query k-mers instead go through the in-memory Bloom filter for Overflow, which can reject them before any disk or S3 read.
-2. **Compact single-pass indexes**: Open-closed mod-minimizers (`k = 25, w = 90`), compressed sorted seed buckets on pages that end with a table of their bucket starts, escape-patched color IDs, and implicit singletons build compact single-pass indexes with no multi-mask suffix sorting (earlier 0.11 minimizer RC runs in [BENCHMARKS.md](BENCHMARKS.md) indexed GTDB to 472 GB in 31 min at `42.1 GiB` peak RSS; numbers will be refreshed on rebuilt shards).
-3. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), narrows the rest to located seed bins in Stage 2 (Locate), and reads only touched 4 KiB `.jamseq` frames in Stage 3 (a small contig table shares the header page, a larger one joins it in one read). In the earlier 0.11 minimizer RC run on GTDB, searching `SecY` across 401,883 genomes read only `~0.45 GB` from a `472 GB` index (< 0.1%).
-4. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
-5. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
+2. **Compact similarity-ordered indexes**: Open-closed mod-minimizers (`k = 25, w = 90`), automatic similarity ordering (`--order similarity`), compressed sorted seed buckets on pages with trailing bucket-start tables, escape-patched color IDs, implicit singletons, and deduplicated zstd-12 `locator_sets` (Section 9) build compact single-pass indexes with no multi-mask suffix sorting.
+3. **Reference-delta, slot-pack, and Markov-rANS sequence storage**: Whole-entry split-tile delta clusters compress clonal bacterial isolates and related plasmids (7.24x smaller total index on 5,000 AllTheBacteria assemblies and 1.47x smaller on 100k plasmids vs. `0.11.0`), multi-contig metagenome slot packs deduplicate conserved contigs across samples (-664 MB on 100 SPIRE metagenomes), and gated Markov-rANS superblocks shrink standalone sequences whenever they save at least 1/16.
+4. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), narrows the rest to located seed bins in Stage 2 (Locate), and reads only touched 4 KiB frames, 32 KiB delta tiles, or lazy directory pages in Stage 3. On local disk, cold `.jam` reads go through batched `io_uring` without an eager `mmap`, while Stage-3 `.jamseq` reads borrow from a lazy `MADV_RANDOM` mapping whose ranges `posix_fadvise` requests first; Ceph and S3 use latency-tiered coalescing.
+5. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
+6. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
 
 ---
 
@@ -324,12 +326,36 @@ At 85% identity, full level 2 meets the bound over the shorter interval. Above 8
 
 ---
 
+## Similarity ordering and cross-shard partitioning
+
+Related bacterial isolates, plasmids, and metagenomes share large runs of identical k-mers, bin positions, and sequence stretches. Storing entries in arbitrary input order scatters those relatives across entry IDs and sequence chunks, preventing delta compression and widening varint gaps in color sets and locator lists.
+
+### Within-shard similarity ordering (`--order similarity`)
+
+`jam index build` defaults to `--order similarity` (`--order input` disables reordering). During Pass 1, each entry emits a compact scaled sketch (mixed keys below `u64::MAX / 8`, keeping between `32` and `256` smallest keys) plus sparse witness keys (`1/64` of seeds, up to `1,024`, so a 2 kb shared cassette inside a larger plasmid still shares witnesses with other carriers).
+
+Once Pass 1 finishes, `plan_order` groups entries deterministically independent of thread count:
+
+1. **N50-first greedy leader clustering**: Entries with at least `16` distinct seeds rank by descending contig N50 and total bases (breaking ties by content digest and input order). Each entry probes an inverted table of its smallest `32` sketch keys (capped at `64` postings per key) and joins its best open leader (`<= 256` members) when mutual containment reaches `>= 35%` or one-sided containment reaches `>= 40%`.
+2. **Nearest-neighbor cluster walk**: Resulting clusters link through shared sketch/witness keys (`>= 2` shared keys) so closely related clusters sit consecutively in physical entry ID order.
+3. **Reversible manifest plan**: The manifest stores an `OrderPlan` mapping physical entry IDs back to logical input order and recording each cluster's span and representative, so search results stay independent of physical layout while color sets, `locator_sets`, and `.jamseq` clusters exploit physical adjacency.
+
+### Sequence-only cross-shard planning (`jam index partition`)
+
+When an archive spans millions of genomes across multiple shards, building each shard in arbitrary accession order splits clonal species across shards. `jam index partition` plans balanced, similarity-grouped shards from sequence content alone (no filenames, labels, or taxonomy metadata):
+
+- **Bounded global neighbor graph**: Indexes up to `2^24` (`16.7 million`) entries in a packed inverted index (`40`-bit key + `24`-bit owner, probing up to `64` rarest shared keys, visiting at most `64` owners per key, ignoring universal keys above `32,768` owners).
+- **Shared-base grouping and minimax cuts**: Grows related groups by shared bases and partitions them into contiguous balanced shards by predicted bytes and seed locations (`--shards N` or `--shard-bytes SIZE`), emitting `shard-NNN.list` and `partition.json`.
+- **Distributed two-stage workflow**: For cluster-scale collections (such as 2.76M AllTheBacteria assemblies), parallel workers run `jam index partition --save-profiles` on input batches, a single planning step merges all `.prof` files via `jam index partition --from-profiles`, and parallel `jam index build -l shard-NNN.list` jobs then apply within-shard similarity ordering and delta compression.
+
+---
+
 ## On-disk index format (`.jam`)
 
-An index consists of one or more shards. Each shard pairs a `.jam` seed index with one or more `.jamseq` sequence files (omitted under `--sketch-only`) and an optional `.jamfilter` file for `jam screen`. Multi-shard directories written by `jam index reshard` also include an `index.json` catalog.
+An index consists of one or more shards (format version `3` in the manifest, seed header version `2`). Each shard pairs a `.jam` seed index with one or more `.jamseq` sequence files (omitted under `--sketch-only`) and an optional `.jamfilter` file for `jam screen`. Multi-shard directories written by `jam index reshard` also include an `index.json` catalog.
 
 ```text
-NAME.jam (CRC-32 verified per page and per section)
+NAME.jam (CRC-32 verified per page and per section; FILE_ORDER = [0..5, 9, 6..8])
 +-------------------------------------------------------------------------------+
 | 384 B Header (magic, version, bucket/page bits, counts, section ranges + CRCs)|
 +-------------------------------------------------------------------------------+
@@ -340,11 +366,12 @@ NAME.jam (CRC-32 verified per page and per section)
 | Sec 4: Multi-entry color sets   (frequency-ranked, varint gaps or bitmaps)    |
 | Sec 5: Sketch directory         (PartTable 8 B page rows + page CRC-32s)      |
 +-------------------------------------------------------------------------------+
-| Sec 6: Main locator buckets     (unary multiplicity + bit-packed seed bins)   |
+| Sec 9: Locator posting table    (deduplicated bin lists in zstd-3 16 KiB blks)|
+| Sec 6: Main locator buckets     (inline bins or Section-9 posting IDs)        |
 | Sec 7: Overflow locator buckets (same layout for overflow tier)               |
-| Sec 8: Locator directory        (PartTable 8 B page rows + page CRC-32s)      |
+| Sec 8: Locator directory        (PartTable page rows, page & posting CRCs)    |
 +-------------------------------------------------------------------------------+
-| Trailing Manifest (postcard: parameters, entries, sequence file SHA-256/sizes)|
+| Trailing Manifest (postcard: parameters, OrderPlan, entries, clusters, SHAs)  |
 +-------------------------------------------------------------------------------+
 ```
 
@@ -357,29 +384,55 @@ The section layouts keep range reads small and memory low, using inverted-index 
 - **Implicit singleton colors (Sections 3 and 4)**: Following colored k-mer indexes such as `Fulgor` (Fan et al., 2024) and `Themisto` (Alanko et al., 2023), IDs `0..entries` represent single-entry sets `{id}` in zero bytes because most seeds occur in only one assembly.
 - **Block-partitioned color offsets**: Shared color sets are deduplicated and sorted by descending frequency so common sets get the narrowest IDs. Section 4 stores each set as a varint count and the varint gaps between its entries, or as a zero byte and a bitmap of one bit per entry of the shard when that is strictly shorter, so dense sets of small shards shrink while sparse sets keep their gaps. Their offsets in Section 3 use 256-set **partitioned Elias-Fano** blocks (Ottaviano & Venturini, 2014) with 16-byte directory entries `(base_offset, block_start)`, so lookups decode only touched blocks.
 - **Lazy page-level CRC-32 directories (Sections 5 and 8)**: Each part ends with a `PartTable` (one 8-byte `PageRow` per 64 KiB page) and one CRC-32 per page. Every page shared by multiple buckets ends its data with a trailing table of 16-bit in-page bucket starts, replacing per-bucket offset arrays with one 8-byte row per 64 KiB page; lookups read whole 64 KiB pages (matching the S3 block cache granularity with zero extra S3 fetches) and slice one bucket. Verifying pages lazily on first read catches silent corruption without hashing unread pages at startup.
-- **Mirrored locator buckets (Sections 6 and 7)**: Locators mirror sketch bucket order one-to-one, storing unary multiplicity bitmaps and bit-packed bin indices (`2^bin_bits` bp per bin, `16,384` by default) without duplicating seed keys a second time.
+- **Deduplicated locator posting table (Section 9) and mirrored locator buckets (Sections 6 and 7)**: Under similarity ordering, clonal strains share identical sequences of `(entry, bin)` locations across thousands of conserved seeds. Before writing locator buckets, `SetCounter` admits repeated encoded bin lists (`count >= 3`, or `count == 2` with `>= 6` bytes) plus every list of `>= 64` bytes: sorted by content, a long list that one seed holds lies next to similar ones and compresses far better than inside its bucket. The table is compressed into `16 KiB` zstd-12 blocks in Section 9 (written ahead of Sections 6 and 7 in file order), with `16`-byte block directory rows in Section 8. The counters have fixed budgets (`384 MiB`, plus `512 MiB` that only single-use lists fill, so these never displace repeated ones); neither the RAM of the host nor the thread count changes the bytes of a shard. Locator buckets mirror sketch bucket order one-to-one without duplicating seed keys, either embedding inline unary-multiplicity bin lists (`16,384` bp default bins, `bin_bits = 14`) or referencing a compact Section-9 posting ID. On clonal isolate collections (5,000 ATB genomes), similarity ordering plus Section 9 shrinks `.jam` nearly in half (`1.23 GB` to `0.63 GB`).
 
 ---
 
-## Packed sequences (`.jamseq`) and screen filters (`.jamfilter`)
+## Packed sequences, delta clusters, slot packs, and screen filters
 
 ```text
-NAME.jamseq (or NAME.1.jamseq .. NAME.N.jamseq)
+NAME.jamseq (4 KiB aligned records; split across NAME.1..N.jamseq with --chunks)
 +-------------------------------------------------------------------------------+
-| Per entry (4 KiB aligned):                                                    |
-|   [Header fields + name-block ends; first 4 KiB page CRC-32 checked]          |
-|   [256-contig checkpointed varint table + non-ACGT IUPAC runs + CRCs]         |
-|   [zero padding up to the next 4 KiB boundary]                                |
-|   [2-bit packed bases in 4 KiB frames (16,368 bases + 4 B CRC-32 each)]       |
-|   [zstd-3 compressed contig-name blocks (256+ contigs/block + CRC-32)]        |
+| 1. Standalone entry:                                                          |
+|    [Header + name-block ends (4 KiB CRC checked) + 256-contig varint table]   |
+|    [Raw 4 KiB 2-bit frames (16,368 bp + CRC) OR Markov-rANS 32 KiB superblks] |
+|    [zstd-1 compressed contig-name blocks (256+ contigs/block + CRC-32)]       |
+|                                                                               |
+| 2. Whole-entry delta cluster (plasmids and clonal bacterial clusters):        |
+|    [32 B header + lazy 48-entry directory pages + Markov-rANS model bank]     |
+|    [32 KiB reference tiles interleaved with 48-member edit slices + certs]    |
+|    [Pooled literal tiles + lazy 64-contig name chunks]                        |
+|                                                                               |
+| 3. Metagenome slot pack + mixed samples (shared contigs across assemblies):   |
+|    [Slot pack: PackHeader + lazy 256-slot SlotPages + 32 KiB GC-banded tiles] |
+|    [Mixed sample: own unrouted frames + zstd names + 256-contig Placement map]|
 +-------------------------------------------------------------------------------+
 ```
 
-`.jamseq` packs `A/C/G/T` at 2 bits per base (AVX2-accelerated), similar to UCSC's `.2bit` format, into `4 KiB` CRC-checked frames (`4,092` data bytes = `16,368` bases plus 4-byte CRC-32). Like `BGZF`/`BAM` block indexing, aligning frames to 4 KiB file pages lets Stage 3 fetch only the exact frames overlapping a located window instead of whole genomes, and a read of one frame fills exactly one 4 KiB block of the cache.
+### Standalone packed entries and Markov-rANS superblocks
 
-Each entry starts on a `4 KiB` boundary. Its contig table follows the name-block ends in the first page, and the base frames start on the next `4 KiB` boundary after the table. A singleton or other small entry thus keeps header and table in one page without a page of padding, and its table needs no read past that page, also from a pinned header page. Because the manifest records each entry's contig count and table size, jam-rs reads the header page and a longer table (`<= 4 MiB`) in one coalesced request, cutting remote round trips in half on Ceph and S3.
+Standalone entries pack `A/C/G/T` at 2 bits per base (AVX2-accelerated), similar to UCSC's `.2bit` format, into `4 KiB` CRC-checked frames (`4,092` data bytes = `16,368` bases plus 4-byte CRC-32). Like `BGZF`/`BAM` block indexing, aligning frames to 4 KiB pages lets Stage 3 fetch only the exact frames overlapping a located window. Each entry starts on a `4 KiB` boundary, placing its 256-contig checkpointed varint table and IUPAC run-length spans right after the header so small entries fit in one page and larger tables (`<= 4 MiB`) join the header in a single coalesced read. Contig names live in independent zstd-1 blocks decoded only for matching contigs.
 
-Draft metagenomes often contain hundreds of thousands of short contigs. Storing contig lengths in a 256-contig checkpointed varint table allows fast seeking without scanning from contig zero, while ambiguous IUPAC bases sit alongside as run-length spans. Contig names live in independent zstd-3 blocks so headers are only decompressed for contigs that actually match. With `--chunks N`, whole entries split across `NAME.1.jamseq`..`NAME.N.jamseq`.
+For standalone pieces of at least `16,384` bases, jam-rs tests a context-adaptive **Markov-rANS** entropy coder (Duda, 2013): order-4 below `256 kb` and order-5 from `256 kb` up, splitting bases into `32,768`-base superblocks of four `8,192`-base sub-chunks (`2 KiB` raw each) so random window reads decode only touched 8 kb sub-chunks. An entropy precheck gates encoding before allocating superblocks: sequences that fail to save at least `1/16` stay in raw 4 KiB frames with zero compression overhead.
+
+### Whole-entry split-tile delta clusters (`ClusterSequence`)
+
+Under `--order similarity`, clusters of related plasmids (single-contig entries up to `4 Mb`) and small or clonal bacterial genomes (`<= 256 kb` or multi-entry similarity clusters) are encoded as **split-tile reference-delta clusters** (`src/index/delta.rs`):
+
+- **Shared tiled reference and edit slices**: The cluster representative seeds a shared reference partitioned into `32,768`-base tiles (down to `4,096` bases for short representatives). Later members map onto the reference using AVX2-accelerated internal anchors (`k = 17, w = 8` for small-entry packs, shard seeder for large clonal genomes), copying matching stretches (`>= 32` bp) as compact edits and appending novel stretches (`>= 256` bp) to the shared reference for subsequent members. Uncopied novel stretches are compacted away by `prune_lone`. The reference grows to at most `2^30` bases: later novel stretches of a cluster turn literal, and clusters with a longer entry store each entry alone.
+- **Site-by-member slices and slice-free certificates**: The edits of `48` members per tile form one slice (`src/index/edit_slice.rs`, capped at `24 KiB`; overflows demote to pooled literals), so decoding one member window never decompresses the entire cluster. A slice lists each distinct substitution once, followed by a bitmap over the pieces that cover its position, so strains that share a variant pay one bit each instead of repeating it. Readers keep these bitmaps packed and test only the sites inside a window. Literal stretches below `256` bases lie in the slice of the piece next to them, so windows over small insertions read no literal tile. A 2-bit certificate per `4,096`-base row of an entry (`CERT_EXACT`, `CERT_CONT`) lets exact-copy windows skip slice decoding altogether and borrow reference tiles zero-copy.
+- **Lazy directory pages**: Contig tables, certificates, tile rows, and literal spans lie in zstd pages of `48` entries (up to `256` slots in slot packs) behind a small header, so opening one member of a large cluster decodes one page. Pages that take at most `16 KiB` together are read with the header in a single request.
+- **Exact verification and lazy metadata**: In every build profile, each copied piece is rebuilt from its edits and compared with its input bases (a mismatch falls back to a literal), and each finished cluster or slot pack is then reopened from its stored bytes and decoded in full: an entry whose bases, contig table, or names differ from its input by their 64-bit digests fails the build before the file is written. Reference and literal tiles use a shared Markov-rANS tile bank when beneficial; contig names sit in trailing `64`-contig `NAME_CHUNK` blocks, and decoded tiles/slices share a process-wide bounded `256 MiB` LRU cache. `jam search` with a single query drops the decoded blocks of a cluster once its last candidate is aligned. On 5,000 AllTheBacteria genomes, whole-entry delta clusters shrink `.jamseq` **14.6x** (`6.53 GB` to `0.45 GB`).
+
+### Multi-contig metagenome slot packs and mixed samples
+
+Metagenomes rarely share an entire assembly, but conserved species contigs and mobile elements recur across many samples. Multi-contig entries left outside whole-entry clusters enter **contig routing** (`src/index/router.rs`) during similarity builds:
+
+- **Pass-1 minimizer routing**: Contigs in `MIN_CONTIG..=MAX_CONTIG` (`768` bp to `4 Mb`) extract containment-preserving canonical 21-mer keys during Pass 1 and vote across `64` deterministic hash buckets with IDF-weighted votes (`VoteCache` pre-aggregation, hot-key stratification past `PACK_SLOTS = 8,192`). Flattened leader chains keep dense groups of at least `MIN_GROUP = 3` contigs (skipping 2-contig pairs, which rarely repay cold-search fan-out).
+- **GC-banded slot packs and pruning**: Dense groups pack into slot packs of at most `8,192` slots and `16 Mb`, ordering all group leaders first in four GC-pure bands (when leader GC spread reaches `>= 4%`) so `32 KiB` tiles stay GC-homogeneous for Markov-rANS. Non-compressing followers (`cost > 85%` of 2-bit raw, `PRUNE_PCT = 85`) and unreferenced leaders (`mapped < 64` bp after `prune_lone`) drop before slice encoding. Metadata uses the same `PackHeader` and lazy directory pages as whole-entry clusters.
+- **Strict size-reduction guards and mixed samples**: `drop_hopeless` eliminates samples whose packable contigs cannot pay for their placement map before round-0 encoding; every pack must fit within `PACK_SHARE = 19/20` of what its contigs take on their own, estimated with the Markov-rANS model of their sample where that beats raw 2-bit frames (including placement and padding overhead); `settle_samples` removes any sample that still fails to shrink and repairs affected packs while preserving surviving leader counts so repairs stay on the fast single-pass multi-leader encoder; and union-find `drop_cohorts` rejects any connected cohort that does not shrink as a whole. Surviving mixed samples coalesce consecutive unrouted contigs into compact local frames (with Markov-rANS gating) and append a CRC-checked `256`-contig-blocked `Placement` map (`20 + 44 * ceil(contigs / 256) + 4 * placements` bytes).
+
+### Screen membership filters (`.jamfilter`)
 
 `.jamfilter` is an optional companion file built for `jam screen` (`jam index build --singleton --filter` or `jam index filter`). It stores seed keys in page-aligned ~`64 MiB` split-block Bloom filters (12 bits/seed, ~`1.5` bytes/seed, ~1-in-185 false positive rate) bound to the exact 384-byte `.jam` header.
 
@@ -394,7 +447,8 @@ Any shard path may be an `s3://bucket/prefix/NAME.jam` URL. Local files and S3 o
 - **No `HEAD` requests**: Institutional S3 gateways frequently reject `HEAD` with `403`. jam-rs never sends `HEAD`; all object sizes come directly from the `.jam` header and manifest.
 - **ETag optimistic locking**: Indexes on S3 may be overwritten during a search. Using standard HTTP conditional-read concurrency control, jam-rs records each object's ETag on its first ranged `GET` and sends `If-Match` on every later read. Shard handles bind to the store's change count, so any replacement fails all in-flight and cached reads immediately (`the index changed in S3 while it was read; retry`) without mixing versions or poisoning the cache.
 - Range reads use pooled HTTP/1.1 connections. `--s3-requests` defaults to `256`. The client uses a `30 s` connect timeout, `30 s` TCP keepalive and `90 s` idle timeout. A GET can make up to seven attempts with jittered exponential backoff.
-- **Latency-aware range coalescing**: Following the remote-read coalescing pattern used in `DuckDB`, `ClickHouse`, and `Apache Parquet` S3 readers, nearby byte ranges merge up to `8 KiB` apart on local disk, `64 KiB` on network filesystems, and `256 KiB` on S3 (with prefetch hints up to `2 MiB` locally or `8 MiB` on S3) to trade a few extra bytes for far fewer round trips.
+- **Latency-aware range coalescing and local `io_uring` batching**: Following the remote-read coalescing pattern used in `DuckDB`, `ClickHouse`, and `Apache Parquet` S3 readers, nearby byte ranges merge up to `8 KiB` apart on local disk, `64 KiB` on network filesystems, and `256 KiB` on S3 (with prefetch hints up to `2 MiB` locally or `8 MiB` on S3) to trade a few extra bytes for far fewer round trips. On Linux local disks, batched reads use `io_uring` (`IO_BATCH_GROUPS = 64`, up to `16 MiB` scratch), and cold local `.jam` files avoid eager `mmap` to prevent major page-fault overhead. Local `.jamseq` reads instead borrow bytes from one lazy `MADV_RANDOM` mapping, after `posix_fadvise(WILLNEED)` has requested the pages, slices, and tiles of the next candidates; CephFS skips both `mmap` and `io_uring` and runs parallel coalesced `pread` batches.
+- **Read-ahead in waves**: For the windows of the next candidates, Stage 3 reads directory pages, then edit slices, then the tiles that these copy, each wave in one batch per file (`src/index/read_waves.rs`). A block that many members share is read and decoded once. Network sources decode each wave ahead of alignment; local files decode only the pages and advise the kernel of the rest.
 - **Hybrid `foyer` block cache**: Unpinned ranges pass through a `foyer` hybrid cache (`64 KiB` blocks for `.jam` and `4 KiB` blocks for `.jamseq`, keyed by file SHA-256 and ETag version), inspired by hybrid RAM/NVMe engines like Meta's `CacheLib`, persisting across runs on local disk.
 - **Selective warming (`jam index warm`)**: Pins immutable byte ranges into `--cache DIR` so they are never evicted. The default order maximizes requests saved per byte: `headers` first (~`1.1 GB` per 270k entries, saving a random fetch per candidate), then `sketch`, then `locators`.
 - **RAM vs. disk placement and safe uploads**: Warmed parts stay in RAM while leaving at least `96 MiB` for working buffers and spill to local disk otherwise; bulky `packed` sequences stay on S3 or pin only to disk. `jam index copy` uploads sequence files before `.jam` so readers never observe a manifest referencing missing objects.
@@ -437,7 +491,7 @@ Running `jam search` from the CLI works well for batch jobs, but each invocation
 
 Merging hundreds of batch builds or rebalancing multi-terabyte shards through temporary sort files doubles disk space and write traffic. Because every input `.jam` shard already stores its buckets in sorted key order, `jam index reshard` runs an external k-way streaming merge in two passes with zero temporary files, balancing output shards by seed-location count while preserving entry order.
 
-- **Two-pass key-order merge off Rayon**: Pass 1 counts distinct color sets across sorted input buckets, encoding each again for the entries of its output shard, so a set may turn from gaps into a bitmap or back; Pass 2A streams sketch sections (`0..5`), and Pass 2B streams locator sections (`6..8`) and the manifest. Sliding-slice OS worker threads run outside Rayon so blocking disk or S3 reads cannot deadlock work-stealing queues. Output is byte-identical regardless of thread count or destination.
+- **Two-pass key-order merge off Rayon**: Pass 1 counts distinct color sets across sorted input buckets, encoding each again for the entries of its output shard, so a set may turn from gaps into a bitmap or back; Pass 2A streams sketch sections (`0..5`), and Pass 2B rebuilds Section 9 (`locator_sets`) by the admission rules of a build, so merged shards stay as compact, and streams locator sections (`6..8`) plus the manifest. Resharding preserves each input shard's `OrderPlan`, whole-entry delta clusters, slot packs, and mixed-sample placements (`composed_order`) under both referenced-sequence and `--copy-sequences` modes. Sliding-slice OS worker threads run outside Rayon so blocking disk or S3 reads cannot deadlock work-stealing queues. Output is byte-identical regardless of thread count or destination.
 - **Bounded single-flight S3 prefetching**: On S3 inputs, a `4 MiB` aligned single-flight reader eliminates duplicate fetches (`1.00x` read amplification per pass). All input readers share one `PrefetchGate` capped at `16` concurrent background fetches, and an entry-point RAII guard drains in-flight reads before return so the Tokio runtime never shuts down with active timers.
 - **In-place color arenas dropped before Pass 2B**: Pass 1 collects multi-entry color sets in 256 chunked stripe arenas that finalize in place instead of doubling RAM with a copy. Because Pass 2B writes only bin locators, all color tables free before Pass 2B starts, keeping peak RAM near ~133 GiB when merging ~430 GB shards from 85 batches.
 - **Direct `-o s3://` multipart upload**: The 384-byte `.jam` header at offset `0` stores section offsets and CRCs that are unknown until writing finishes. Because S3 multipart uploads accept parts in any order, jam-rs buffers only Part 1 (`64 MiB`) in RAM while streaming Parts `2..N` concurrently (`JAM_S3_UPLOAD_CONCURRENCY`, default `4`, range `1..=64`), then patches and uploads Part 1 last so S3 commits the shard atomically with zero temp files.
@@ -466,7 +520,10 @@ We separate jam-rs's components into four categories:
 | Exact Ruzzo-Tompa cuts + 4-tier mosaic + DUST | Adapted (bioinformatics) | Ruzzo & Tompa (ISMB 1999), `BLAST`/`minimap2` `sdust` | `10^9`-scaled `i128` exact identity cuts, 4-tier mosaic fallback rescuing shadowed full copies, >= 50% unmasked coverage rule |
 | Elias-Fano bucket checks + implicit singleton colored sets | Established (bioinformatics) | `Fulgor`, `Themisto`, `SSHash` (partitioned Elias-Fano from `PISA`) | Hybrid group search (`< 8` linear, `>= 8` binary) and 256-set block-partitioned offsets on fixed 64 KiB lazily CRC-checked pages |
 | Escape-patched bucket color IDs + 256-bit split-block Bloom guards | New in jam-rs (adapted from databases) | `PForDelta` exception patching (`Parquet`, `DuckDB`, `ClickHouse`); 256-bit split-block Bloom (`Parquet`, `RocksDB`, `DuckDB`) | Jointly optimizes per-bucket bit width `w` with 1-to-4-byte escape tables so outlier color IDs never widen normal seeds, paired with single-cache-line negative filtering |
-| Native S3 range engine, hybrid caching, and Part-1-last resharding | New in jam-rs (adapted from storage systems) | `DuckDB`/`ClickHouse`/`Parquet` remote range coalescing, `CacheLib`/`foyer`, HTTP ETag locking, S3 multipart uploads | Zero-`HEAD` ETag-bound handles, latency-tiered coalescing, header-first selective warming, and zero-temp-file Part-1-last multipart resharding |
+| Deduplicated locator posting table (Section 9) | New in jam-rs | Inverted-list deduplication + zstd block compression | Deduplicates shared `(entry, bin)` lists across similarity-ordered strains into zstd-12 16 KiB blocks with a split-block Bloom gate |
+| Similarity ordering + sequence-only `jam index partition` | Adapted (bioinformatics) | Scaled MinHash clustering, bounded inverted neighbor search | N50-first greedy leader clusters + witness keys + reversible `OrderPlan` within shards; distributed `--save-profiles`/`--from-profiles` minimax cuts up to 16.7M entries across shards |
+| Split-tile delta clusters, metagenome slot packs, and Markov-rANS superblocks | New in jam-rs | Reference-delta genome compression (`AGC`, `MBGC`), rANS (Duda, 2013) | 32 KiB tiled clusters with 48-member site-by-member slices, lazy directory pages, and slice-free exact certificates; GC-banded metagenome slot packs (`MIN_CONTIG = 768`, `MIN_GROUP = 3`, `PRUNE_PCT = 85`, `Placement` maps); 1/16-gated order-4/5 Markov-rANS 8 KiB sub-chunks |
+| Native S3 range engine, hybrid caching, local `io_uring`, and Part-1-last resharding | New in jam-rs (adapted from storage systems) | `DuckDB`/`ClickHouse`/`Parquet` remote range coalescing, `CacheLib`/`foyer`, HTTP ETag locking, `io_uring`, S3 multipart uploads | Zero-`HEAD` ETag-bound handles, latency-tiered coalescing, direct `io_uring` local batches, header-first selective warming, and zero-temp-file Part-1-last multipart resharding |
 | Distributed QUIC serving (`jam serve`) + peer Stage-3 work stealing | New in jam-rs (adapted from distributed systems) | `Cilk` work stealing, `Trino`/`Spark` skewed-partition balancing, `iroh` QUIC | Cross-peer Stage-3 alignment work stealing for taxonomic skew, interactive fast-lane isolation (`<= 250 kb`), and live ETag shard refresh |
 | Inverted `jam screen` + `.jamfilter` | Adapted (bioinformatics) | `Mash screen` (Ondov et al., 2019), `KMA` (Clausen et al., 2018), catalog-indexed `BLAST`/`minimap2` | Reverse catalog screening over the same Stage 2/3 engine with a shared `mmap` split-block Bloom filter, multi-pool 16-thread scaling, reusable scratch tables, and `--closest-margin` attribution |
 
@@ -512,6 +569,7 @@ We separate jam-rs's components into four categories:
 - **Broder, A. Z., Carmel, D., Herscovici, M., Soffer, A., & Zien, J. (2003).** Efficient query evaluation using a two-level retrieval process (`WAND`). *Proceedings of ACM CIKM 2003*, 426-434. [doi:10.1145/956863.956944](https://doi.org/10.1145/956863.956944)
 - **Zukowski, M., Héman, S., Nes, N., & Boncz, P. (2006).** Super-scalar RAM-CPU cache compression (`PForDelta`). *Proceedings of IEEE ICDE 2006*, 59. [doi:10.1109/ICDE.2006.150](https://doi.org/10.1109/ICDE.2006.150)
 - **Putze, F., Sanders, P., & Singler, J. (2009).** Cache-, hash-, and space-efficient Bloom filters. *ACM Journal of Experimental Algorithmics*, 14, Article 4. [doi:10.1145/1498698.1594230](https://doi.org/10.1145/1498698.1594230)
+- **Duda, J. (2013).** Asymmetric numeral systems: entropy coding combining speed of Huffman coding with compression rate of arithmetic coding. *arXiv:1311.2540*. [doi:10.48550/arXiv.1311.2540](https://doi.org/10.48550/arXiv.1311.2540)
 - **Ottaviano, G., & Venturini, R. (2014).** Partitioned Elias-Fano indexes. *Proceedings of ACM SIGIR 2014*, 273-282. [doi:10.1145/2600428.2609615](https://doi.org/10.1145/2600428.2609615)
 - **Pibiri, G. E., & Venturini, R. (2021).** Techniques for inverted index compression. *ACM Computing Surveys*, 53(6), 125. [doi:10.1145/3415148](https://doi.org/10.1145/3415148)
 - **Alanko, J. N., Vuohtoniemi, J., Mäklin, T., & Puglisi, S. J. (2023).** Themisto: a scalable colored k-mer index for sensitive pseudoalignment against hundreds of thousands of bacterial genomes. *Bioinformatics*, 39(Suppl 1), i260-i269. [doi:10.1093/bioinformatics/btad233](https://doi.org/10.1093/bioinformatics/btad233)
