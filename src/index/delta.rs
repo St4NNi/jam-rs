@@ -1857,44 +1857,6 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// Owns in-flight warming claims on one cluster; finishes unfinished flights on drop.
-pub(crate) struct WarmClaim {
-    cluster: Arc<ClusterSequence>,
-    blocks: Vec<Block>,
-}
-
-impl Drop for WarmClaim {
-    fn drop(&mut self) {
-        if self.blocks.is_empty() {
-            return;
-        }
-        let mut flights = lock(&self.cluster.flights);
-        for block in &self.blocks {
-            if let Some(flight) = flights.remove(block) {
-                let _ = flight.set(None);
-            }
-        }
-    }
-}
-
-/// Handle for waiting on a block already being warmed or read by another thread.
-pub(crate) struct WarmWait(Flight);
-
-impl WarmWait {
-    /// Blocks until the owning thread finishes decoding or drops its claim.
-    pub(crate) fn wait(&self) {
-        let _ = self.0.wait();
-    }
-
-    /// Waits for an in-flight tile decode and returns its packed 2-bit bytes if present.
-    pub(crate) fn wait_tile(&self) -> Option<Arc<[u8]>> {
-        match self.0.wait() {
-            Some(Decoded::Tile(tile)) => Some(Arc::clone(tile)),
-            _ => None,
-        }
-    }
-}
-
 /// The bases of a whole entry in the blocks of a packed sequence, each with its CRC-32.
 pub(crate) type WholeBlocks = Arc<[Arc<[u8]>]>;
 
@@ -4207,82 +4169,23 @@ impl ClusterSequence {
         pages.into_iter().map(|p| (p, s.page_at.get(p))).collect()
     }
 
-    /// Removes `block` from `self.flights` and publishes `decoded` to any waiting threads.
-    fn resolve_flight(&self, block: Block, decoded: Decoded) {
-        let flight = lock(&self.flights).remove(&block);
-        if let Some(flight) = flight {
-            let _ = flight.set(Some(decoded));
-        }
-    }
-
-    /// Claims uncached `SlotPage`s for single-flight warming up to `budget`.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn claim_pages(
-        self: &Arc<Self>,
-        requests: &[(usize, Range<u64>)],
-        used: &mut usize,
-        budget: usize,
-    ) -> (Vec<(usize, Range<u64>)>, WarmClaim, Vec<WarmWait>) {
-        let missing = self.missing_pages(requests);
-        let mut claim = WarmClaim {
-            cluster: Arc::clone(self),
-            blocks: Vec::new(),
-        };
-        let mut waits = Vec::new();
-        if missing.is_empty() {
-            return (missing, claim, waits);
-        }
-        let mut owned = Vec::with_capacity(missing.len());
-        let mut flights = lock(&self.flights);
-        for (page, range) in missing {
-            let block = Block::Page(page);
-            match flights.entry(block) {
-                Entry::Occupied(entry) => waits.push(WarmWait(entry.get().clone())),
-                Entry::Vacant(free) => {
-                    if self.cached_page(page).is_some() {
-                        continue;
-                    }
-                    let est = ((range.end - range.start) as usize)
-                        .saturating_mul(2)
-                        .max(4 << 10);
-                    if used.saturating_add(est) > budget {
-                        break;
-                    }
-                    *used += est;
-                    free.insert(Flight::default());
-                    claim.blocks.push(block);
-                    owned.push((page, range));
-                }
-            }
-        }
-        (owned, claim, waits)
-    }
-
-    /// Decodes a pre-fetched `SlotPage` into `DecodedCache` and resolves any flight for it.
+    /// Decodes a pre-fetched `SlotPage` into `DecodedCache`; ignores errors for demand reads.
     pub(crate) fn install_page(&self, page: usize, stored: &[u8]) {
-        if let Some(decoded) = self.cached_page(page) {
-            self.resolve_flight(Block::Page(page), Decoded::Page(decoded));
+        if self.cached_page(page).is_some() {
             return;
         }
         if let Ok(decoded) = self.decode_page(page, stored) {
-            self.decoded.insert(
-                (self.id, Block::Page(page)),
-                Decoded::Page(Arc::clone(&decoded)),
-            );
-            self.resolve_flight(Block::Page(page), Decoded::Page(decoded));
+            self.decoded
+                .insert((self.id, Block::Page(page)), Decoded::Page(decoded));
         }
     }
 
-    /// Reads and caches `SlotPage` `page` via one positional read and resolves any flight.
+    /// Reads and caches `SlotPage` `page` via one positional read; ignores errors for demand reads.
     pub(crate) fn warm_page(&self, page: usize) {
         let ClusterDir::Slots(s) = &self.dir else {
             return;
         };
-        if page >= s.page_at.len() {
-            return;
-        }
-        if let Some(decoded) = self.cached_page(page) {
-            self.resolve_flight(Block::Page(page), Decoded::Page(decoded));
+        if page >= s.page_at.len() || self.cached_page(page).is_some() {
             return;
         }
         let range = s.page_at.get(page);
@@ -4338,54 +4241,7 @@ impl ClusterSequence {
         items
     }
 
-    /// Claims uncached slices for single-flight warming up to `budget`.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn claim_slices(
-        self: &Arc<Self>,
-        requests: &[(usize, Range<u64>)],
-        used: &mut usize,
-        budget: usize,
-    ) -> (
-        Vec<(usize, usize, Option<usize>, Range<u64>)>,
-        WarmClaim,
-        Vec<WarmWait>,
-    ) {
-        let missing = self.missing_slices(requests);
-        let mut claim = WarmClaim {
-            cluster: Arc::clone(self),
-            blocks: Vec::new(),
-        };
-        let mut waits = Vec::new();
-        if missing.is_empty() {
-            return (missing, claim, waits);
-        }
-        let mut owned = Vec::with_capacity(missing.len());
-        let mut flights = lock(&self.flights);
-        for (tile, group, page_idx, range) in missing {
-            let block = Block::Slice(tile, group);
-            match flights.entry(block) {
-                Entry::Occupied(entry) => waits.push(WarmWait(entry.get().clone())),
-                Entry::Vacant(free) => {
-                    if self.cached_slice(block).is_some() {
-                        continue;
-                    }
-                    let est = ((range.end - range.start) as usize)
-                        .saturating_mul(2)
-                        .max(2 << 10);
-                    if used.saturating_add(est) > budget {
-                        break;
-                    }
-                    *used += est;
-                    free.insert(Flight::default());
-                    claim.blocks.push(block);
-                    owned.push((tile, group, page_idx, range));
-                }
-            }
-        }
-        (owned, claim, waits)
-    }
-
-    /// Decodes a pre-fetched slice block into `DecodedCache::meta` and resolves any flight.
+    /// Decodes a pre-fetched slice block into `DecodedCache::meta`; ignores errors for demand reads.
     pub(crate) fn install_slice(
         &self,
         tile: usize,
@@ -4394,8 +4250,7 @@ impl ClusterSequence {
         stored: &[u8],
     ) {
         let block = Block::Slice(tile, group);
-        if let Some(slice) = self.cached_slice(block) {
-            self.resolve_flight(block, Decoded::Slice(slice));
+        if self.cached_slice(block).is_some() {
             return;
         }
         let page = match page_idx {
@@ -4406,9 +4261,7 @@ impl ClusterSequence {
             None => None,
         };
         if let Ok(slice) = SliceIndex::decode(self, (tile, group), stored, page.as_deref()) {
-            self.decoded
-                .insert((self.id, block), Decoded::Slice(Arc::clone(&slice)));
-            self.resolve_flight(block, Decoded::Slice(slice));
+            self.decoded.insert((self.id, block), Decoded::Slice(slice));
         }
     }
 
@@ -4469,57 +4322,6 @@ impl ClusterSequence {
         tiles
     }
 
-    /// Claims uncached `Rep` and `Literal` tiles for single-flight warming up to `lit_cap`.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn claim_tiles(
-        self: &Arc<Self>,
-        requests: &[(usize, Range<u64>)],
-        lit_budget: &mut usize,
-        lit_cap: usize,
-    ) -> (
-        Vec<(bool, usize, Range<u64>)>,
-        WarmClaim,
-        Vec<(bool, usize, WarmWait)>,
-    ) {
-        let needed = self.needed_tiles(requests);
-        let mut claim = WarmClaim {
-            cluster: Arc::clone(self),
-            blocks: Vec::new(),
-        };
-        let mut waits = Vec::new();
-        if needed.is_empty() {
-            return (needed, claim, waits);
-        }
-        let mut owned = Vec::with_capacity(needed.len());
-        let mut flights = lock(&self.flights);
-        for (is_lit, tile, range) in needed {
-            let block = if is_lit {
-                Block::Literal(tile)
-            } else {
-                Block::Rep(tile)
-            };
-            match flights.entry(block) {
-                Entry::Occupied(entry) => waits.push((is_lit, tile, WarmWait(entry.get().clone()))),
-                Entry::Vacant(free) => {
-                    if self.decoded.contains(self.id, block) {
-                        continue;
-                    }
-                    if is_lit {
-                        let est = ((range.end - range.start) as usize).max(8 << 10);
-                        if lit_budget.saturating_add(est) > lit_cap {
-                            continue;
-                        }
-                        *lit_budget += est;
-                    }
-                    free.insert(Flight::default());
-                    claim.blocks.push(block);
-                    owned.push((is_lit, tile, range));
-                }
-            }
-        }
-        (owned, claim, waits)
-    }
-
     /// Decodes one pre-fetched `Rep` or `Literal` tile; caches `Rep` (and repeat `Literal`) tiles
     /// in `DecodedCache::tiles`, returning decoded `Literal` tiles for temporary entry holding.
     pub(crate) fn decode_tile_block(
@@ -4534,7 +4336,6 @@ impl ClusterSequence {
             Block::Rep(tile)
         };
         if let Some(Decoded::Tile(packed)) = self.decoded.get_block(self.id, block) {
-            self.resolve_flight(block, Decoded::Tile(Arc::clone(&packed)));
             return is_lit.then_some(packed);
         }
         let bases = if is_lit {
@@ -4552,7 +4353,6 @@ impl ClusterSequence {
             self.decoded
                 .insert((self.id, block), Decoded::Tile(Arc::clone(&arc)));
         }
-        self.resolve_flight(block, Decoded::Tile(Arc::clone(&arc)));
         is_lit.then_some(arc)
     }
 
