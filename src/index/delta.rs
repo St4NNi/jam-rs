@@ -1939,6 +1939,63 @@ pub(crate) struct ExactKey {
     pub copies: Vec<ExactSpan>,
 }
 
+/// Bases of a window that copy bases `bases` of reference tile `tile` but for substitutions.
+#[derive(Clone, Debug)]
+pub(crate) struct CopyRun {
+    /// The first base of the run within the window.
+    pub start: u64,
+    pub tile: usize,
+    pub bases: Range<u32>,
+    pub reverse: bool,
+    /// Where its substitutions lie among those of the window.
+    pub sites: Range<usize>,
+}
+
+/// The runs of a window that copy the reference, in order, and their substitutions: `position <<
+/// 2 | xor` with the place in the tile and what turns its 2-bit code, ascending in each run.
+#[derive(Debug, Default)]
+pub(crate) struct CopyRuns {
+    pub runs: Vec<CopyRun>,
+    pub sites: Vec<u32>,
+    /// The tiles looked at, kept for its room.
+    tiles: Vec<usize>,
+}
+
+impl CopyRuns {
+    /// The key of a window of `length` bases of `cluster`, if the runs copy one stretch of the
+    /// reference without a change.
+    pub(crate) fn exact_key(&self, cluster: &ClusterSequence, length: u64) -> Option<ExactKey> {
+        let place = |run: &CopyRun| {
+            let start = run.tile as u64 * cluster.tile;
+            start + u64::from(run.bases.start)..start + u64::from(run.bases.end)
+        };
+        let first = self.runs.first().filter(|_| self.sites.is_empty())?;
+        let (reverse, mut span, mut end) = (first.reverse, place(first), 0);
+        for (index, run) in self.runs.iter().enumerate() {
+            let next = place(run);
+            if run.start != end || run.reverse != reverse {
+                return None;
+            }
+            end += next.end - next.start;
+            match (index, reverse) {
+                (0, _) => {}
+                (_, false) if next.start == span.end => span.end = next.end,
+                (_, true) if next.end == span.start => span.start = next.start,
+                _ => return None,
+            }
+        }
+        let copy = ExactSpan {
+            reverse,
+            start: span.start,
+            end: span.end,
+        };
+        (end == length).then(|| ExactKey {
+            cluster: cluster.id,
+            copies: vec![copy],
+        })
+    }
+}
+
 impl ClusterSequence {
     /// Allocates a fresh process-unique decoded-cache key for a cluster or slot pack.
     pub(crate) fn next_id() -> u64 {
@@ -3455,6 +3512,74 @@ impl ClusterSequence {
         let copied = (links.into_iter())
             .all(|(_, slice, at, t)| chain.push(slice, at, t as u64 * self.tile, &range));
         Ok(chain.span_of(&range).filter(|_| copied))
+    }
+
+    /// Replaces `found` with what bases `range` of member `slot` copy, reading slices and never
+    /// bases. `None` for the representative and when the cluster is not local.
+    pub(crate) fn copy_runs(
+        &self,
+        (slot, held): (usize, Option<&DirPage>),
+        range: &Range<u64>,
+        found: &mut CopyRuns,
+    ) -> Option<()> {
+        found.runs.clear();
+        found.sites.clear();
+        found.tiles.clear();
+        if !self.local || slot == 0 || slot >= self.entry_count || range.is_empty() {
+            return None;
+        }
+        let page = self.page_near(slot, true, held).ok()??;
+        if range.end > page.member_len(slot).ok()? {
+            return None;
+        }
+        let local = page.local(slot).ok()?;
+        for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
+            let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
+            if literal_holds_in(&page.literals, local, &part) {
+                continue;
+            }
+            for tile in page.index.list(local, k).iter().map(|tile| tile as usize) {
+                if !found.tiles.contains(&tile) {
+                    found.tiles.push(tile);
+                }
+            }
+        }
+        for &tile in &found.tiles {
+            let block = Block::Slice(tile, (slot - 1) / self.group);
+            let slice = match self.cached_slice(block) {
+                Some(slice) => slice,
+                None => self.decode_slice(block, Some(&page)).ok()?,
+            };
+            for (at, _) in slice.pieces_of(slot, range) {
+                let reverse = slice.reversed(at);
+                slice.copied_runs(at, range, &mut found.sites, |start, bases, sites| {
+                    found.runs.push(CopyRun {
+                        start: start - range.start,
+                        tile,
+                        bases,
+                        reverse,
+                        sites,
+                    });
+                });
+            }
+        }
+        if found.tiles.len() > 1 {
+            found.runs.sort_unstable_by_key(|run| run.start);
+        }
+        Some(())
+    }
+
+    /// Lends the packed bases of reference tile `t`, mapped or decoded.
+    pub(crate) fn with_rep<T>(&self, t: usize, visit: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let (mut visit, mut seen) = (Some(visit), None);
+        let lent = self.with_raw_rep(t, |tile| seen = visit.take().map(|visit| visit(tile)));
+        match lent.ok()? {
+            true => seen,
+            false => visit
+                .take()
+                .zip(self.rep_tile_decoded(t).ok())
+                .map(|(v, tile)| v(&tile)),
+        }
     }
 
     /// Lends the clean bases `range` of a slot or entry to `visit` as 2-bit codes when they copy

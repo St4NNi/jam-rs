@@ -638,6 +638,46 @@ impl SliceIndex {
             .then_some(range)
     }
 
+    /// Calls `visit` with each run of bases of piece `index` in `range` (entry coordinates) that
+    /// copies tile bases without an indel: its first base, its tile bases, and where the sites
+    /// that it takes, ascending, lie among those added to `sites`.
+    pub(super) fn copied_runs(
+        &self,
+        index: usize,
+        range: &Range<u64>,
+        sites: &mut Vec<u32>,
+        mut visit: impl FnMut(u64, Range<u32>, Range<usize>),
+    ) {
+        let piece = &self.pieces[index];
+        let (window, copies) = self.window_of(index, range);
+        if !copies {
+            return;
+        }
+        let window = window.start - piece.start..window.end - piece.start;
+        let (mut member, mut oriented) = (0u64, 0u64);
+        let changes = self.indels_of(index).iter();
+        let changes = changes.map(|indel| (indel.at, indel.deleted, indel.inserted));
+        for (at, deleted, inserted) in changes.chain([(piece.rep_length, 0, 0)]) {
+            let end = member + u64::from(at) - oriented;
+            let (from, to) = (member.max(window.start), end.min(window.end));
+            if from < to {
+                let first = oriented + (from - member);
+                let tile = tile_range(piece, first, first + (to - from));
+                let taken = sites.len();
+                self.each_site(index, tile.clone(), |site| {
+                    sites.push(site);
+                    true
+                });
+                visit(piece.start + from, tile, taken..sites.len());
+            }
+            member = end + u64::from(inserted);
+            oriented = u64::from(at + deleted);
+            if member >= window.end {
+                return;
+            }
+        }
+    }
+
     /// Appends the bases of `window` of piece `index` (entry coordinates, within the piece) as
     /// ASCII, from the packed codes of its tile. A piece that copies no tile bases reads none.
     pub(super) fn append(&self, tile: &[u8], index: usize, window: &Range<u64>, out: &mut Vec<u8>) {

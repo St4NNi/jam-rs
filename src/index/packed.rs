@@ -6,7 +6,9 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::{ClusterSequence, DecodedCache, DirPage, ExactKey, LitTiles, TileBytes};
+use super::delta::{
+    ClusterSequence, CopyRuns, DecodedCache, DirPage, ExactKey, LitTiles, TileBytes,
+};
 use super::placement::Placement;
 #[cfg(test)]
 use super::scratch::SKIP_MMAP;
@@ -3108,6 +3110,24 @@ impl PackedSequence {
             .collect::<Option<Vec<_>>>()?;
         let cluster = member.cluster.id();
         Some(ExactKey { cluster, copies })
+    }
+
+    /// Replaces `found` with what window `range` of a contig of a local cluster member copies of
+    /// the reference, and gives the cluster. `None` for any other entry, the representative and a
+    /// window with an ambiguity run.
+    pub(crate) fn copy_runs(
+        &self,
+        contig: usize,
+        range: &Range<u64>,
+        found: &mut CopyRuns,
+    ) -> Option<&ClusterSequence> {
+        let member = self.cluster.as_ref()?;
+        let bounds = self.contig_range(contig).ok()?;
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        if absolute.end > bounds.end || self.table.runs_in(absolute.clone()).next().is_some() {
+            return None;
+        }
+        (member.cluster.copy_runs(member.place(), &absolute, found)).map(|()| &*member.cluster)
     }
 
     /// Whether the bases of `contig` lie in a cluster or a slot pack, which lend only copies.
