@@ -111,8 +111,8 @@ fn shift(reads: &PackReads, range: Range<u64>) -> Range<u64> {
 }
 
 /// Gives the bytes of each job to `visit` on all threads. The kernel is advised of all ranges of a
-/// mapped file at once. Any other source is read in joined ranges, a batch at a time: on a network
-/// file system advice is dropped under memory pressure, and each block would wait on its own.
+/// mapped file at once. Any other source is read in joined ranges, a batch at a time, as advice
+/// alone may be dropped on a network file system, and each block would then wait on its own.
 fn read_wave<T: Sync>(
     source: &dyn ReadAt,
     mut jobs: Vec<Job<T>>,
@@ -148,6 +148,13 @@ fn read_coalesced<T: Sync>(
     while let Some(batch) = Batch::of(left, limits) {
         left = &left[batch.jobs.len()..];
         batches.push(batch);
+    }
+    // Advice of the same ranges lets the kernel fetch more at once than there are readers. Where
+    // it drops some under memory pressure, the batches still bring them in joined reads.
+    if source.kernel_advice() {
+        for (read, ..) in batches.iter().flat_map(|batch| &batch.reads) {
+            source.will_need(read.start, read.end - read.start);
+        }
     }
     (batches.into_par_iter()).for_each(|batch| batch.read(source).visit(&visit));
 }
