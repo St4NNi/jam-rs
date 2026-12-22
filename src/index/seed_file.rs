@@ -4492,9 +4492,15 @@ struct VarReader<'a> {
 }
 
 impl VarReader<'_> {
+    /// The next varint; most are a single byte.
     #[inline]
     fn next(&mut self) -> Option<u64> {
-        let (value, used) = u64::decode_var(self.bytes.get(self.at..)?)?;
+        let byte = *self.bytes.get(self.at)?;
+        if byte < 0x80 {
+            self.at += 1;
+            return Some(u64::from(byte));
+        }
+        let (value, used) = u64::decode_var(&self.bytes[self.at..])?;
         self.at += used;
         Some(value)
     }
