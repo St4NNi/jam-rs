@@ -126,6 +126,9 @@ pub(crate) const STASH_CAP: usize = 64 << 20;
 const REFERENCE_CAP: u64 = 1 << 30;
 /// Bases of the largest entry that a cluster takes, so its representative fits any reference.
 pub(crate) const MAX_ENTRY: u64 = REFERENCE_CAP;
+/// Whether each fresh cluster is read back and compared with its input. That decodes every base
+/// once more, so only tests and debug builds do it.
+const READ_BACK: bool = cfg!(any(test, debug_assertions));
 /// Decoded bytes kept while a fresh cluster is read back to verify it.
 const VERIFY_BYTES: usize = 64 << 20;
 /// Codes hashed at a time, so digests of the same bases match however they were read.
@@ -393,7 +396,7 @@ impl std::ops::AddAssign for ClusterStats {
 
 /// Encodes a cluster: the representative `rep` (entry 0) opens the shared reference, and each of
 /// `members` (entry 1 on) is stored as edit pieces against it. Member stretches that map nowhere
-/// join the reference for later members. The finished file is read back and compared with them.
+/// join the reference for later members.
 pub(crate) fn encode_cluster<M: Members + ?Sized>(
     rep: EntryContigs<'_>,
     members: &M,
@@ -494,7 +497,7 @@ pub(crate) fn encode_slots_guarded<S: Slots + ?Sized>(
 
 /// Encodes the entries of either form into one file: the header, the directory block and its
 /// pages, the reference tiles each followed by its slices, the literal tiles, then the names.
-/// Reads the file back before it gives it, and fails when an entry differs.
+/// With `READ_BACK` it reads the file back before it gives it, and fails when an entry differs.
 #[allow(clippy::too_many_arguments)]
 fn encode<M: Members + ?Sized>(
     rep: RepInput<'_>,
@@ -528,7 +531,10 @@ fn encode<M: Members + ?Sized>(
         }
     };
     rep_shape.set_order(members.rep_order());
-    let mut checks = vec![Check::new(digest_codes(&reference.forward), &rep_shape)];
+    let mut checks = Vec::new();
+    if READ_BACK {
+        checks.push(Check::new(digest_codes(&reference.forward), &rep_shape));
+    }
     let rep_bases = reference.length();
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
@@ -820,7 +826,9 @@ fn encode<M: Members + ?Sized>(
     };
     for (at, draft) in drafts.iter_mut().enumerate() {
         draft.shape.set_order(members.member_order(origin(at)));
-        checks.push(Check::new(draft.digest, &draft.shape));
+        if READ_BACK {
+            checks.push(Check::new(draft.digest, &draft.shape));
+        }
     }
     let blocks = StoredBlocks {
         form,
@@ -834,8 +842,10 @@ fn encode<M: Members + ?Sized>(
         literals: &lit_blocks,
         models: &models,
     };
-    let encoded = blocks.finish(rep_shape, drafts, stats)?;
-    let encoded = verify_encoded(encoded, &checks)?;
+    let mut encoded = blocks.finish(rep_shape, drafts, stats)?;
+    if READ_BACK {
+        encoded = verify_encoded(encoded, &checks)?;
+    }
     let slots = match form {
         Form::Slots => kept_slots.unwrap_or_else(|| (0..count).collect()),
         Form::Contigs => Vec::new(),
@@ -861,8 +871,12 @@ fn with_member_codes<M: Members + ?Sized, T>(
     })
 }
 
-/// A digest of base codes, equal for the same codes whether whole or read in parts.
+/// A digest of base codes, equal for the same codes whether whole or read in parts; zero without
+/// `READ_BACK`.
 fn digest_codes(codes: &[u8]) -> u64 {
+    if !READ_BACK {
+        return 0;
+    }
     let mut digest = foldhash::quality::FixedState::default().build_hasher();
     for step in codes.chunks(DIGEST_STEP) {
         digest.write(step);
