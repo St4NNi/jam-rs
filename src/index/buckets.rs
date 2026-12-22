@@ -1785,9 +1785,7 @@ pub(crate) fn encode_posting(
     out: &mut Vec<u8>,
 ) {
     put(out, lengths.len() as u64);
-    for &length in lengths {
-        put(out, u64::from(length));
-    }
+    put_all(out, lengths);
     scratch.clear();
     let (mut at, mut before) = (0usize, None);
     for &length in lengths {
@@ -1795,8 +1793,14 @@ pub(crate) fn encode_posting(
         push_deltas(list, before, scratch);
         (before, at) = (Some(list), at + length as usize);
     }
-    for &value in scratch.iter() {
-        put(out, u64::from(value));
+    put_all(out, scratch);
+}
+
+/// Appends `values` as varints, at once when each takes one byte, as most do in related entries.
+fn put_all(out: &mut Vec<u8>, values: &[u32]) {
+    match values.iter().fold(0, |all, &value| all | value) < 0x80 {
+        true => out.extend(values.iter().map(|&value| value as u8)),
+        false => values.iter().for_each(|&value| put(out, u64::from(value))),
     }
 }
 
