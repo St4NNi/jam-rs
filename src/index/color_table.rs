@@ -349,7 +349,7 @@ impl SetMemo {
         {
             *kept = Vec::with_capacity(members.len());
         } else if kept.capacity() < members.len() {
-            kept.reserve_exact(members.len() - kept.capacity());
+            kept.reserve_exact(members.len());
         }
         kept.extend_from_slice(members);
         self.held += kept.capacity();
@@ -877,6 +877,15 @@ mod tests {
             assert_eq!(cap(&memo), memo.held);
             assert!(memo.held <= MEMO_MEMBERS);
         }
+
+        let mut grow = SetMemo::default();
+        let base: Vec<u32> = (0..140_000).collect();
+        let next: Vec<u32> = (0..140_001).collect();
+        let (slot, _) = grow.slot(&base);
+        grow.keep(slot, &base, 1);
+        grow.keep(slot, &next, 2);
+        assert_eq!(cap(&grow), grow.held);
+        assert!(grow.held <= MEMO_MEMBERS);
     }
 
     #[test]
