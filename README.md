@@ -233,7 +233,7 @@ Plans metadata-free similarity-grouped shards balanced by predicted index bytes 
 jam index reshard -o DIR_OR_S3 (--shards N | --max-seed-locations N) [OPTIONS] INDEX...
 ```
 
-Merges and splits `.jam` files, earlier reshard directories, or `s3://` prefixes into balanced shards (`shard-0000.jam`, ...) preserving input entry order, with zero temporary files. Pass the shard `.jam` files (not the directory) to `jam search`.
+Merges and splits `.jam` files, earlier reshard directories, or `s3://` prefixes into balanced shards (`shard-0000.jam`, ...) preserving input entry order, in a streaming two-pass merge without external sort files. Local output is staged beside the target and renamed once complete. Pass the shard `.jam` files (not the directory) to `jam search`.
 
 - `-o, --output TARGET`: new local directory or `s3://bucket/prefix` for streaming multipart upload (set `JAM_S3_UPLOAD_CONCURRENCY` in `1..=64`, default `4`, to tune parallel 64 MiB upload parts).
 - `--shards N`: exact number of output shards (mutually exclusive with `--max-seed-locations`).
@@ -241,7 +241,7 @@ Merges and splits `.jam` files, earlier reshard directories, or `s3://` prefixes
 - `--copy-sequences`: write new `.jamseq` files per shard instead of referencing original sequence files (local output only).
 - `--sequence-base S3_PREFIX`: target S3 prefix used to compute relative sequence paths for `s3://` inputs when `--copy-sequences` is unset.
 - `-t, --threads N`: worker threads (default: all cores).
-- `--temp-dir DIR`: temporary directory (unused by streaming reshard; retained for shared index CLI options).
+- `--temp-dir DIR`: directory for the unlinked spill file of a merge from local inputs into local output, used once its compressed locator data fill their RAM allowance (default: the directory of the output).
 
 ### jam index warm
 
