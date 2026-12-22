@@ -632,9 +632,17 @@ const W_SHUF256: [[u8; 32]; 256] = {
 
 /// Accumulates order-k transitions from `bases` 2-bit packed bases into `counts`.
 fn count_packed(packed: &[u8], bases: usize, mask: usize, counts: &mut [[u32; 4]]) {
-    let mut ctx = 0usize;
     let full = bases / 4;
-    for &byte in &packed[..full] {
+    let (words, rest) = packed[..full].as_chunks::<4>();
+    let flat = counts.as_flattened_mut();
+    let (seen, rest) = match flat.len() {
+        0x100 => (count_words::<0x100>(words, flat), rest),
+        0x400 => (count_words::<0x400>(words, flat), rest),
+        0x1000 => (count_words::<0x1000>(words, flat), rest),
+        _ => (0, &packed[..full]),
+    };
+    let mut ctx = seen as usize & mask;
+    for &byte in rest {
         for shift in [0u8, 2, 4, 6] {
             let sym = usize::from((byte >> shift) & 3);
             counts[ctx][sym] += 1;
@@ -651,12 +659,33 @@ fn count_packed(packed: &[u8], bases: usize, mask: usize, counts: &mut [[u32; 4]
     }
 }
 
+/// Counts each base of `words` after those before it as one window of `N` in `counts`, which holds
+/// a context and its base; the known size spares each count a check. Gives the last bases seen.
+fn count_words<const N: usize>(words: &[[u8; 4]], counts: &mut [u32]) -> u64 {
+    let mut seen = 0u64;
+    let Ok(counts) = <&mut [u32; N]>::try_from(counts) else {
+        return seen;
+    };
+    for word in words {
+        // The bases in reading order, the last one lowest.
+        let bits = u32::from_le_bytes(*word).reverse_bits();
+        let turned = (bits >> 1 & 0x5555_5555) | (bits & 0x5555_5555) << 1;
+        seen = seen << 32 | u64::from(turned);
+        for at in 0..16 {
+            counts[(seen >> (2 * at)) as usize & (N - 1)] += 1;
+        }
+    }
+    seen
+}
+
 /// GC content of 1-byte DNA `codes` (`0..4`) in permille (`0..=1000`).
 fn tile_gc(codes: &[u8]) -> u16 {
     if codes.is_empty() {
         return 500;
     }
-    let gc: usize = codes.iter().map(|&c| usize::from((c ^ (c >> 1)) & 1)).sum();
+    // Sums of bytes, each over few enough codes to fit one, take many codes per vector.
+    let strong = |codes: &[u8]| codes.iter().map(|&c| (c ^ (c >> 1)) & 1).sum::<u8>();
+    let gc: usize = codes.chunks(255).map(|c| usize::from(strong(c))).sum();
     ((gc * 1_000) / codes.len()) as u16
 }
 

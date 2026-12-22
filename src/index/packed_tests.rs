@@ -800,6 +800,30 @@ fn frame_one_block() {
     assert_eq!(*spy.reads.lock().unwrap(), [(frame, 4_096)]);
 }
 
+/// Contexts counted sixteen bases at a time equal those counted base by base, for every length
+/// past a word, and so does the share of G and C.
+#[test]
+fn counts_match_bases() {
+    let mut random = rng(0xc0c7);
+    for order in 3..=5 {
+        let mask = (1usize << (2 * order)) - 1;
+        for length in (0..70).chain([255, 256, 1_021, 8_192]) {
+            let codes: Vec<u8> = (0..length).map(|_| random.random_range(0..4)).collect();
+            let mut counts = vec![[0u32; 4]; mask + 1];
+            count_packed(&pack_codes(&codes), length, mask, &mut counts);
+            let (mut expected, mut context) = (vec![[0u32; 4]; mask + 1], 0usize);
+            for &code in &codes {
+                expected[context][usize::from(code)] += 1;
+                context = (context << 2 | usize::from(code)) & mask;
+            }
+            assert!(counts == expected, "{length} bases of order {order}");
+            let strong = codes.iter().filter(|&&code| code == 1 || code == 2).count();
+            let share = (strong * 1_000).checked_div(length).unwrap_or(500);
+            assert_eq!(usize::from(tile_gc(&codes)), share);
+        }
+    }
+}
+
 /// Packed random bases stay raw at five bytes over their size, repeats compress, and a stored
 /// block rejects damage, a wrong tag and a decoded size above its limit.
 #[test]
