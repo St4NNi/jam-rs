@@ -94,6 +94,8 @@ const RESCUE_WORK: u64 = 16;
 /// member costs repeat rescue: it prefers fewer tiles per read.
 const PIECE_BYTES: u64 = 16;
 const FANOUT_BYTES: u64 = 32;
+/// The zstd level of the slices of whole entries at most.
+const SLICE_LEVEL: i32 = 6;
 /// Most contiguous reference tiles lent at once in a zero-copy borrowed view.
 const LEND_TILES: usize = 4;
 /// Shared packed codes of a decoded tile or block. They lie behind a pointer of their own, so a
@@ -1244,7 +1246,7 @@ fn slice_drafts(
                 view,
                 &starts,
                 bounds,
-                (options.slice_cap, form.level()),
+                (options.slice_cap, form.slice_level()),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -5212,12 +5214,17 @@ enum Form {
 }
 
 impl Form {
-    /// The zstd level of the directory, slices and names.
+    /// The zstd level of the directory and names.
     fn level(self) -> i32 {
         match self {
             Self::Contigs => ENTRY_LEVEL,
             Self::Slots => SLOT_LEVEL,
         }
+    }
+
+    /// The zstd level of slices, whose patterns lie apart so that higher levels gain next to nothing.
+    fn slice_level(self) -> i32 {
+        self.level().min(SLICE_LEVEL)
     }
 
     /// The stored description of one entry and its contig table.

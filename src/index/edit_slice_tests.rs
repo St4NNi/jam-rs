@@ -238,7 +238,8 @@ fn windows_match_scripts() {
     }
 }
 
-/// A script gives back its edits in order, with insertions of every length up to five words.
+/// A script gives back its edits in order, with insertions of every length up to five words, and
+/// a turned square of bits swaps rows and columns.
 #[test]
 fn packed_words_exact() {
     let mut random = rng(0x51d0);
@@ -264,6 +265,14 @@ fn packed_words_exact() {
     expected.iter().for_each(|&edit| script.push(edit));
     script.shrink();
     assert!(script.edits().eq(expected));
+    let words: [u64; 64] = std::array::from_fn(|_| random.random());
+    let mut turned = words;
+    turn_bits(&mut turned);
+    for (row, word) in words.iter().enumerate() {
+        for (column, turned) in turned.iter().enumerate() {
+            assert_eq!(word >> column & 1, turned >> row & 1, "{row} {column}");
+        }
+    }
 }
 
 /// A site that many members take is stored once, so clones of one strain cost far less than

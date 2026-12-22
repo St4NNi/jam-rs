@@ -151,7 +151,8 @@ struct Indel {
 }
 
 /// Encodes `pieces` of one tile of `tile_bases` bases as columns: tags, members, starts, tile
-/// places, indels, the ascending sites, the pieces that take each site, and inserted bases.
+/// places, indels, the ascending sites, the patterns of pieces that take sites, the pattern of
+/// each site, and inserted bases.
 pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8> {
     let mut order: Vec<&SlicePiece<'_>> = pieces.iter().collect();
     order.sort_unstable_by_key(|piece| (piece.member, piece.start));
@@ -221,9 +222,14 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
         tags.push(tag);
     }
     taken.sort_unstable();
-    let (mut sites, mut marks) = (Vec::new(), Vec::new());
-    let mut cover = Cover::new(order.iter().map(|p| (p.rep_start, p.rep_length)));
-    let (mut count, mut before) = (0usize, 0u32);
+    let mut sites = Vec::new();
+    let firsts = tags.iter().map(|tag| tag & SAME == 0);
+    let spans = (order.iter()).map(|piece| (piece.rep_start, piece.rep_length));
+    let (lanes, lane_count) = assign_lanes(firsts.zip(spans.clone()));
+    let mut cover = Cover::new(spans.zip(&lanes), lane_count);
+    let mut patterns = Patterns::new(lane_count.div_ceil(64));
+    let mut row = vec![0u64; lane_count.div_ceil(64)];
+    let (mut uses, mut before) = (Vec::new(), 0u32);
     for takers in taken.chunk_by(|a, b| a >> 32 == b >> 32) {
         let site = (takers[0] >> 32) as u32;
         let position = site >> 2;
@@ -231,16 +237,16 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
             &mut sites,
             u64::from(position - before) << 2 | u64::from(site & 3),
         );
-        (before, count) = (position, count + 1);
-        let covering = cover.at(position);
-        let mark = marks.len();
-        marks.resize(mark + covering.len().div_ceil(8), 0u8);
+        before = position;
+        row.fill(0);
         for &taker in takers {
-            if let Ok(bit) = covering.binary_search(&(taker as u32)) {
-                marks[mark + bit / 8] |= 1 << (bit % 8);
-            }
+            let lane = lanes[taker as u32 as usize] as usize;
+            row[lane / 64] |= 1 << (lane % 64);
         }
+        uses.push(patterns.take(&row, cover.at(position)));
     }
+    let count = uses.len();
+    let marks = patterns.encode(&uses, lane_count.div_ceil(8));
     let mut out = Vec::with_capacity(8 + tags.len() + sites.len() + marks.len() + inserted.len());
     put(&mut out, order.len() as u64);
     put(&mut out, count as u64);
@@ -311,72 +317,144 @@ fn split_script(
     indels
 }
 
-/// The pieces that cover a tile position, ascending, as the position moves up over the tile.
+/// The lane of each piece of a slice, its bit in the patterns of sites, and how many there are, from
+/// whether each piece is the first of its member, its first tile base and its tile bases. Pieces of
+/// a lane share no tile base: each member has one of its own, and more where its pieces overlap.
+fn assign_lanes(pieces: impl Iterator<Item = (bool, (u32, u32))>) -> (Vec<u32>, usize) {
+    let [mut lanes, mut ends] = [const { Vec::new() }; 2];
+    let (mut starts, mut members) = (Vec::new(), 0u32);
+    for (index, (first, (start, length))) in pieces.enumerate() {
+        members += u32::from(first);
+        lanes.push(members - 1);
+        ends.push(start + length);
+        if length > 0 {
+            starts.push(u64::from(start) << 32 | index as u64);
+        }
+    }
+    starts.sort_unstable();
+    let own = members as usize;
+    let mut taken = vec![0u32; own];
+    for entry in starts {
+        let (start, index) = ((entry >> 32) as u32, entry as u32 as usize);
+        let mut lane = lanes[index] as usize;
+        if taken[lane] > start {
+            let free = taken[own..].iter().position(|&end| end <= start);
+            lane = own + free.unwrap_or(taken.len() - own);
+            taken.resize(taken.len().max(lane + 1), 0);
+        }
+        (taken[lane], lanes[index]) = (ends[index], lane as u32);
+    }
+    (lanes, taken.len())
+}
+
+/// The lanes with a piece at a tile position that moves up.
 struct Cover {
-    /// The first tile base of each piece that copies any above the piece, ascending.
-    starts: Vec<u64>,
+    /// Where the pieces of lanes start and end: `position << 32 | lane`, ascending.
+    turns: Vec<u64>,
     next: usize,
-    active: Vec<u32>,
-    /// The first past-the-last base among the active pieces, and the position up to which none
-    /// of them ends and no other one starts.
-    least_end: u32,
-    same_until: u32,
-    ends: Vec<u32>,
+    active: Vec<u64>,
 }
 
 impl Cover {
-    fn new(pieces: impl Iterator<Item = (u32, u32)>) -> Self {
-        let mut ends = Vec::new();
-        let mut starts: Vec<u64> = Vec::new();
-        for (index, (start, length)) in pieces.enumerate() {
-            ends.push(start + length);
-            if length > 0 {
-                starts.push(u64::from(start) << 32 | index as u64);
-            }
+    fn new<'a>(pieces: impl Iterator<Item = ((u32, u32), &'a u32)>, lanes: usize) -> Self {
+        let mut turns = Vec::new();
+        for ((start, length), &lane) in pieces.filter(|((_, length), _)| *length > 0) {
+            turns.extend([start, start + length].map(|at| u64::from(at) << 32 | u64::from(lane)));
         }
-        starts.sort_unstable();
+        turns.sort_unstable();
         Self {
-            starts,
+            turns,
             next: 0,
-            active: Vec::new(),
-            least_end: u32::MAX,
-            same_until: 0,
-            ends,
+            active: vec![0; lanes.div_ceil(64)],
         }
     }
 
-    /// The pieces that cover `position`, which must not descend between calls.
-    #[inline]
-    fn at(&mut self, position: u32) -> &[u32] {
-        if position >= self.same_until {
-            self.advance(position);
+    /// The lanes at `position`, which must not descend between calls.
+    fn at(&mut self, position: u32) -> &[u64] {
+        while let Some(&turn) = self.turns.get(self.next)
+            && turn >> 32 <= u64::from(position)
+        {
+            // A lane that one piece leaves and another takes at once turns twice.
+            self.active[turn as u32 as usize / 64] ^= 1 << (turn % 64);
+            self.next += 1;
         }
         &self.active
     }
+}
 
-    fn advance(&mut self, position: u32) {
-        if self.least_end <= position {
-            let ends = &self.ends;
-            self.active.retain(|&piece| ends[piece as usize] > position);
-            self.least_end =
-                (self.active.iter().map(|&piece| ends[piece as usize]).min()).unwrap_or(u32::MAX);
+/// The patterns of lanes that take the sites of a slice. Strains of one branch take many sites
+/// alike, and a lane without a piece at a site is free there, so a pattern goes on past the ends
+/// of pieces and its lanes fill as pieces come up.
+struct Patterns {
+    /// Words of a pattern.
+    width: usize,
+    /// The lanes that take the sites of each pattern, and those with a piece at any of them.
+    taken: Vec<u64>,
+    known: Vec<u64>,
+    /// The patterns, the last used first.
+    recent: Vec<u32>,
+}
+
+impl Patterns {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            taken: Vec::new(),
+            known: Vec::new(),
+            recent: Vec::new(),
         }
-        let start_of = |entry: u64| (entry >> 32) as u32;
-        while let Some(&entry) = self.starts.get(self.next) {
-            if start_of(entry) > position {
-                break;
-            }
-            let (piece, end) = (entry as u32, self.ends[entry as u32 as usize]);
-            self.next += 1;
-            if end > position {
-                if let Err(at) = self.active.binary_search(&piece) {
-                    self.active.insert(at, piece);
-                }
-                self.least_end = self.least_end.min(end);
-            }
+    }
+
+    /// The pattern of a site that lanes `row` of those `active` take: the last one used that no
+    /// lane speaks against, or a new one.
+    fn take(&mut self, row: &[u64], active: &[u64]) -> u32 {
+        let width = self.width;
+        let fits = |&pattern: &u32| {
+            let from = pattern as usize * width;
+            let known = self.known[from..].iter().zip(active);
+            let taken = self.taken[from..].iter().zip(row);
+            (known.zip(taken))
+                .all(|((known, active), (taken, row))| (taken ^ row) & known & active == 0)
+        };
+        let place = self.recent.iter().position(fits);
+        let Some(place) = place else {
+            let pattern = self.recent.len() as u32;
+            self.taken.extend_from_slice(row);
+            self.known.extend_from_slice(active);
+            self.recent.insert(0, pattern);
+            return pattern;
+        };
+        self.recent[..=place].rotate_right(1);
+        let pattern = self.recent[0];
+        for (word, (row, active)) in row.iter().zip(active).enumerate() {
+            let at = pattern as usize * width + word;
+            self.taken[at] |= row;
+            self.known[at] |= active;
         }
-        let start = (self.starts.get(self.next)).map_or(u32::MAX, |&entry| start_of(entry));
-        self.same_until = self.least_end.min(start);
+        pattern
+    }
+
+    /// The patterns in `bytes` bytes each, those that most sites of `uses` have first, and the
+    /// place among them of that of each site.
+    fn encode(&self, uses: &[u32], bytes: usize) -> Vec<u8> {
+        let mut ranks: Vec<(usize, u32)> = (0..self.recent.len() as u32).map(|p| (0, p)).collect();
+        for &pattern in uses {
+            ranks[pattern as usize].0 += 1;
+        }
+        ranks.sort_unstable_by_key(|&(count, pattern)| (std::cmp::Reverse(count), pattern));
+        let mut out = Vec::with_capacity(ranks.len() * bytes + 2 * uses.len());
+        put(&mut out, ranks.len() as u64);
+        let mut places = vec![0u32; ranks.len()];
+        for (place, &(_, pattern)) in ranks.iter().enumerate() {
+            let words = &self.taken[pattern as usize * self.width..][..self.width];
+            let row = words.iter().flat_map(|word| word.to_le_bytes());
+            out.extend(row.take(bytes));
+            places[pattern as usize] = place as u32;
+        }
+        for &pattern in uses {
+            put(&mut out, u64::from(places[pattern as usize]));
+        }
+        out
     }
 }
 
@@ -390,10 +468,9 @@ pub(super) struct Placed {
     pub rep_length: u32,
     /// Where the indels of the piece end among those of the slice.
     indels_end: u32,
-    /// Where the site words of the piece end among those of the slice, and the first site word
-    /// that they stand for. A piece without substitutions has none.
-    words_end: u32,
-    first_word: u32,
+    /// The lane of the piece, and whether it takes no site.
+    lane: u32,
+    exact: bool,
     pub reverse: bool,
 }
 
@@ -403,14 +480,14 @@ impl Placed {
     }
 }
 
-/// A decoded slice: its checked pieces by member and start, and their edits. The stored marks are
-/// turned by piece, so a window tests 64 sites at once and an exact piece tests none.
+/// A decoded slice: its checked pieces by member and start, and their edits. The stored patterns
+/// are turned by lane, so a window tests 64 sites at once and an exact piece tests none.
 #[derive(Debug)]
 pub(super) struct SliceIndex {
     pieces: Vec<Placed>,
     /// Tile position and xor of each site, ascending: `position << 2 | xor`.
     sites: Vec<u32>,
-    /// Per piece the words from its first to its last taken site, a bit for each site.
+    /// Per lane a bit for each site, which the piece of the lane there takes when it is set.
     words: Vec<u64>,
     indels: Vec<Indel>,
     inserted: Vec<u8>,
@@ -453,8 +530,8 @@ impl SliceIndex {
                 rep_start: 0,
                 rep_length: 0,
                 indels_end: 0,
-                words_end: 0,
-                first_word: 0,
+                lane: 0,
+                exact: true,
                 reverse: tag & REVERSE != 0,
             });
         }
@@ -572,7 +649,7 @@ impl SliceIndex {
             }
             sites.push(site);
         }
-        let words = read_marks(&mut values, &sites, &mut pieces)?;
+        let words = read_marks(&mut values, &sites, tags, &mut pieces)?;
         if values.0.len() != from as usize {
             return Err(wrong());
         }
@@ -643,19 +720,16 @@ impl SliceIndex {
         range: Range<u32>,
         mut visit: impl FnMut(u32) -> bool,
     ) -> bool {
-        let from = index
-            .checked_sub(1)
-            .map_or(0, |before| self.pieces[before].words_end) as usize;
         let piece = &self.pieces[index];
-        let words = &self.words[from..piece.words_end as usize];
-        if words.is_empty() {
+        if piece.exact {
             return true;
         }
+        let stride = self.sites.len().div_ceil(64);
+        let words = &self.words[piece.lane as usize * stride..][..stride];
         let first = self.sites.partition_point(|site| site >> 2 < range.start);
         let last = first + self.sites[first..].partition_point(|site| site >> 2 < range.end);
-        let base = piece.first_word as usize;
-        for word in (first / 64).max(base)..last.div_ceil(64).min(base + words.len()) {
-            let mut taken = words[word - base];
+        for word in first / 64..last.div_ceil(64) {
+            let mut taken = words[word];
             if word == first / 64 {
                 taken &= u64::MAX << (first % 64);
             }
@@ -860,53 +934,97 @@ fn check_places(
     Ok(())
 }
 
-/// Takes the marks of all `sites` from `values`, a bit per site for each piece that covers it, and
-/// gives them as words by piece; bits past the last covering piece are damage.
+/// Takes the patterns of all `sites` from `values` and gives them as words by lane, a bit for each
+/// site; sets the lane of each of the `pieces` with `tags` and whether it takes no site. A bit of a
+/// lane means nothing at a site where it has no piece.
 fn read_marks(
     values: &mut Values<'_>,
     sites: &[u32],
+    tags: &[u8],
     pieces: &mut [Placed],
 ) -> Result<Vec<u64>, IndexError> {
+    let firsts = tags.iter().map(|tag| tag & SAME == 0);
+    let spans = (pieces.iter()).map(|piece| (piece.rep_start, piece.rep_length));
+    let (lanes, lane_count) = assign_lanes(firsts.zip(spans));
+    let (count, bytes) = (values.count()?, lane_count.div_ceil(8));
+    let table = values.take(count.checked_mul(bytes).ok_or_else(slice_wrong)?)?;
+    let spare = lane_count % 8;
+    if spare != 0 && (table.chunks_exact(bytes)).any(|row| row[bytes - 1] >> spare != 0) {
+        return Err(slice_wrong());
+    }
+    let mut uses = Vec::with_capacity(sites.len());
+    for _ in sites {
+        let place = values.short()?;
+        if place as usize >= count {
+            return Err(slice_wrong());
+        }
+        uses.push(place);
+    }
     let stride = sites.len().div_ceil(64);
-    let mut table = vec![0u64; stride * pieces.len()];
-    let mut cover = Cover::new((pieces.iter()).map(|piece| (piece.rep_start, piece.rep_length)));
-    for (site, position) in sites.iter().map(|site| site >> 2).enumerate() {
-        let covering = cover.at(position);
-        if covering.is_empty() {
-            return Err(slice_wrong());
-        }
-        let rest = values.0;
-        let marks = values.take(covering.len().div_ceil(8))?;
-        let spare = covering.len() % 8;
-        if spare != 0 && marks.last().is_some_and(|last| last >> spare != 0) {
-            return Err(slice_wrong());
-        }
-        for (word, covering) in covering.chunks(64).enumerate() {
-            // Whole words are read past the marks where the slice goes on, then cut to them.
-            let mut left = match rest[8 * word..].first_chunk() {
-                Some(bytes) => u64::from_le_bytes(*bytes),
-                None => (marks[8 * word..].iter().rev())
-                    .fold(0, |all, &byte| all << 8 | u64::from(byte)),
-            } & u64::MAX >> (64 - covering.len());
-            while left != 0 {
-                let piece = covering[left.trailing_zeros() as usize] as usize;
-                table[piece * stride + site / 64] |= 1 << (site % 64);
-                left &= left - 1;
+    let mut words = vec![0u64; stride * lane_count];
+    for (part, words) in words.chunks_mut((64 * stride).max(1)).enumerate() {
+        let rows: Vec<u64> = (table.chunks_exact(bytes))
+            .map(|row| match row[8 * part..].first_chunk() {
+                Some(word) => u64::from_le_bytes(*word),
+                None => {
+                    (row[8 * part..].iter().rev()).fold(0, |all, &byte| all << 8 | u64::from(byte))
+                }
+            })
+            .collect();
+        for (block, uses) in uses.chunks(64).enumerate() {
+            let mut bits = [0u64; 64];
+            for (bits, &place) in bits.iter_mut().zip(uses) {
+                *bits = rows[place as usize];
+            }
+            turn_bits(&mut bits);
+            for (lane, bits) in words.chunks_exact_mut(stride).zip(bits) {
+                lane[block] = bits;
             }
         }
     }
-    let mut words = Vec::new();
-    for (index, piece) in pieces.iter_mut().enumerate() {
-        let row = &table[index * stride..][..stride];
-        if let Some(first) = row.iter().position(|&word| word != 0) {
-            let last = row.iter().rposition(|&word| word != 0).unwrap_or(first);
-            words.extend_from_slice(&row[first..=last]);
-            piece.first_word = first as u32;
-        }
-        piece.words_end = u32::try_from(words.len()).map_err(|_| slice_wrong())?;
+    for (piece, lane) in pieces.iter_mut().zip(lanes) {
+        let first = sites.partition_point(|site| site >> 2 < piece.rep_start);
+        let end = piece.rep_start + piece.rep_length;
+        let last = first + sites[first..].partition_point(|site| site >> 2 < end);
+        let row = &words[lane as usize * stride..][..stride];
+        (piece.lane, piece.exact) = (lane, !any_bit(row, first..last));
     }
-    words.shrink_to_fit();
     Ok(words)
+}
+
+/// Whether any of the bits `range` of `words` is set.
+fn any_bit(words: &[u64], range: Range<usize>) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    let (first, last) = (range.start / 64, (range.end - 1) / 64);
+    let from = u64::MAX << (range.start % 64);
+    let to = u64::MAX >> (63 - (range.end - 1) % 64);
+    match first == last {
+        true => words[first] & from & to != 0,
+        false => {
+            words[first] & from != 0
+                || words[last] & to != 0
+                || words[first + 1..last].iter().any(|&word| word != 0)
+        }
+    }
+}
+
+/// Transposes a square of bits: bit `c` of word `r` becomes bit `r` of word `c`.
+fn turn_bits(words: &mut [u64; 64]) {
+    let (mut step, mut mask) = (32, u64::MAX >> 32);
+    while step > 0 {
+        for block in words.chunks_exact_mut(2 * step) {
+            let (low, high) = block.split_at_mut(step);
+            for (low, high) in low.iter_mut().zip(high) {
+                let swap = (*low >> step ^ *high) & mask;
+                *low ^= swap << step;
+                *high ^= swap;
+            }
+        }
+        step /= 2;
+        mask ^= mask << step;
+    }
 }
 
 /// Reads the varints and byte strings of an encoded directory or slice in order.
