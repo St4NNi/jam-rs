@@ -5788,22 +5788,17 @@ mod tests {
     /// with long runs, gaps of several bytes and spans on both sides of each limit.
     #[test]
     fn counted_lengths_match() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = |bound: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % bound
-        };
+        use rand::RngExt;
+        let mut draws = crate::test_support::rng(0x9e37_79b9_7f4a_7c15);
         for round in 0..4_000u64 {
             let (runs, gaps) = ([1, 3, 40, 400][round as usize % 4], [1, 9, 300, 20_000]);
             let mut members = Vec::new();
-            let mut at = next(3) as u32 * 200;
-            for _ in 0..next(60) {
-                let run = 1 + next(runs) as u32;
+            let mut at = draws.random_range(0..3u32) * 200;
+            for _ in 0..draws.random_range(0..60u64) {
+                let run = 1 + draws.random_range(0..runs as u32);
                 members.extend(at..at + run);
-                let gap = gaps[next(1 + round / 4 % 4) as usize];
-                at += run + 1 + next(gap) as u32;
+                let gap = gaps[draws.random_range(0..(1 + round / 4 % 4) as usize)];
+                at += run + 1 + draws.random_range(0..gap as u32);
             }
             let measured =
                 |list: fn(&[u32], &mut Sink<'_>) -> usize| list(&members, &mut Sink::Measure(0));
