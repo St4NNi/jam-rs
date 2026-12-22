@@ -2822,3 +2822,34 @@ fn piece_read_exact() {
         assert_eq!(b, contigs[idx]);
     }
 }
+
+/// Items start in order and give their results in order while those at work stay below the
+/// limit, a heavy one runs alone, and the first failure starts no more.
+#[test]
+fn turns_in_order() {
+    let mut random = rng(0x7u64);
+    let weights: Vec<u64> = (0..300).map(|_| random.random_range(0..60)).collect();
+    let (started, busy) = (AtomicUsize::new(0), Mutex::new((0u64, 0usize)));
+    let work = |at: usize| {
+        started.fetch_add(1, Ordering::Relaxed);
+        let mut state = lock(&busy);
+        (state.0, state.1) = (state.0 + weights[at], state.1 + 1);
+        assert!(state.1 == 1 || state.0 < 100 + 60, "{state:?}");
+        drop(state);
+        std::thread::yield_now();
+        let mut state = lock(&busy);
+        (state.0, state.1) = (state.0 - weights[at], state.1 - 1);
+        match at {
+            280 => Err(IndexError::format("item 280")),
+            _ => Ok(at),
+        }
+    };
+    let done = take_turns(&weights[..280], 100, &work).unwrap();
+    assert!(done.into_iter().eq(0..280));
+    assert_eq!(started.swap(0, Ordering::Relaxed), 280);
+    let failed = take_turns(&weights, 1, &work).unwrap_err();
+    assert!(failed.to_string().contains("item 280"));
+    assert!(started.load(Ordering::Relaxed) < 300);
+    let none = take_turns(&[], 100, &work).unwrap();
+    assert!(none.is_empty());
+}

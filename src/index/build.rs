@@ -22,8 +22,8 @@ use super::order::{
 };
 use super::packed::{
     BLOCK_BYTES, MIN_COMPRESSED, PackedSequence, PackedWriter, compress_packed, encode_superblocks,
-    frame_bytes, patch_meta_frames, read_table_header, train_raw_frames, unpack_2bit_codes,
-    unpack_2bit_slice, unpack_raw_frames,
+    frame_bytes, pack_codes, patch_meta_frames, read_table_header, train_raw_frames,
+    unpack_2bit_codes, unpack_2bit_slice, unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
@@ -366,60 +366,48 @@ fn store_sequences(
     });
     let dense = delta_seeder()?;
     let mut clusters = Vec::with_capacity(groups.len());
-    let mut batch = 0..0;
-    while batch.end < groups.len() {
-        let mut bases = 0;
-        batch = batch.end..batch.end;
-        while batch.end < groups.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += held_bases(&groups[batch.end].members, entries);
-            batch.end += 1;
-        }
-        let order_of = |physical: usize| {
-            let map = output.maps?.get(&(input(physical) as u32))?;
-            Some(map.order())
+    let order_of = |physical: usize| {
+        let map = output.maps?.get(&(input(physical) as u32))?;
+        Some(map.order())
+    };
+    let encode = |index: usize| {
+        let StoredGroup {
+            members, rescue, ..
+        } = &groups[index];
+        let bases = members.iter().map(|&e| entries[e as usize].bases).sum();
+        let path = output.pieces.join(format!("cluster{index}"));
+        let options = DeltaOptions {
+            repeat_rescue: *rescue,
+            ..DeltaOptions::default()
         };
-        let encode = |index: usize| {
-            let StoredGroup {
-                members, rescue, ..
-            } = &groups[index];
-            let bases = members.iter().map(|&e| entries[e as usize].bases).sum();
-            let path = output.pieces.join(format!("cluster{index}"));
-            let options = DeltaOptions {
-                repeat_rescue: *rescue,
-                ..DeltaOptions::default()
-            };
-            let used = if *rescue { &dense } else { seeder };
-            let record = match output.slabs {
-                Some(slabs) => {
-                    let recs: Vec<&SequenceRecord> = members
-                        .iter()
-                        .map(|&e| sequences[e as usize].as_ref().ok_or(IndexError::SketchOnly))
-                        .collect::<Result<_, _>>()?;
-                    encode_slab_members(&path, (slabs, &recs, bases), (used, &options))?
-                }
-                None => {
-                    let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) =
-                        (&piece_path, &order_of);
-                    encode_members(&path, (members, bases), paths, (used, &options))?
-                }
-            };
-            Ok::<_, IndexError>((record, path, members))
-        };
-        let encoded = batch
-            .clone()
-            .into_par_iter()
-            .map(encode)
-            .collect::<Result<Vec<_>, _>>()?;
-        for (record, path, members) in encoded {
-            for (local, &entry) in members.iter().enumerate() {
-                let cluster = clusters.len() as u32;
-                let local = local as u32;
-                refs[entry as usize] = Some(ClusterRef { cluster, local });
-                sequences[entry as usize] = None;
+        let used = if *rescue { &dense } else { seeder };
+        let record = match output.slabs {
+            Some(slabs) => {
+                let recs: Vec<&SequenceRecord> = members
+                    .iter()
+                    .map(|&e| sequences[e as usize].as_ref().ok_or(IndexError::SketchOnly))
+                    .collect::<Result<_, _>>()?;
+                encode_slab_members(&path, (slabs, &recs, bases), (used, &options))?
             }
-            let first = members.iter().copied().min().unwrap_or(0) as usize;
-            clusters.push((record, path, first));
+            None => {
+                let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) = (&piece_path, &order_of);
+                encode_members(&path, (members, bases), paths, (used, &options))?
+            }
+        };
+        Ok::<_, IndexError>((record, path, members))
+    };
+    let weights: Vec<u64> = (groups.iter())
+        .map(|group| held_bases(&group.members, entries))
+        .collect();
+    for (record, path, members) in take_turns(&weights, CLUSTER_BASES, &encode)? {
+        for (local, &entry) in members.iter().enumerate() {
+            let cluster = clusters.len() as u32;
+            let local = local as u32;
+            refs[entry as usize] = Some(ClusterRef { cluster, local });
+            sequences[entry as usize] = None;
         }
+        let first = members.iter().copied().min().unwrap_or(0) as usize;
+        clusters.push((record, path, first));
     }
     // Multi-contig samples left alone share their common contigs in slot packs, which follow
     // the whole-entry clusters; selected only for a similarity order with sequence files.
@@ -1004,7 +992,7 @@ impl PackInput {
 
 /// Orders `groups` leader-first and follower-grouped, clustering leaders and followers into four
 /// pure-GC bands when leader GC varies by at least 4% so 32 KiB tiles stay GC-pure.
-fn order_gc_pack(groups: &[Vec<Owner>], held: &[(Owner, Vec<u8>)], routes: &Routes) -> Vec<Owner> {
+fn order_gc_pack(groups: &[Vec<Owner>], held: &HeldBatch, routes: &Routes) -> Vec<Owner> {
     if groups.len() <= 1 {
         return groups.first().cloned().unwrap_or_default();
     }
@@ -1018,9 +1006,7 @@ fn order_gc_pack(groups: &[Vec<Owner>], held: &[(Owner, Vec<u8>)], routes: &Rout
             .iter()
             .enumerate()
             .map(|(i, group)| {
-                let gc = held
-                    .binary_search_by_key(&group[0], |(o, _)| *o)
-                    .map_or(500, |at| bases_gc(&held[at].1));
+                let gc = (held.codes(group[0])).map_or(500, |codes| bases_gc(&codes));
                 (gc, i)
             })
             .collect();
@@ -1215,36 +1201,159 @@ fn partition_batches(
     Ok(paths)
 }
 
-/// Reads and deletes one partitioned 2-bit batch file into sorted `(Owner, codes)` entries.
-fn load_batch_file(path: &Path) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
-    let raw = std::fs::read(path).at(path)?;
+/// The contigs of a batch of packs, two bits a base as in their pieces.
+struct HeldBatch {
+    bytes: Vec<u8>,
+    /// The owner, the first byte and the bases of each contig, by owner.
+    contigs: Vec<(Owner, usize, usize)>,
+}
+
+impl HeldBatch {
+    /// The base codes of a contig of the batch.
+    fn codes(&self, owner: Owner) -> Result<Vec<u8>, IndexError> {
+        let at = (self.contigs)
+            .binary_search_by_key(&owner, |&(own, ..)| own)
+            .map_err(|_| IndexError::format("slot pack bases"))?;
+        let (_, start, bases) = self.contigs[at];
+        let mut codes = Vec::with_capacity(bases);
+        unpack_2bit_codes(&self.bytes[start..], 0, 0..bases as u64, &mut codes);
+        Ok(codes)
+    }
+}
+
+/// Reads and deletes one partitioned 2-bit batch file.
+fn load_batch_file(path: &Path) -> Result<HeldBatch, IndexError> {
+    let bytes = std::fs::read(path).at(path)?;
     let _ = std::fs::remove_file(path);
-    let mut records = Vec::new();
+    let mut contigs = Vec::new();
     let mut at = 0usize;
-    while at < raw.len() {
-        if at + 12 > raw.len() {
+    while at < bytes.len() {
+        if at + 12 > bytes.len() {
             return Err(IndexError::format("batch file header"));
         }
-        let own = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-        let len = u32::from_le_bytes(raw[at + 8..at + 12].try_into().unwrap()) as usize;
-        let bytes = len.div_ceil(4);
+        let own = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
         at += 12;
-        if at + bytes > raw.len() {
+        contigs.push((own, at, len));
+        at += len.div_ceil(4);
+        if at > bytes.len() {
             return Err(IndexError::format("batch file payload"));
         }
-        records.push((own, at..at + bytes, len));
-        at += bytes;
     }
-    let mut held: Vec<(Owner, Vec<u8>)> = records
-        .into_par_iter()
-        .map(|(own, span, len)| {
-            let mut codes = Vec::with_capacity(len);
-            unpack_2bit_codes(&raw[span], 0, 0..len as u64, &mut codes);
-            (own, codes)
-        })
-        .collect();
-    held.sort_unstable_by_key(|(own, _)| *own);
-    Ok(held)
+    contigs.sort_unstable_by_key(|&(own, ..)| own);
+    Ok(HeldBatch { bytes, contigs })
+}
+
+/// Items that run in order on all threads, a few at once.
+struct Turns<'a, T> {
+    /// What each item weighs, and how much must run for no other to start.
+    weights: &'a [u64],
+    most: u64,
+    work: &'a (dyn Fn(usize) -> Result<T, IndexError> + Sync),
+    /// The next item to start, and the weight of those that run.
+    state: Mutex<(usize, u64)>,
+    results: Vec<Mutex<Option<Result<T, IndexError>>>>,
+}
+
+impl<T: Send> Turns<'_, T> {
+    /// Starts the next items while less than `most` runs; each that ends starts others.
+    fn start<'s>(&'s self, scope: &rayon::ScopeFifo<'s>) {
+        let mut state = lock(&self.state);
+        while let Some(&weight) = self.weights.get(state.0)
+            && (state.1 == 0 || state.1 < self.most)
+        {
+            let (at, weight) = (state.0, weight.max(1));
+            *state = (at + 1, state.1 + weight);
+            scope.spawn_fifo(move |scope| {
+                let result = (self.work)(at);
+                let failed = result.is_err();
+                *lock(&self.results[at]) = Some(result);
+                let mut state = lock(&self.state);
+                state.1 -= weight;
+                if failed {
+                    state.0 = self.weights.len();
+                }
+                drop(state);
+                self.start(scope);
+            });
+        }
+    }
+}
+
+/// Gives what `work` makes of each item of these `weights`, in order. Items start in order while
+/// those at work weigh less than `most`, so that no thread waits for the last one of a batch.
+fn take_turns<T: Send>(
+    weights: &[u64],
+    most: u64,
+    work: &(dyn Fn(usize) -> Result<T, IndexError> + Sync),
+) -> Result<Vec<T>, IndexError> {
+    let turns = Turns {
+        weights,
+        most,
+        work,
+        state: Mutex::default(),
+        results: weights.iter().map(|_| Mutex::new(None)).collect(),
+    };
+    rayon::scope_fifo(|scope| turns.start(scope));
+    let results = turns.results.into_iter().filter_map(|result| {
+        let result = result.into_inner();
+        result.unwrap_or_else(PoisonError::into_inner)
+    });
+    results.collect()
+}
+
+/// The batches of packs that are read and not yet done with.
+struct HeldBatches<'a> {
+    batches: &'a [Range<usize>],
+    held: Vec<Mutex<Option<Arc<HeldBatch>>>>,
+    /// The packs of each batch that did not take their contigs yet, and its room for stashes.
+    left: Vec<AtomicUsize>,
+    stashes: Vec<AtomicUsize>,
+    load: &'a (dyn Fn(usize) -> Result<HeldBatch, IndexError> + Sync),
+}
+
+impl<'a> HeldBatches<'a> {
+    /// The `batches` that `load` reads by their place. It reads the first one now, on all
+    /// threads if it can, and others while threads may wait for them, on one.
+    fn new(
+        batches: &'a [Range<usize>],
+        load: &'a (dyn Fn(usize) -> Result<HeldBatch, IndexError> + Sync),
+    ) -> Result<Self, IndexError> {
+        let new = Self {
+            batches,
+            held: batches.iter().map(|_| Mutex::default()).collect(),
+            left: (batches.iter().map(|batch| AtomicUsize::new(batch.len()))).collect(),
+            stashes: (batches.iter().map(|_| AtomicUsize::new(STASH_CAP))).collect(),
+            load,
+        };
+        new.fetch(0)?;
+        Ok(new)
+    }
+
+    fn fetch(&self, place: usize) -> Result<Arc<HeldBatch>, IndexError> {
+        let mut slot = lock(&self.held[place]);
+        if let Some(batch) = &*slot {
+            return Ok(Arc::clone(batch));
+        }
+        let batch = Arc::new((self.load)(place)?);
+        *slot = Some(Arc::clone(&batch));
+        Ok(batch)
+    }
+
+    /// The batch of pack `at` and its room for stashes. The pack halfway through a batch reads
+    /// the next one, and the last to take a batch drops it for the others.
+    fn take(&self, at: usize) -> Result<(Arc<HeldBatch>, &AtomicUsize), IndexError> {
+        let place = self.batches.partition_point(|batch| batch.end <= at);
+        let batch = &self.batches[place];
+        if at == batch.start + batch.len() / 2 && place + 1 < self.batches.len() {
+            self.fetch(place + 1)?;
+        }
+        let contigs = self.fetch(place)?;
+        if self.left[place].fetch_sub(1, Ordering::AcqRel) == 1 {
+            *lock(&self.held[place]) = None;
+        }
+        Ok((contigs, &self.stashes[place]))
+    }
 }
 
 /// Encodes the slot packs `packs` (place, contigs) in batches of about `CLUSTER_BASES` bases
@@ -1259,43 +1368,41 @@ fn encode_packs(
     let (routes, pieces, alone, dense) = sources;
     let batches = pack_batches(&packs, routes);
     let mut encoded = Vec::with_capacity(packs.len());
-    let encode_batch = |slice: &[(usize, PackInput)], held: &[(Owner, Vec<u8>)]| {
-        let stash_left = std::sync::atomic::AtomicUsize::new(STASH_CAP);
-        slice
-            .par_iter()
-            .map(|(at, input)| {
-                let path = match round {
-                    0 => directory.join(format!("slots{at}")),
-                    _ => directory.join(format!("slots{at}-{round}")),
-                };
-                let (owners, leaders) = match input {
-                    PackInput::Grouped(groups) => {
-                        (order_gc_pack(groups, held, routes), groups.len())
-                    }
-                    PackInput::Ordered(owners, leaders) => (owners.clone(), *leaders),
-                };
-                encode_pack(&owners, held, (alone, &path), dense, &stash_left, leaders)
-                    .map(|guard| (guard, path))
-            })
-            .collect::<Result<Vec<_>, IndexError>>()
+    let encode_one = |at: usize, held: &HeldBatches<'_>| {
+        let (held, stash_left) = held.take(at)?;
+        let (at, input) = &packs[at];
+        let path = match round {
+            0 => directory.join(format!("slots{at}")),
+            _ => directory.join(format!("slots{at}-{round}")),
+        };
+        let (owners, leaders) = match input {
+            PackInput::Grouped(groups) => (order_gc_pack(groups, &held, routes), groups.len()),
+            PackInput::Ordered(owners, leaders) => (owners.clone(), *leaders),
+        };
+        encode_pack(&owners, &held, (alone, &path), dense, stash_left, leaders)
+            .map(|guard| (guard, path))
     };
-    if batches.len() <= 1 {
-        for batch in batches {
-            let held = gather_contigs(&packs[batch.clone()], pieces)?;
-            encoded.extend(encode_batch(&packs[batch], &held)?);
+    // The packs at work hold their bases in full, about as many as a batch has.
+    let weights: Vec<u64> = packs.iter().map(|(_, input)| input.bases(routes)).collect();
+    for chunk in batches.chunks(GATHER_FILES) {
+        let start = chunk[0].start;
+        let weights = &weights[start..chunk[chunk.len() - 1].end];
+        let mut encode_chunk = |load: &(dyn Fn(usize) -> Result<HeldBatch, IndexError> + Sync)| {
+            let held = HeldBatches::new(chunk, load)?;
+            let encode = |at: usize| encode_one(start + at, &held);
+            encoded.extend(take_turns(weights, CLUSTER_BASES, &encode)?);
+            Ok::<_, IndexError>(())
+        };
+        if batches.len() == 1 {
+            encode_chunk(&|_| gather_contigs(&packs, pieces))?;
+            continue;
         }
-    } else {
-        for chunk in batches.chunks(GATHER_FILES) {
-            let gather_dir = tempfile::Builder::new()
-                .prefix("gather")
-                .tempdir_in(directory)
-                .at(directory)?;
-            let batch_paths = partition_batches(&packs, chunk, pieces, gather_dir.path())?;
-            for (batch, path) in chunk.iter().zip(batch_paths) {
-                let held = load_batch_file(&path)?;
-                encoded.extend(encode_batch(&packs[batch.clone()], &held)?);
-            }
-        }
+        let gather_dir = tempfile::Builder::new()
+            .prefix("gather")
+            .tempdir_in(directory)
+            .at(directory)?;
+        let paths = partition_batches(&packs, chunk, pieces, gather_dir.path())?;
+        encode_chunk(&|place| load_batch_file(&paths[place]))?;
     }
     counts.encodes += packs.len() as u64;
     for (guard, _) in encoded.iter().filter(|(guard, _)| guard.kept.is_none()) {
@@ -1433,7 +1540,7 @@ fn own_size(
 fn gather_contigs(
     packs: &[(usize, PackInput)],
     pieces: &Pieces<'_>,
-) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
+) -> Result<HeldBatch, IndexError> {
     let mut owners = Vec::new();
     for (_, input) in packs {
         input.extend_owners(&mut owners);
@@ -1446,13 +1553,26 @@ fn gather_contigs(
             let contigs: Vec<usize> = wanted.iter().map(|&owner| parts(owner).1).collect();
             let mut held = Vec::with_capacity(wanted.len());
             pieces.read_codes(sample, Some(&contigs), &mut |contig, codes| {
-                held.push((owner(sample, contig), codes.to_vec()));
+                held.push((owner(sample, contig), pack_codes(codes), codes.len()));
                 Ok(())
             })?;
             Ok(held)
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
-    Ok(read.into_iter().flatten().collect())
+    let mut held = HeldBatch {
+        bytes: Vec::with_capacity(
+            read.iter()
+                .flatten()
+                .map(|(_, packed, _)| packed.len())
+                .sum(),
+        ),
+        contigs: Vec::with_capacity(owners.len()),
+    };
+    for (own, packed, bases) in read.into_iter().flatten() {
+        held.contigs.push((own, held.bytes.len(), bases));
+        held.bytes.extend_from_slice(&packed);
+    }
+    Ok(held)
 }
 
 /// What the guard of `encode_pack` made of one pack: its record and stats when kept, the bytes
@@ -1468,38 +1588,32 @@ struct Guarded {
 /// samples `alone`, counting 4 placement bytes per slot and a block of padding.
 fn encode_pack(
     pack: &[Owner],
-    held: &[(Owner, Vec<u8>)],
+    held: &HeldBatch,
     (alone, path): (&[Alone], &Path),
     seeder: &Seeder,
-    stash_left: &std::sync::atomic::AtomicUsize,
+    stash_left: &AtomicUsize,
     leaders: usize,
 ) -> Result<Guarded, IndexError> {
-    let bases_of = |owner: Owner| {
-        let at = held.binary_search_by_key(&owner, |(o, _)| *o);
-        at.map(|at| &held[at].1[..])
-            .map_err(|_| IndexError::format("slot pack bases"))
-    };
-    let rep = bases_of(pack[0])?;
-    let slots = (pack[1..].iter().map(|&owner| bases_of(owner))).collect::<Result<Vec<_>, _>>()?;
+    let codes = (pack.iter().map(|&owner| held.codes(owner))).collect::<Result<Vec<_>, _>>()?;
+    let slots: Vec<&[u8]> = codes[1..].iter().map(Vec::as_slice).collect();
     let options = DeltaOptions {
         repeat_rescue: true,
         group: SLOT_GROUP,
         ..DeltaOptions::default()
     };
-    let codes_of = |owner: Owner| bases_of(owner).map(|codes| codes.len() as u64);
-    let sizes = (pack.iter())
-        .map(|&owner| {
-            let bases = codes_of(owner)?;
-            Ok((bases.div_ceil(4), alone[parts(owner).0].share(bases)))
+    let sizes: Vec<_> = (pack.iter().zip(&codes))
+        .map(|(&owner, codes)| {
+            let bases = codes.len() as u64;
+            (bases.div_ceil(4), alone[parts(owner).0].share(bases))
         })
-        .collect::<Result<Vec<_>, IndexError>>()?;
+        .collect();
     let (raw_all, alone_all) =
         (sizes.iter()).fold((0, 0), |sum, size| (sum.0 + size.0, sum.1 + size.1));
     // The encoder sums raw bytes, so its share scales by what all contigs take of theirs.
     let (share, whole) = PACK_SHARE;
     let guard = (share * alone_all.max(1), whole * raw_all.max(1));
     let Some((encoded, kept_slots)) = encode_slots_guarded(
-        rep,
+        &codes[0],
         &CodeSlots(&slots),
         seeder,
         &options,
