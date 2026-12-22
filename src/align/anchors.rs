@@ -5,11 +5,12 @@
 // Every `stride`-th window position is looked up, so an identical stretch of a + stride - 1
 // bases always gives an anchor. A circular query also holds the k-mers across its origin.
 
-use super::chains::ChainConfig;
+use super::chains::{ChainConfig, packed_word};
 use super::{AlignmentError, Strand};
 use crate::seeds::{base_code, complement, kmers, reverse_code};
 use jamhash::jamhash_u64;
 use rayon::prelude::*;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic identifier distinguishing every `QueryTable` instance for chain-alignment caching.
@@ -292,6 +293,86 @@ impl QueryTable {
         let word = self.filter[filter_word(hash, words) & (words - 1)];
         let mask = filter_mask(hash);
         (word & mask) == mask
+    }
+
+    /// The first position of `starts`, or one a multiple of four later, from which the filter may
+    /// hold one of the four k-mers that start in its byte of `packed`, else one past the range.
+    /// `mask` covers a k-mer that a word holds from any of the four.
+    pub(super) fn next_held(&self, packed: &[u8], starts: Range<usize>, mask: u64) -> usize {
+        let mut first = starts.start;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected.
+            let (next, held) = unsafe { self.next_held_avx2(packed, starts.clone(), mask) };
+            if held {
+                return next;
+            }
+            first = next;
+        }
+        while first < starts.end {
+            let word = packed_word(packed, first);
+            let held = |lane: usize| self.filter_may_hold(!(word >> (2 * lane)) & mask);
+            if held(0) | held(1) | held(2) | held(3) {
+                break;
+            }
+            first += 4;
+        }
+        first
+    }
+
+    /// As `next_held` while whole words follow, else where it stopped and false.
+    /// # Safety
+    /// The processor must have AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn next_held_avx2(
+        &self,
+        packed: &[u8],
+        starts: Range<usize>,
+        mask: u64,
+    ) -> (usize, bool) {
+        use std::arch::x86_64::*;
+        let words = self.filter.len();
+        let place = _mm_cvtsi32_si128(64 - words.trailing_zeros() as i32);
+        let (low, high) = (FILTER_FACTOR as u32, FILTER_FACTOR >> 32);
+        let (low, high) = (
+            _mm256_set1_epi64x(low.into()),
+            _mm256_set1_epi64x(high as i64),
+        );
+        let (mask, six) = (_mm256_set1_epi64x(mask as i64), _mm256_set1_epi64x(63));
+        let (lanes, one) = (_mm256_set_epi64x(6, 4, 2, 0), _mm256_set1_epi64x(1));
+        let mut first = starts.start;
+        while first < starts.end
+            && let Some(word) = packed[first / 4..].first_chunk()
+        {
+            let word = _mm256_set1_epi64x(i64::from_le_bytes(*word));
+            let kmers = _mm256_andnot_si256(_mm256_srlv_epi64(word, lanes), mask);
+            // The product with `FILTER_FACTOR` modulo 2^64, from 32-bit halves.
+            let crossed = _mm256_add_epi64(
+                _mm256_mul_epu32(kmers, high),
+                _mm256_mul_epu32(_mm256_srli_epi64::<32>(kmers), low),
+            );
+            let product = _mm256_mul_epu32(kmers, low);
+            let hash = _mm256_add_epi64(product, _mm256_slli_epi64::<32>(crossed));
+            let bit = |from: __m256i| _mm256_sllv_epi64(one, _mm256_and_si256(from, six));
+            let wanted = _mm256_or_si256(
+                _mm256_or_si256(
+                    bit(_mm256_srli_epi64::<24>(hash)),
+                    bit(_mm256_srli_epi64::<30>(hash)),
+                ),
+                bit(_mm256_srli_epi64::<36>(hash)),
+            );
+            let index = _mm256_srl_epi64(hash, place);
+            // SAFETY: `place` leaves as many bits of a hash as number the words of the filter.
+            let found = unsafe { _mm256_i64gather_epi64::<8>(self.filter.as_ptr().cast(), index) };
+            let lacks = _mm256_andnot_si256(found, wanted);
+            let held = _mm256_cmpeq_epi64(lacks, _mm256_setzero_si256());
+            if _mm256_testz_si256(held, held) == 0 {
+                return (first, true);
+            }
+            first += 4;
+        }
+        (first, false)
     }
 
     /// The slot key of `key`, the smaller of it and its reverse complement, and whether `key`
@@ -1985,8 +2066,11 @@ fn home_slot(hash: u64, slots: usize) -> usize {
 /// high bits depend on all bases.
 #[inline(always)]
 fn filter_hash(key: u64) -> u64 {
-    key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    key.wrapping_mul(FILTER_FACTOR)
 }
+
+/// The odd number next to 2^64 over the golden ratio, which spreads close keys.
+const FILTER_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// The 64-bit word of `hash` in a blocked filter of `words` words (a power of two >= 16).
 #[inline(always)]

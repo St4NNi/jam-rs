@@ -576,77 +576,139 @@ impl TileAnchors {
     }
 }
 
+/// Bases `bases` of a reference tile with the substitutions `sites`, `position << 2 | xor` in
+/// ascending order, where k-mers at positions equal to `phase` modulo the stride are looked up.
+pub(crate) struct TileRun<'a> {
+    pub bases: Range<u32>,
+    pub sites: &'a [u32],
+    pub phase: u32,
+    /// Whether the window reads the bases as their reverse complement.
+    pub reverse: bool,
+}
+
+impl TileRun<'_> {
+    /// The first and the last `count` bases of the run as the window reads them, the first one
+    /// lowest, from the bases of the tile.
+    pub(crate) fn edges(&self, packed: &[u8], count: usize) -> (u64, u64) {
+        let edge = |from: u32| {
+            let mut word = packed_word(packed, from as usize) & ((1 << (2 * count)) - 1);
+            let first = self.sites.partition_point(|site| site >> 2 < from);
+            let held = self.sites[first..].iter();
+            for site in held.take_while(|site| *site >> 2 < from + count as u32) {
+                word ^= u64::from(site & 3) << (2 * ((site >> 2) - from));
+            }
+            word
+        };
+        let (low, high) = (edge(self.bases.start), edge(self.bases.end - count as u32));
+        match self.reverse {
+            true => (reverse_code(high, count), reverse_code(low, count)),
+            false => (low, high),
+        }
+    }
+}
+
+/// The longest k-mers whose `k - 1` bases on both sides of a seam one word holds.
+const SEAM_K: usize = 17;
+
+/// The anchors of the k-mers across the seam of two runs that follow each other, of which `tail`
+/// and `head` are the `k - 1` bases beside it. The k-mer at `first` and each `stride`-th after it
+/// are looked up. `None` for longer k-mers, and when one may start a dense walk of `low`.
+pub(crate) fn seam_anchors(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    (tail, head): (u64, u64),
+    first: usize,
+) -> Option<usize> {
+    let (k, stride) = (
+        usize::from(table.anchors().a),
+        usize::from(table.anchors().stride),
+    );
+    if k > SEAM_K {
+        return None;
+    }
+    let (word, mask) = (tail | head << (2 * (k - 1)), (1u64 << (2 * k)) - 1);
+    let kmer = |at: usize| !(word >> (2 * at)) & mask;
+    if low.is_some_and(|low| (0..k - 1).any(|at| low.has_kmer(kmer(at)))) {
+        return None;
+    }
+    let looked_up = (first..k - 1).step_by(stride);
+    Some(looked_up.map(|at| table.multiplicity(kmer(at))).sum())
+}
+
+/// The bases that `packed_word` gives from any position, also three positions further on.
+const WORD_BASES: usize = 28;
+
+/// At least `WORD_BASES` bases of `packed` from base `at` on, the first one lowest; zeros past the
+/// end.
+#[inline(always)]
+pub(super) fn packed_word(packed: &[u8], at: usize) -> u64 {
+    let rest = &packed[at / 4..];
+    let word = match rest.first_chunk() {
+        Some(bytes) => u64::from_le_bytes(*bytes),
+        None => (rest.iter().rev()).fold(0, |word, &byte| word << 8 | u64::from(byte)),
+    };
+    word >> (2 * (at % 4))
+}
+
+/// The anchors of the k-mers at every `stride`-th base of clean ASCII `bases` from `first` on.
+/// `None` when a k-mer from the first base on may start a dense walk of `low`.
+pub(crate) fn gap_anchors(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    bases: &[u8],
+    first: usize,
+) -> Option<usize> {
+    if low.is_some_and(|low| !ascii_low_run(low, bases)) {
+        return None;
+    }
+    let (a, stride) = (
+        usize::from(table.anchors().a),
+        usize::from(table.anchors().stride),
+    );
+    let starts = (first..(bases.len() + 1).saturating_sub(a)).step_by(stride);
+    let codes = |at: usize| {
+        let kmer = bases[at..at + a].iter();
+        kmer.fold(0u64, |kmer, &base| kmer << 2 | clean_base_code(base))
+    };
+    Some(starts.map(|at| table.multiplicity(codes(at))).sum())
+}
+
+/// The positions of a tile whose k-mers the query holds, ascending, with their occurrences.
 fn scan_tile_main(table: &QueryTable, packed: &[u8], len: usize, k: usize) -> Vec<(u32, u32)> {
     let mut hits = Vec::new();
-    if len < k {
+    let mask = (1u64 << (2 * k)) - 1;
+    if k > WORD_BASES {
+        let (mut kmer, mut seen) = (0u64, 0usize);
+        visit_packed_tile(packed, len, |code| {
+            (kmer, seen) = ((kmer << 2 | code) & mask, seen + 1);
+            let more = if seen < k {
+                0
+            } else {
+                table.multiplicity(kmer)
+            };
+            if more > 0 {
+                hits.push(((seen - k) as u32, more as u32));
+            }
+        });
         return hits;
     }
-    let mask = (1u64 << (2 * k)) - 1;
-    let mut kmer = 0u64;
-    let mut seen = 0usize;
-    let full = len / 4;
-    let mut byte_idx = 0usize;
-    while seen < k {
-        let byte = packed[byte_idx];
-        let mut lane = 0usize;
-        while lane < 4 && seen < k {
-            let code = u64::from((byte >> (2 * lane)) & 3);
-            kmer = ((kmer << 2) | code) & mask;
-            seen += 1;
-            lane += 1;
+    // One word holds the k-mers of the four positions of a byte, each as its reverse complement.
+    let starts = (len + 1).saturating_sub(k);
+    let mut first = 0;
+    while first < starts {
+        first = table.next_held(packed, first..starts, mask);
+        if first >= starts {
+            break;
         }
-        if seen == k {
-            let mult = table.multiplicity(kmer);
-            if mult > 0 {
-                hits.push((0, mult as u32));
-            }
-            while lane < 4 && seen < len {
-                let code = u64::from((byte >> (2 * lane)) & 3);
-                kmer = ((kmer << 2) | code) & mask;
-                seen += 1;
-                let mult = table.multiplicity(kmer);
-                if mult > 0 {
-                    hits.push(((seen - k) as u32, mult as u32));
-                }
-                lane += 1;
+        let word = packed_word(packed, first);
+        let kmer = |lane: usize| !(word >> (2 * lane)) & mask;
+        for at in first..starts.min(first + 4) {
+            let more = table.multiplicity(kmer(at - first));
+            if more > 0 {
+                hits.push((at as u32, more as u32));
             }
         }
-        byte_idx += 1;
-    }
-    if byte_idx < full {
-        for &byte in &packed[byte_idx..full] {
-            let k0 = ((kmer << 2) | u64::from(byte & 3)) & mask;
-            let k1 = ((k0 << 2) | u64::from((byte >> 2) & 3)) & mask;
-            let k2 = ((k1 << 2) | u64::from((byte >> 4) & 3)) & mask;
-            let k3 = ((k2 << 2) | u64::from((byte >> 6) & 3)) & mask;
-            kmer = k3;
-            let base_pos = (seen + 1 - k) as u32;
-            seen += 4;
-            if table.filter_may_hold(k0)
-                | table.filter_may_hold(k1)
-                | table.filter_may_hold(k2)
-                | table.filter_may_hold(k3)
-            {
-                for (off, word) in [k0, k1, k2, k3].into_iter().enumerate() {
-                    let mult = table.multiplicity(word);
-                    if mult > 0 {
-                        hits.push((base_pos + off as u32, mult as u32));
-                    }
-                }
-            }
-        }
-    }
-    if seen < len {
-        let byte = packed[full];
-        for lane in 0..(len - seen) {
-            let code = u64::from((byte >> (2 * lane)) & 3);
-            kmer = ((kmer << 2) | code) & mask;
-            seen += 1;
-            let mult = table.multiplicity(kmer);
-            if mult > 0 {
-                hits.push(((seen - k) as u32, mult as u32));
-            }
-        }
+        first += 4;
     }
     hits
 }
@@ -2026,6 +2088,40 @@ mod tile_tests {
             }
         }
         found.chains.is_empty().then_some(count)
+    }
+
+    /// The scan of a packed tile finds the k-mers of the query that a lookup of each position
+    /// finds, for lengths around a word and for k-mers that a word holds or not.
+    #[test]
+    fn tile_scan_exact() {
+        let mut random = rng(0x5ca9);
+        for (k, length) in [(15u8, 30_000), (15, 1_500), (24, 1_500), (31, 1_500)] {
+            let query = random_bases(&mut random, length);
+            let anchors = AnchorConfig {
+                a: k,
+                ..AnchorConfig::default()
+            };
+            let table = QueryTable::new(&query, false, anchors, ChainConfig::default()).unwrap();
+            let mut tile = random_bases(&mut random, 4_000);
+            for at in (0..3_900).step_by(97) {
+                tile[at..at + 40].copy_from_slice(&query[at % 1_400..][..40]);
+            }
+            for bases in [0, 14, 15, 16, 31, 61, 62, 63, 64, 65, 2_047, 4_000] {
+                let tile = &tile[..bases];
+                let k = usize::from(k);
+                let looked_up = tile.windows(k).enumerate().filter_map(|(at, bases)| {
+                    let code = |kmer, &base| kmer << 2 | clean_base_code(base);
+                    let more = table.multiplicity(bases.iter().fold(0u64, code));
+                    (more > 0).then_some((at as u32, more as u32))
+                });
+                let looked_up: Vec<_> = looked_up.collect();
+                assert_eq!(
+                    scan_tile_main(&table, &pack_tile(tile), bases, k),
+                    looked_up
+                );
+                assert!(bases < 2_000 || !looked_up.is_empty());
+            }
+        }
     }
 
     #[test]
