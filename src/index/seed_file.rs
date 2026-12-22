@@ -4272,7 +4272,7 @@ const SPAN_BITMAP: u64 = 3;
 /// shortest of its file encodings, ties to the first: a gap list, a bitmap of all entries, runs,
 /// or spans. Each starts with a varint that tells them apart; the encoding is exact.
 pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>) {
-    let gaps = gap_list(members, &mut Sink::Measure(0));
+    let (gaps, runs) = list_bytes(members);
     let bitmap = 1 + entries.div_ceil(8) as usize;
     // For <= 3 members, `gap_list` is always at least as short as `run_list` and `span_list`.
     if members.len() <= 3 {
@@ -4287,7 +4287,6 @@ pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>)
         }
         return;
     }
-    let runs = run_list(members, &mut Sink::Measure(0));
     let (spans, limit) = if members.len() >= 6 {
         let try_limits: &[u64] = if members.len() >= 16 {
             &SPAN_GAPS
@@ -4296,7 +4295,7 @@ pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>)
         };
         try_limits
             .iter()
-            .map(|&limit| (span_list(members, limit, &mut Sink::Measure(0)), limit))
+            .map(|&limit| (span_bytes(members, limit), limit))
             .min_by_key(|&(length, _)| length)
             .unwrap_or((usize::MAX, 0))
     } else {
@@ -4319,6 +4318,59 @@ pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>)
     }
 }
 
+/// The bytes that `gap_list` and `run_list` take for `members`, from one pass over them.
+fn list_bytes(members: &[u32]) -> (usize, usize) {
+    let Some(&first) = members.first() else {
+        return (varint_len(GAPS_BASE), 1 + varint_len(0));
+    };
+    let mut gaps = varint_len(members.len() as u64 + GAPS_BASE) + varint_len(u64::from(first));
+    let (mut runs, mut bytes, mut start) = (1u64, varint_len(u64::from(first)), first);
+    for pair in members.windows(2) {
+        let gap = u64::from(pair[1] - pair[0]) - 1;
+        gaps += varint_len(gap);
+        if gap > 0 {
+            bytes += varint_len(u64::from(pair[0] - start)) + varint_len(gap - 1);
+            (runs, start) = (runs + 1, pair[1]);
+        }
+    }
+    bytes += varint_len(u64::from(members[members.len() - 1] - start));
+    (gaps, 1 + varint_len(runs) + bytes)
+}
+
+/// The bytes that `span_list` takes for `members`, from one pass over them.
+fn span_bytes(members: &[u32], limit: u64) -> usize {
+    let (mut spans, mut bytes, mut next) = (0u64, 0usize, 0u64);
+    for span in members.chunk_by(|a, b| u64::from(*b) - u64::from(*a) <= limit) {
+        let (first, last) = (u64::from(span[0]), u64::from(span[span.len() - 1]));
+        let (length, count) = (last - first + 1, (span.len() as u64).saturating_sub(2));
+        let absent = length - span.len() as u64;
+        if absent > 0 {
+            // Present entries take the gap before each but the last; absent ones the length of
+            // the run before each, which is above a byte only for a long run.
+            let (mut present, mut extra, mut run) = (varint_len(count), 0usize, 0u64);
+            for (at, pair) in span.windows(2).enumerate() {
+                let gap = u64::from(pair[1] - pair[0]) - 1;
+                if at as u64 != count {
+                    present += varint_len(gap);
+                }
+                if gap > 0 {
+                    extra += varint_len(run) - 1;
+                    run = 0;
+                }
+                run += 1;
+            }
+            let others = match absent < count {
+                true => varint_len(absent - 1) + absent as usize + extra,
+                false => usize::MAX,
+            };
+            bytes += present.min(others).min((length - 2).div_ceil(8) as usize);
+        }
+        bytes += varint_len(first - next - u64::from(next > 0)) + varint_len((length - 1) << 2);
+        (spans, next) = (spans + 1, last + 1);
+    }
+    1 + varint_len(spans) + bytes
+}
+
 /// Where an encoding goes: only its length is counted, or its bytes are written.
 enum Sink<'a> {
     Measure(usize),
@@ -4330,6 +4382,7 @@ impl Sink<'_> {
     fn put(&mut self, value: u64) {
         match self {
             Self::Measure(length) => *length += varint_len(value),
+            Self::Write(out) if value < 0x80 => out.push(value as u8),
             Self::Write(out) => {
                 let mut buffer = [0u8; 10];
                 let used = value.encode_var(&mut buffer);
@@ -5729,6 +5782,40 @@ mod tests {
         assert_eq!((bytes[0], decoded[0]), (7, 9));
         assert_eq!(decoded[1..], *members);
         bytes.split_off(1)
+    }
+
+    /// The lengths counted in one pass are those of the encodings, for sets of every density,
+    /// with long runs, gaps of several bytes and spans on both sides of each limit.
+    #[test]
+    fn counted_lengths_match() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..4_000u64 {
+            let (runs, gaps) = ([1, 3, 40, 400][round as usize % 4], [1, 9, 300, 20_000]);
+            let mut members = Vec::new();
+            let mut at = next(3) as u32 * 200;
+            for _ in 0..next(60) {
+                let run = 1 + next(runs) as u32;
+                members.extend(at..at + run);
+                let gap = gaps[next(1 + round / 4 % 4) as usize];
+                at += run + 1 + next(gap) as u32;
+            }
+            let measured =
+                |list: fn(&[u32], &mut Sink<'_>) -> usize| list(&members, &mut Sink::Measure(0));
+            assert_eq!(
+                list_bytes(&members),
+                (measured(gap_list), measured(run_list))
+            );
+            for limit in SPAN_GAPS {
+                let spans = span_list(&members, limit, &mut Sink::Measure(0));
+                assert_eq!(span_bytes(&members, limit), spans, "{limit} {members:?}");
+            }
+        }
     }
 
     /// The 0.11 encoding length: the count and gaps, or a bitmap when strictly shorter.
