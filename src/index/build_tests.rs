@@ -2853,3 +2853,60 @@ fn turns_in_order() {
     let none = take_turns(&[], 100, &work).unwrap();
     assert!(none.is_empty());
 }
+
+/// Taking the sole pack of batch 1 before the midpoint of batch 0 retires batch 1; the late
+/// midpoint prefetch sees it retired and never calls the single-use loader a second time.
+#[test]
+fn late_prefetch_skips() {
+    let batches = [0..17, 17..18];
+    let loads = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let load = |place: usize| {
+        if loads[place].fetch_add(1, Ordering::AcqRel) > 0 {
+            return Err(IndexError::format("batch loaded twice"));
+        }
+        Ok(HeldBatch {
+            bytes: Vec::new(),
+            contigs: Vec::new(),
+        })
+    };
+    let held = HeldBatches::new(&batches, &load).unwrap();
+    let _ = held.take(17).unwrap();
+    let _ = held.take(8).unwrap();
+    assert_eq!(loads[0].load(Ordering::Acquire), 1);
+    assert_eq!(loads[1].load(Ordering::Acquire), 1);
+}
+
+/// An item heavier than the rolling weight cap waits until all prior active work completes so
+/// it never overlaps with another item.
+#[test]
+fn heavy_turn_alone() {
+    use std::sync::Barrier;
+    let weights = [120u64, 120, 300];
+    let busy = Mutex::new((0u64, 0usize));
+    let both = Barrier::new(2);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let work = |at: usize| {
+        let mut state = lock(&busy);
+        (state.0, state.1) = (state.0 + weights[at], state.1 + 1);
+        if at == 2 {
+            assert_eq!(*state, (300, 1));
+        } else {
+            assert!(state.1 == 1 || state.0 <= 256, "{state:?}");
+        }
+        drop(state);
+        if at < 2 {
+            both.wait();
+            if at == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut state = lock(&busy);
+        (state.0, state.1) = (state.0 - weights[at], state.1 - 1);
+        Ok(at)
+    };
+    let done = pool.install(|| take_turns(&weights, 256, &work)).unwrap();
+    assert_eq!(done, vec![0, 1, 2]);
+}

@@ -1256,11 +1256,12 @@ struct Turns<'a, T> {
 }
 
 impl<T: Send> Turns<'_, T> {
-    /// Starts the next items while less than `most` runs; each that ends starts others.
+    /// Starts the next items while adding the next weight stays within `most`; an item heavier
+    /// than `most` runs alone once active work drains.
     fn start<'s>(&'s self, scope: &rayon::ScopeFifo<'s>) {
         let mut state = lock(&self.state);
         while let Some(&weight) = self.weights.get(state.0)
-            && (state.1 == 0 || state.1 < self.most)
+            && (state.1 == 0 || state.1.saturating_add(weight.max(1)) <= self.most)
         {
             let (at, weight) = (state.0, weight.max(1));
             *state = (at + 1, state.1 + weight);
@@ -1302,10 +1303,17 @@ fn take_turns<T: Send>(
     results.collect()
 }
 
+/// Lifecycle of one pack batch slot so a late prefetch never reloads a deleted batch file.
+enum BatchSlot {
+    Pending,
+    Loaded(Arc<HeldBatch>),
+    Done,
+}
+
 /// The batches of packs that are read and not yet done with.
 struct HeldBatches<'a> {
     batches: &'a [Range<usize>],
-    held: Vec<Mutex<Option<Arc<HeldBatch>>>>,
+    held: Vec<Mutex<BatchSlot>>,
     /// The packs of each batch that did not take their contigs yet, and its room for stashes.
     left: Vec<AtomicUsize>,
     stashes: Vec<AtomicUsize>,
@@ -1321,7 +1329,10 @@ impl<'a> HeldBatches<'a> {
     ) -> Result<Self, IndexError> {
         let new = Self {
             batches,
-            held: batches.iter().map(|_| Mutex::default()).collect(),
+            held: batches
+                .iter()
+                .map(|_| Mutex::new(BatchSlot::Pending))
+                .collect(),
             left: (batches.iter().map(|batch| AtomicUsize::new(batch.len()))).collect(),
             stashes: (batches.iter().map(|_| AtomicUsize::new(STASH_CAP))).collect(),
             load,
@@ -1332,25 +1343,38 @@ impl<'a> HeldBatches<'a> {
 
     fn fetch(&self, place: usize) -> Result<Arc<HeldBatch>, IndexError> {
         let mut slot = lock(&self.held[place]);
-        if let Some(batch) = &*slot {
-            return Ok(Arc::clone(batch));
+        match &*slot {
+            BatchSlot::Loaded(batch) => Ok(Arc::clone(batch)),
+            BatchSlot::Pending => {
+                let batch = Arc::new((self.load)(place)?);
+                *slot = BatchSlot::Loaded(Arc::clone(&batch));
+                Ok(batch)
+            }
+            BatchSlot::Done => Err(IndexError::format("pack batch already released")),
         }
-        let batch = Arc::new((self.load)(place)?);
-        *slot = Some(Arc::clone(&batch));
-        Ok(batch)
+    }
+
+    /// Loads `place` only if no consumer has loaded or retired it yet.
+    fn prefetch(&self, place: usize) -> Result<(), IndexError> {
+        let mut slot = lock(&self.held[place]);
+        if matches!(&*slot, BatchSlot::Pending) {
+            let batch = Arc::new((self.load)(place)?);
+            *slot = BatchSlot::Loaded(batch);
+        }
+        Ok(())
     }
 
     /// The batch of pack `at` and its room for stashes. The pack halfway through a batch reads
-    /// the next one, and the last to take a batch drops it for the others.
+    /// the next one if it is still pending, and the last to take a batch retires it.
     fn take(&self, at: usize) -> Result<(Arc<HeldBatch>, &AtomicUsize), IndexError> {
         let place = self.batches.partition_point(|batch| batch.end <= at);
         let batch = &self.batches[place];
         if at == batch.start + batch.len() / 2 && place + 1 < self.batches.len() {
-            self.fetch(place + 1)?;
+            self.prefetch(place + 1)?;
         }
         let contigs = self.fetch(place)?;
         if self.left[place].fetch_sub(1, Ordering::AcqRel) == 1 {
-            *lock(&self.held[place]) = None;
+            *lock(&self.held[place]) = BatchSlot::Done;
         }
         Ok((contigs, &self.stashes[place]))
     }
