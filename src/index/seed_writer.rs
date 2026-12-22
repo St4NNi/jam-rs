@@ -1558,7 +1558,8 @@ mod tests {
             locators: true,
         };
         let copied = write(directory.path(), &seeds, &multi_sets, shape);
-        let local = LocalFile::open(directory.path().join("seeds-12")).unwrap();
+        let mut local = LocalFile::open(directory.path().join("seeds-12")).unwrap();
+        local.allow_map();
         assert!(local.with_mapped(0, 8, &mut |_| {}));
         let mapped = SeedFile::open(Arc::new(local))
             .unwrap()

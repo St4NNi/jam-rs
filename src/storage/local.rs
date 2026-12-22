@@ -398,6 +398,11 @@ impl LocalFile {
         self.on_tmpfs = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn allow_map(&mut self) {
+        self.on_zfs = false;
+    }
+
     /// Lazily maps the entire immutable file once for zero-syscall `with_mapped` reads.
     fn mapped(&self) -> Option<&memmap2::Mmap> {
         if self.on_ceph || self.on_zfs || self.size == 0 {
@@ -829,7 +834,8 @@ mod tests {
         let path = directory.path().join("data");
         let data: Vec<u8> = (0..=255).cycle().take(10_000).collect();
         std::fs::write(&path, &data).unwrap();
-        let file = LocalFile::open(&path).unwrap();
+        let mut file = LocalFile::open(&path).unwrap();
+        file.allow_map();
         assert_eq!(file.size(), 10_000);
         let mut buffer = vec![0; 300];
         file.read_exact_at(9_700, &mut buffer).unwrap();
@@ -848,9 +854,14 @@ mod tests {
         assert!(!disk.is_memory_backed());
         assert!(!disk.with_warm_mapped(9700, 300, &mut |_| panic!()));
         let mut ram = LocalFile::open(&path).unwrap();
+        ram.allow_map();
         ram.on_tmpfs = true;
         assert!(ram.is_memory_backed());
         assert!(ram.with_warm_mapped(9700, 300, &mut |bytes| assert_eq!(bytes, &data[9700..])));
+        let mut zfs = LocalFile::open(&path).unwrap();
+        (zfs.on_zfs, zfs.on_tmpfs) = (true, false);
+        assert!(!zfs.with_mapped(0, 300, &mut |_| panic!()));
+        assert!(!zfs.with_warm_mapped(9700, 300, &mut |_| panic!()));
         let mut network = disk;
         network.on_ceph = true;
         network.on_tmpfs = false;
@@ -1027,7 +1038,8 @@ mod tests {
         let path = directory.path().join("mapped_data");
         let data: Vec<u8> = (0..=251).cycle().take(256_000).collect();
         std::fs::write(&path, &data).unwrap();
-        let file = LocalFile::open(&path).unwrap();
+        let mut file = LocalFile::open(&path).unwrap();
+        file.allow_map();
         // Empty file returns false for `with_mapped` without failing.
         let empty_path = directory.path().join("empty");
         std::fs::write(&empty_path, []).unwrap();
