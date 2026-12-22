@@ -713,9 +713,10 @@ impl ExactReuse {
     /// stay, as contigs of other clusters hold the same bases, such as those of rRNA operons.
     pub(crate) fn forget_cluster(&self, cluster: u64) {
         let mut freed = 0;
+        let mut spent_keys = Vec::new();
         for shard in self.classes.get().into_iter().flatten() {
-            write_lock(shard).retain(|_, list| {
-                list.retain(|class| {
+            write_lock(shard).retain(|&key, list| {
+                list.retain_mut(|class| {
                     let empty = |done: &Arc<Reused>| done.fragments.is_empty();
                     let spent = match &class.input.copied {
                         Some(key) => key.cluster == cluster,
@@ -726,11 +727,19 @@ impl ExactReuse {
                     if spent {
                         freed += class_bytes(&class.input);
                         freed += class.done.as_ref().map_or(0, |done| done.bytes());
+                        if !class.copies.is_empty() {
+                            let copies = std::mem::take(&mut class.copies);
+                            spent_keys.push((key, class.input.clone(), copies));
+                        }
                     }
                     !spent
                 });
                 !list.is_empty()
             });
+        }
+        // Other clusters may have learned keys to these classes too.
+        for (key, input, copies) in spent_keys {
+            freed += self.forget_copies(key, &input, copies);
         }
         for shard in self.copies.get().into_iter().flatten() {
             let mut copies = write_lock(shard);
@@ -1960,19 +1969,26 @@ impl ExactReuse {
             }
             class.copies
         };
-        let mut freed = class_bytes(input);
-        if let Some(copy_shards) = self.copies.get() {
-            for hash in removed_copies {
-                let mut copies = write_lock(&copy_shards[shard_of(hash)]);
-                let found = copies.find_entry(hash, |learned| {
-                    learned.key == key && std::ptr::eq(learned.input.as_ptr(), Arc::as_ptr(input))
-                });
-                if let Ok(found) = found {
-                    freed += found.remove().0.copy.bytes();
-                }
+        self.free(class_bytes(input) + self.forget_copies(key, input, removed_copies));
+    }
+
+    /// Removes the copy keys of these `hashes` that lead to the removed class of `input` with
+    /// hash `key`, and gives the bytes they held.
+    fn forget_copies(&self, key: u64, input: &Arc<ContigInput>, hashes: Vec<u64>) -> usize {
+        let Some(copy_shards) = self.copies.get() else {
+            return 0;
+        };
+        let mut freed = 0;
+        for hash in hashes {
+            let mut copies = write_lock(&copy_shards[shard_of(hash)]);
+            let found = copies.find_entry(hash, |learned| {
+                learned.key == key && std::ptr::eq(learned.input.as_ptr(), Arc::as_ptr(input))
+            });
+            if let Ok(found) = found {
+                freed += found.remove().0.copy.bytes();
             }
         }
-        self.free(freed);
+        freed
     }
 }
 

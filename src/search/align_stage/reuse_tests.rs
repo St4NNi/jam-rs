@@ -531,6 +531,64 @@ fn empty_results_bounded() {
     );
 }
 
+/// A class that goes with a decided cluster, as it aligned nothing or held a part of a contig,
+/// takes the copy keys of other clusters along, so these give every byte back and learn anew.
+#[test]
+fn shared_keys_forgotten() {
+    use super::reuse::{ClaimKind, ContigInput, CopyInput, ExactReuse, Reused};
+    use crate::test_support::fragment;
+    let copy = |cluster: u64| CopyInput {
+        at_start: false,
+        spans: std::iter::once(0..4).collect(),
+        at_end: vec![false],
+        key: crate::index::ExactKey {
+            cluster,
+            copies: Vec::new(),
+        },
+    };
+    let read = || {
+        Some(ContigInput {
+            at_start: false,
+            spans: std::iter::once(0..4).collect(),
+            at_end: vec![false],
+            copied: None,
+            proven: Vec::new(),
+            bases: vec![b"ACGT".to_vec()],
+        })
+    };
+    for fragments in [Vec::new(), vec![fragment(0, &[(0, 4)], "4=")]] {
+        let reuse = ExactReuse::new(1 << 20);
+        let align = |cluster: u64| {
+            let ClaimKind::Lead(mut lead) = reuse.claim_copy(copy(cluster), None, read).kind else {
+                panic!("cluster {cluster} leads the class");
+            };
+            lead.tie(Some(cluster));
+            lead.fill(Reused {
+                base: 0,
+                prepare_work: Default::default(),
+                reach: None,
+                prepared_bytes: 0,
+                fragments: fragments.clone(),
+                charges: Vec::new(),
+                finish_work: Default::default(),
+                needed: 0,
+            });
+        };
+        align(1);
+        let shared = reuse.claim_copy(copy(2), None, read);
+        assert!(matches!(shared.kind, ClaimKind::Hit(_)));
+        assert!(reuse.knows(&copy(1)) && reuse.knows(&copy(2)));
+        reuse.forget_cluster(1);
+        assert_eq!(reuse.held_bytes(), 0);
+        align(2);
+        assert!(reuse.knows(&copy(2)));
+        let known = reuse.claim_copy(copy(2), None, || panic!("a known key reads no bases"));
+        assert!(matches!(known.kind, ClaimKind::Hit(_)));
+        reuse.forget_cluster(2);
+        assert_eq!(reuse.held_bytes(), 0);
+    }
+}
+
 /// Clonal entries of one contig that the query aligns to, each between bystander contigs of its
 /// own that the flanks reach: the bystanders are proven empty and claim nothing, while the
 /// clonal contigs still share their result, and every result equals the search without reuse.
