@@ -98,8 +98,7 @@ struct Slot {
 pub(crate) struct SetCounter {
     arena: Vec<u8>,
     slots: Vec<Slot>,
-    /// Half of the hash of each posting, so that neither growth nor a merge hashes it again. The
-    /// budget leaves them out: it settles which postings a shard names.
+    /// Half of the hash of each posting, so that neither growth nor a merge hashes it again.
     hashes: Vec<u32>,
     index: HashTable<u32>,
     /// Optional 64-bit hash pre-filter for count-1 postings not admitted on first sight.
@@ -143,12 +142,13 @@ impl SetCounter {
         }
     }
 
-    /// Bytes that the counter allocated within its budget: its arena, slots, index and optional
-    /// pre-filter.
+    /// Bytes that the counter allocated within its budget: its arena, slots, hashes, index and
+    /// optional pre-filter.
     pub(crate) fn held_bytes(&self) -> usize {
         let slots = self.slots.capacity() * size_of::<Slot>();
+        let hashes = self.hashes.capacity() * size_of::<u32>();
         let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
-        self.arena.capacity() + slots + self.index.allocation_size() + seen
+        self.arena.capacity() + slots + hashes + self.index.allocation_size() + seen
     }
 
     /// Whether a new posting of `bytes` keeps the counter within its budget, with each of its
@@ -156,12 +156,13 @@ impl SetCounter {
     fn fits(&self, bytes: usize) -> bool {
         let arena = grown(self.arena.len(), self.arena.capacity(), bytes);
         let slots = grown(self.slots.len(), self.slots.capacity(), 1) * size_of::<Slot>();
+        let hashes = grown(self.hashes.len(), self.hashes.capacity(), 1) * size_of::<u32>();
         let index = match self.index.len() < self.index.capacity() {
             true => self.index.allocation_size(),
             false => (2 * self.index.allocation_size()).max(64),
         };
         let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
-        arena + slots + index + seen <= self.budget.saturating_add(self.lone)
+        arena + slots + hashes + index + seen <= self.budget.saturating_add(self.lone)
     }
 
     fn bytes(&self, slot: &Slot) -> &[u8] {
@@ -207,7 +208,7 @@ impl SetCounter {
 
     /// [`SetCounter::add_hashed`] for a posting that the counter does not hold.
     fn add_new(&mut self, posting: &[u8], half: u32, (count, known): (u32, bool)) {
-        let taken = posting.len() + size_of::<Slot>();
+        let taken = posting.len() + size_of::<Slot>() + size_of::<u32>();
         let mut effective = count + u32::from(known);
         let roomy = self.lone.saturating_add(taken) <= self.lone_budget;
         if let Some(seen) = self.seen.as_mut()
@@ -226,6 +227,7 @@ impl SetCounter {
                 };
                 let base = self.arena.capacity()
                     + self.slots.capacity() * size_of::<Slot>()
+                    + self.hashes.capacity() * size_of::<u32>()
                     + self.index.allocation_size();
                 let budget = self.budget.saturating_add(self.lone);
                 if next_seen <= self.budget / 2 && base + next_seen <= budget {
@@ -248,6 +250,8 @@ impl SetCounter {
         self.arena.reserve_exact(room - self.arena.len());
         let room = grown(self.slots.len(), self.slots.capacity(), 1);
         self.slots.reserve_exact(room - self.slots.len());
+        let room = grown(self.hashes.len(), self.hashes.capacity(), 1);
+        self.hashes.reserve_exact(room - self.hashes.len());
         let slot = self.slots.len() as u32;
         self.slots.push(Slot {
             start: self.arena.len() as u64,
@@ -1145,5 +1149,25 @@ mod tests {
             }
         });
         assert_eq!(block.heap_bytes(), before);
+    }
+
+    /// `held_bytes` accounts for every allocated buffer of the counter, including `hashes`, and
+    /// stays within the configured admission budget.
+    #[test]
+    fn held_includes_hashes() {
+        let mut draws = rng(0x4a54);
+        let budget = 16 << 10;
+        let mut counter = SetCounter::with_seen(budget);
+        for posting in postings(&mut draws, 400, 12) {
+            counter.add(&posting, 2);
+            let actual = counter.arena.capacity()
+                + counter.slots.capacity() * size_of::<Slot>()
+                + counter.hashes.capacity() * size_of::<u32>()
+                + counter.index.allocation_size()
+                + counter.seen.as_ref().map_or(0, HashTable::allocation_size);
+            assert_eq!(counter.held_bytes(), actual);
+            assert!(counter.held_bytes() <= budget);
+        }
+        assert!(counter.hashes.capacity() > 0);
     }
 }
