@@ -327,8 +327,6 @@ pub(super) fn stride_phase(span: CopySpan, a: u64, stride: u64) -> Option<u8> {
 pub(crate) struct ExactReuse {
     /// Lazily initialized sharded class tables; lock order is strictly `classes` before `copies`.
     classes: OnceLock<Box<[RwLock<ClassMap>]>>,
-    /// Whether any class was claimed by its copy key alone, which only its own cluster can hit.
-    has_keyed: AtomicBool,
     /// Lazily initialized copy-key tables: equal keys hold equal bases without reading.
     copies: OnceLock<Box<[RwLock<HashTable<Learned>>]>>,
     /// Whether any copy key has been learned into `copies`, skipping lock probes when empty.
@@ -453,7 +451,6 @@ impl ExactReuse {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
             classes: OnceLock::new(),
-            has_keyed: AtomicBool::new(false),
             copies: OnceLock::new(),
             has_copies: AtomicBool::new(false),
             empties: OnceLock::new(),
@@ -661,7 +658,6 @@ impl ExactReuse {
                 self.free(freed);
             }
         }
-        self.has_keyed.store(false, Ordering::Relaxed);
         if let Some(shards) = self.copies.get() {
             for shard in shards {
                 let copies = std::mem::take(&mut *write_lock(shard));
@@ -710,20 +706,23 @@ impl ExactReuse {
     }
 
     /// Lets go of what only members of cluster `cluster` can use once a search has decided the last
-    /// of them. Classes claimed by bases stay: contigs of other clusters hold the same bases.
+    /// of them, and of all contigs that aligned nothing. Classes claimed by bases that did align
+    /// stay, as contigs of other clusters hold the same bases, such as those of rRNA operons.
     pub(crate) fn forget_cluster(&self, cluster: u64) {
         let mut freed = 0;
-        let keyed = self.has_keyed.load(Ordering::Relaxed);
-        for shard in self.classes.get().into_iter().flatten().filter(|_| keyed) {
+        for shard in self.classes.get().into_iter().flatten() {
             write_lock(shard).retain(|_, list| {
                 list.retain(|class| {
-                    let key = class.input.copied.as_ref();
-                    let owned = key.is_some_and(|key| key.cluster == cluster);
-                    if owned {
+                    let empty = |done: &Arc<Reused>| done.fragments.is_empty();
+                    let spent = match &class.input.copied {
+                        Some(key) => key.cluster == cluster,
+                        None => class.done.as_ref().is_some_and(empty),
+                    };
+                    if spent {
                         freed += class_bytes(&class.input);
                         freed += class.done.as_ref().map_or(0, |done| done.bytes());
                     }
-                    !owned
+                    !spent
                 });
                 !list.is_empty()
             });
@@ -1869,9 +1868,6 @@ impl ExactReuse {
                             done: None,
                             copies: Vec::new(),
                         };
-                        if input.copied.is_some() {
-                            self.has_keyed.store(true, Ordering::Relaxed);
-                        }
                         classes.entry(key).or_default().push(class);
                         let lead = ClaimKind::Lead(Lead {
                             reuse: self,
@@ -2203,30 +2199,36 @@ mod tests {
         assert!(!reuse.knows(&copy(7)));
     }
 
-    /// A decided cluster takes along its copy keys and the classes that these alone claim, while
-    /// classes claimed by bases stay for contigs of other clusters that hold the same bases.
+    /// A decided cluster takes along its copy keys, the classes that these alone claim and every
+    /// contig that aligned nothing, while aligned classes claimed by bases stay for contigs of
+    /// other clusters that hold the same bases, as does a class that is still being aligned.
     #[test]
     fn bases_outlive_clusters() {
         let reuse = ExactReuse::new(1 << 20);
-        let first = reuse.claim_copy(copy(7), Some(input(b"ACGT")), || None);
-        let ClaimKind::Lead(lead) = first.kind else {
-            panic!("the first claim leads");
+        let aligned = || Reused {
+            fragments: vec![crate::test_support::fragment(0, &[(0, 4)], "4=")],
+            ..reused()
         };
-        lead.fill(reused());
-        for cluster in [7, 8] {
-            let ClaimKind::Lead(lead) = reuse.claim_key(copy(cluster)).kind else {
-                panic!("a new key leads");
-            };
-            lead.fill(reused());
-        }
+        let lead = |claim: Claim<'_>, done: Reused| match claim.kind {
+            ClaimKind::Lead(lead) => lead.fill(done),
+            _ => panic!("the first claim leads"),
+        };
+        let first = reuse.claim_copy(copy(7), Some(input(b"ACGT")), || None);
+        lead(first, aligned());
+        lead(reuse.claim(input(b"TTTT")), reused());
+        lead(reuse.claim_key(copy(7)), aligned());
+        lead(reuse.claim_key(copy(8)), aligned());
+        let open = reuse.claim(input(b"GGGG"));
         reuse.forget_cluster(7);
         assert!(!reuse.knows(&copy(7)));
-        let kept = |claim: Claim<'_>| matches!(claim.kind, ClaimKind::Hit(_));
-        assert!(kept(reuse.claim(input(b"ACGT"))) && kept(reuse.claim_key(copy(8))));
-        assert!(!kept(reuse.claim_key(copy(7))));
-        let classes = class_bytes(&input(b"ACGT")) + class_bytes(&ContigInput::keyed(copy(8)));
-        let held = classes + 2 * reused().bytes();
+        let hits = |claim: Claim<'_>| matches!(claim.kind, ClaimKind::Hit(_));
+        assert!(hits(reuse.claim(input(b"ACGT"))) && hits(reuse.claim_key(copy(8))));
+        assert!(matches!(reuse.claim(input(b"GGGG")).kind, ClaimKind::Busy));
+        drop(open);
+        let kept = class_bytes(&input(b"ACGT")) + class_bytes(&ContigInput::keyed(copy(8)));
+        let held = kept + 2 * aligned().bytes();
         assert_eq!(reuse.held.load(Ordering::Relaxed), held);
+        assert!(!hits(reuse.claim(input(b"TTTT"))) && !hits(reuse.claim_key(copy(7))));
     }
 
     /// Copy keys are kept only while they fit the budget, which the reuse never passes, and
