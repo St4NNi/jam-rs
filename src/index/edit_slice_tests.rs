@@ -263,8 +263,8 @@ fn packed_words_exact() {
     }
     let mut script = Script::default();
     expected.iter().for_each(|&edit| script.push(edit));
-    script.shrink();
-    assert!(script.edits().eq(expected));
+    let finished = script.finish();
+    assert!(script.is_empty() && finished.edits().eq(expected));
     let words: [u64; 64] = std::array::from_fn(|_| random.random());
     let mut turned = words;
     turn_bits(&mut turned);

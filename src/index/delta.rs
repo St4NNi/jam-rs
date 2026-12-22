@@ -5852,6 +5852,7 @@ impl Draft {
         most: u32,
     ) -> Result<(), IndexError> {
         let gaps = self.short_gaps(u64::from(most))?;
+        let mut script = Script::default();
         if gaps.is_empty() {
             return Ok(());
         }
@@ -5861,9 +5862,7 @@ impl Draft {
         for gap in gaps {
             let (own, rest) = codes.split_at(gap.length as usize);
             codes = rest;
-            let mut script = Script::default();
             script.insert(0, own);
-            script.shrink();
             self.pieces.push(Drafted {
                 record: Piece {
                     member: self.member,
@@ -5874,7 +5873,7 @@ impl Draft {
                     rep_length: 0,
                     reverse: false,
                 },
-                script,
+                script: script.finish(),
                 literal: false,
                 novel_owner: false,
             });
@@ -6395,8 +6394,7 @@ fn push_delta_seed(
 }
 
 thread_local! {
-    static STRIPE_SEEDS: RefCell<(Vec<Seed>, Vec<Seed>, Vec<Seed>)> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static STRIPE_SEEDS: RefCell<[Vec<Seed>; 4]> = const { RefCell::new([const { Vec::new() }; 4]) };
 }
 
 /// 4-stripe AVX2 FracMinHash scanner matching `mix_delta` bit for bit across all 4 `u64` lanes.
@@ -6445,9 +6443,8 @@ unsafe fn scan_delta_avx2(
     };
     // Taken out of the thread rather than borrowed in a closure, which would keep the state of
     // every step in memory instead of in registers.
-    let (mut s1, mut s2, mut s3) = STRIPE_SEEDS.take();
-    [&mut s1, &mut s2, &mut s3].into_iter().for_each(Vec::clear);
-    let stripes = [&mut *out, &mut s1, &mut s2, &mut s3];
+    let mut stripes = STRIPE_SEEDS.take();
+    stripes.iter_mut().for_each(Vec::clear);
     // Hits are rare and come at random, so the steps of a batch only mark them: a branch at each
     // step would cost more than its hash.
     let mut kept = [[_mm256_setzero_si256(); 2]; SCAN_BATCH];
@@ -6479,7 +6476,10 @@ unsafe fn scan_delta_avx2(
             *kept = [h, _mm256_or_si256(canon, _mm256_and_si256(rev_lt, vsign))];
         }
         while hits != 0 {
-            let (at, lane) = (hits.trailing_zeros() as usize / 4, hits.trailing_zeros() % 4);
+            let (at, lane) = (
+                hits.trailing_zeros() as usize / 4,
+                hits.trailing_zeros() % 4,
+            );
             hits &= hits - 1;
             let [h, canon] = kept[at].map(|vector| {
                 let mut lanes = [0u64; 4];
@@ -6488,14 +6488,13 @@ unsafe fn scan_delta_avx2(
                 lanes[lane as usize]
             });
             let (pos, reverse) = (lane as usize * step + from + at, canon >> 63 != 0);
-            let (canon, stripe) = (canon & !(1 << 63), &mut *stripes[lane as usize]);
+            let (canon, stripe) = (canon & !(1 << 63), &mut stripes[lane as usize]);
             push_delta_seed(h, canon, pos, reverse, hom_mask, di_mask, stripe);
         }
     }
-    for stripe in [&mut s1, &mut s2, &mut s3] {
-        out.append(stripe);
-    }
-    STRIPE_SEEDS.set((s1, s2, s3));
+    out.reserve(stripes.iter().map(Vec::len).sum::<usize>() + total % 4);
+    stripes.iter_mut().for_each(|stripe| out.append(stripe));
+    STRIPE_SEEDS.set(stripes);
     let mut f_arr = [0u64; 4];
     let mut r_arr = [0u64; 4];
     // SAFETY: each array is 32 bytes writable.
@@ -6577,7 +6576,7 @@ fn scan_delta_cut(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
         let c1 = &codes[step + k - 1..step + k - 1 + step];
         let c2 = &codes[2 * step + k - 1..2 * step + k - 1 + step];
         let c3 = &codes[3 * step + k - 1..3 * step + k - 1 + step];
-        STRIPE_SEEDS.with_borrow_mut(|(s1, s2, s3)| {
+        STRIPE_SEEDS.with_borrow_mut(|[s1, s2, s3, _]| {
             s1.clear();
             s2.clear();
             s3.clear();
@@ -7539,7 +7538,8 @@ fn extend_left(
 ) -> (u64, Vec<Change>) {
     let reach = (member - floor).min(rep);
     let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
-    let mut seen = Vec::new();
+    // Most segments change more than the few that a list first has room for.
+    let mut seen = Vec::with_capacity(16);
     let mut step = 0u64;
     while step < reach {
         if step + 8 <= reach {
@@ -7804,6 +7804,7 @@ fn cut_segment(
     let mut pieces = Vec::new();
     let (mut cursor, mut next) = (member.start, 0usize);
     let mut start = rep.start;
+    let mut script = Script::default();
     while start < rep.end {
         let cut = if reverse {
             // Oriented position o is reference position offset + length - 1 - o.
@@ -7814,7 +7815,6 @@ fn cut_segment(
         };
         let end = cut.min(rep.end);
         let (piece_start, mut last) = (cursor, start);
-        let mut script = Script::default();
         while let Some(change) = changes.get(next).cloned() {
             let inside = change.at < end
                 || (change.at == end
@@ -7854,7 +7854,6 @@ fn cut_segment(
             next += 1;
         }
         cursor += end - last;
-        script.shrink();
         let member_bases = cursor - piece_start;
         let rep_start = offset + if reverse { length - end } else { start };
         let mut drafted = Drafted {
@@ -7867,7 +7866,7 @@ fn cut_segment(
                 rep_length: (end - start) as u32,
                 reverse,
             },
-            script,
+            script: script.finish(),
             literal: false,
             novel_owner: false,
         };
@@ -8117,7 +8116,6 @@ fn seamless(a: &KeptSpan, b: &KeptSpan) -> bool {
 
 /// Where the pieces of a member (entry coordinates) do not copy the reference: the bases that
 /// they change or insert, and the places between two bases where they skip reference bases.
-#[derive(Default)]
 struct Breaks {
     changed: Vec<Range<u64>>,
     skips: Vec<u64>,
@@ -8170,9 +8168,12 @@ fn member_tiles(
     table: &ContigTable,
     tile: u64,
 ) -> (Vec<u32>, Vec<u32>, Vec<u8>) {
-    let mut cells = Vec::new();
-    let mut kept = Vec::new();
-    let mut breaks = Breaks::default();
+    let mut cells = Vec::with_capacity(2 * pieces.len());
+    let mut kept = Vec::with_capacity(pieces.len());
+    let mut breaks = Breaks {
+        changed: Vec::with_capacity(pieces.iter().map(|piece| piece.script.words()).sum()),
+        skips: Vec::new(),
+    };
     for piece in pieces.iter().filter(|piece| !piece.literal) {
         let span = piece.entry_span(table);
         if span.is_empty() {

@@ -95,9 +95,16 @@ impl Script {
         self.0.is_empty()
     }
 
-    /// Gives back the room for more edits.
-    pub(super) fn shrink(&mut self) {
-        self.0.shrink_to_fit();
+    /// The words of the edits, at least one each.
+    pub(super) fn words(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Gives the edits in just the room they take, and starts anew in the buffer they grew in.
+    pub(super) fn finish(&mut self) -> Self {
+        let edits = Self(self.0.as_slice().to_vec());
+        self.0.clear();
+        edits
     }
 
     pub(super) fn edits(&self) -> impl Iterator<Item = Edit<'_>> {
@@ -157,7 +164,8 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
     let mut order: Vec<&SlicePiece<'_>> = pieces.iter().collect();
     order.sort_unstable_by_key(|piece| (piece.member, piece.start));
     // Each taken site above the piece that takes it, so that both sort as one number.
-    let mut taken: Vec<u64> = Vec::new();
+    let words = pieces.iter().map(|piece| piece.script.words()).sum();
+    let mut taken: Vec<u64> = Vec::with_capacity(words);
     let room = 2 * pieces.len();
     let [mut tags, mut members, mut starts, mut lengths, mut places] =
         [(); 5].map(|()| Vec::with_capacity(room));
@@ -222,14 +230,14 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
         tags.push(tag);
     }
     taken.sort_unstable();
-    let mut sites = Vec::new();
+    let mut sites = Vec::with_capacity(2 * taken.len());
     let firsts = tags.iter().map(|tag| tag & SAME == 0);
     let spans = (order.iter()).map(|piece| (piece.rep_start, piece.rep_length));
     let (lanes, lane_count) = assign_lanes(firsts.zip(spans.clone()));
     let mut cover = Cover::new(spans.zip(&lanes), lane_count);
     let mut patterns = Patterns::new(lane_count.div_ceil(64));
     let mut row = vec![0u64; lane_count.div_ceil(64)];
-    let (mut uses, mut before) = (Vec::new(), 0u32);
+    let (mut uses, mut before) = (Vec::with_capacity(taken.len()), 0u32);
     for takers in taken.chunk_by(|a, b| a >> 32 == b >> 32) {
         let site = (takers[0] >> 32) as u32;
         let position = site >> 2;
