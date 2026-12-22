@@ -3394,32 +3394,32 @@ fn certified_tiles_sound() {
     )
     .unwrap();
     // Entry 0 certifies <= 4 tiles and refuses > 4 tiles.
-    let (id, tiles, count) = cluster.certified_tiles(0, 100..12_000).unwrap();
+    let (id, tiles, count) = cluster.certified_tiles((0, None), 100..12_000).unwrap();
     assert_eq!(id, cluster.id());
     assert_eq!(&tiles[..count], &[0, 1, 2]);
-    assert!(cluster.certified_tiles(0, 0..20_000).is_none());
+    assert!(cluster.certified_tiles((0, None), 0..20_000).is_none());
     // Member 1 (exact fwd) and Member 2 (exact rev) certify <= 4 tiles with ZERO slice decodes!
-    let (id1, t1, c1) = cluster.certified_tiles(1, 100..12_000).unwrap();
+    let (id1, t1, c1) = cluster.certified_tiles((1, None), 100..12_000).unwrap();
     assert_eq!(id1, cluster.id());
     assert_eq!(&t1[..c1], &[0, 1, 2]);
-    assert!(cluster.certified_tiles(1, 0..20_000).is_none());
-    let (id2, t2, c2) = cluster.certified_tiles(2, 100..12_000).unwrap();
+    assert!(cluster.certified_tiles((1, None), 0..20_000).is_none());
+    let (id2, t2, c2) = cluster.certified_tiles((2, None), 100..12_000).unwrap();
     assert_eq!(id2, cluster.id());
     assert!((1..=4).contains(&c2) && t2[c2 - 1] - t2[0] + 1 == c2);
     // SNP (3), deletion (4), insertion (5), ambiguity run (6), and literal (7) around offset 6000
     // MUST return None for any window touching row 1 (4096..8192).
     for m in 3..=7 {
         assert!(
-            cluster.certified_tiles(m, 5_500..6_500).is_none(),
+            cluster.certified_tiles((m, None), 5_500..6_500).is_none(),
             "member {m} must not certify edited/literal/ambiguous row"
         );
         assert!(
-            cluster.certified_tiles(m, 1_000..10_000).is_none(),
+            cluster.certified_tiles((m, None), 1_000..10_000).is_none(),
             "member {m} spanning edited/literal/ambiguous row must fail"
         );
     }
     // Ambiguous member (6) still certifies clean row 0 (0..4096).
-    assert!(cluster.certified_tiles(6, 100..3_000).is_some());
+    assert!(cluster.certified_tiles((6, None), 100..3_000).is_some());
     // No slice was decoded during any certified_tiles call.
     for t in 0..cluster.rep_at.len() {
         assert!(cluster.cached_slice(Block::Slice(t, 0)).is_none());
@@ -3457,10 +3457,10 @@ fn certified_tiles_sound() {
         slot_cache,
     )
     .unwrap();
-    assert!(pack.certified_tiles(0, 0..8_000).is_some());
-    assert!(pack.certified_tiles(1, 0..8_000).is_some());
-    assert!(pack.certified_tiles(2, 0..8_000).is_some());
-    assert!(pack.certified_tiles(3, 4_500..5_500).is_none());
+    assert!(pack.certified_tiles((0, None), 0..8_000).is_some());
+    assert!(pack.certified_tiles((1, None), 0..8_000).is_some());
+    assert!(pack.certified_tiles((2, None), 0..8_000).is_some());
+    assert!(pack.certified_tiles((3, None), 4_500..5_500).is_none());
     // No Block::Slice was decoded for slot pack certification.
     for t in 0..pack.rep_at.len() {
         assert!(pack.cached_slice(Block::Slice(t, 0)).is_none());

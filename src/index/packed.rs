@@ -2084,12 +2084,17 @@ struct ClusterMember {
     local: usize,
     spans: BTreeMap<u64, Arc<[u8]>>,
     order: Box<[u32]>,
-    /// Keeps the directory page of the entry decoded while the entry is open, also when the
-    /// decoded cache has no room for it.
-    _page: Arc<DirPage>,
+    /// The directory page of the entry, held while the entry is open so that no window looks it
+    /// up, also when the decoded cache has no room for it.
+    page: Arc<DirPage>,
 }
 
 impl ClusterMember {
+    /// The entry in its cluster with the page held for it.
+    fn place(&self) -> (usize, Option<&DirPage>) {
+        (self.local, Some(&self.page))
+    }
+
     /// Bases `range` (entry coordinates) from the bases read ahead when they hold all of them,
     /// else from the cluster.
     fn read(
@@ -2107,7 +2112,7 @@ impl ClusterMember {
             );
             return Ok(());
         }
-        self.cluster.read_bases_lits(self.local, range, lits, out)
+        (self.cluster).read_bases_lits(self.place(), range, lits, out)
     }
 }
 
@@ -2188,7 +2193,7 @@ impl PackedSequence {
                 local,
                 spans: BTreeMap::new(),
                 order,
-                _page: page,
+                page,
             }),
             mixed: None,
             lits: OnceLock::new(),
@@ -3042,14 +3047,14 @@ impl PackedSequence {
         if let Some(member) = &self.cluster {
             return member
                 .cluster
-                .lend_literal(member.local, absolute, visit)
+                .lend_literal(member.place(), absolute, visit)
                 .ok()?;
         }
         let (pack, slot) = self
             .mixed
             .as_ref()?
             .open_slot(contig, bounds.end - bounds.start)?;
-        pack.lend_literal(slot, range, visit).ok()?
+        pack.lend_literal((slot, None), range, visit).ok()?
     }
 
     /// Lends an already-resolved reference `range` (with strand `reverse`) of `cluster` from
@@ -3137,10 +3142,10 @@ impl PackedSequence {
             return None;
         }
         let (pack, slot, start) = match (&self.cluster, &self.mixed) {
-            (Some(member), _) => (member.cluster.clone(), member.local, bounds.start),
+            (Some(member), _) => (member.cluster.clone(), member.place(), bounds.start),
             (None, Some(mixed)) => {
                 let (pack, slot) = mixed.open_slot(contig, bounds.end - bounds.start)?;
-                (pack, slot, 0)
+                (pack, (slot, None), 0)
             }
             (None, None) => return None,
         };
@@ -3209,13 +3214,13 @@ impl PackedSequence {
             return None;
         }
         if let Some(member) = &self.cluster {
-            return member.cluster.certified_tiles(member.local, absolute);
+            return member.cluster.certified_tiles(member.place(), absolute);
         }
         let (pack, slot) = self
             .mixed
             .as_ref()?
             .open_slot(contig, bounds.end - bounds.start)?;
-        pack.certified_tiles(slot, range.clone())
+        pack.certified_tiles((slot, None), range.clone())
     }
 
     /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
@@ -3278,7 +3283,7 @@ impl PackedSequence {
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
         if let Some((pack, slot)) = mixed.slot_of(contig, length)? {
-            return pack.read_slot_lits(slot, inner, self.lits.get().map(Arc::as_ref), out);
+            return pack.read_slot_lits((slot, None), inner, self.lits.get().map(Arc::as_ref), out);
         }
         let start = mixed.placement.local_start(&self.table, contig)?;
         self.read_frames(start + inner.start..start + inner.end, out)?;
@@ -3577,7 +3582,7 @@ impl PackedSequence {
                 ..range.end.min(bounds.end) - bounds.start;
             if let Some((pack, slot)) = mixed.slot_of(contig, bounds.end - bounds.start)? {
                 pack.read_slot_lits(
-                    slot,
+                    (slot, None),
                     inner,
                     self.lits.get().map(Arc::as_ref),
                     &mut slot_bases,

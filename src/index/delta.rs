@@ -930,7 +930,7 @@ fn verify_encoded(encoded: EncodedCluster, checks: &[Check]) -> Result<EncodedCl
             let length = cluster.slot_len(entry)?;
             for start in (0..length).step_by(DIGEST_STEP) {
                 let end = (start + DIGEST_STEP as u64).min(length);
-                cluster.read_slot_lits(entry, start..end, None, bases)?;
+                cluster.read_slot_lits((entry, None), start..end, None, bases)?;
                 fill_base_codes(bases, codes);
                 digest.write(codes);
             }
@@ -1334,6 +1334,23 @@ pub(crate) struct DirPage {
     slices: PageSlices,
     contigs: Option<PageContigs>,
     bytes: usize,
+}
+
+/// A directory page that an open entry holds, or one from the decoded cache.
+enum NearPage<'a> {
+    Held(&'a DirPage),
+    Kept(Arc<DirPage>),
+}
+
+impl std::ops::Deref for NearPage<'_> {
+    type Target = DirPage;
+
+    fn deref(&self) -> &DirPage {
+        match self {
+            Self::Held(page) => page,
+            Self::Kept(page) => page,
+        }
+    }
 }
 
 impl DirPage {
@@ -2343,6 +2360,20 @@ impl ClusterSequence {
         }
     }
 
+    /// As `page_for`, from page `held` of an open entry when it is that one, which takes neither a
+    /// lookup nor a count that other threads share.
+    fn page_near<'a>(
+        &self,
+        slot: usize,
+        read: bool,
+        held: Option<&'a DirPage>,
+    ) -> Result<Option<NearPage<'a>>, IndexError> {
+        match held.filter(|page| slot > 0 && page.local(slot).is_ok()) {
+            Some(page) => Ok(Some(NearPage::Held(page))),
+            None => Ok(self.page_for(slot, read)?.map(NearPage::Kept)),
+        }
+    }
+
     /// The page of member `slot`, read when `read` is set; `None` for the representative, whose
     /// bases need none, and for a page that is not decoded otherwise.
     fn page_for(&self, slot: usize, read: bool) -> Result<Option<Arc<DirPage>>, IndexError> {
@@ -2618,20 +2649,26 @@ impl ClusterSequence {
         range: Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        self.read_bases_lits(entry, range, None, out)
+        self.read_bases_lits((entry, None), range, None, out)
     }
 
     /// As `read_bases`, consulting optional per-entry prefetched literal tiles before I/O.
     pub(crate) fn read_bases_lits(
         &self,
-        entry: usize,
+        (entry, held): (usize, Option<&DirPage>),
         range: Range<u64>,
         lits: Option<&LitTiles>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        self.read_slot_lits(entry, range.clone(), lits, out)?;
+        self.read_slot_lits((entry, held), range.clone(), lits, out)?;
         if self.form == Form::Contigs {
-            for run in self.table(entry)?.runs_in(range.clone()) {
+            let near =
+                held.and_then(|page| page.contigs.as_ref()?.tables.get(page.shape_at(entry)));
+            let table = match near {
+                Some(table) => table,
+                None => &self.table(entry)?,
+            };
+            for run in table.runs_in(range.clone()) {
                 let from = run.start.max(range.start) - range.start;
                 let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
                 out[from as usize..to as usize].fill(run.byte);
@@ -2669,13 +2706,13 @@ impl ClusterSequence {
         range: Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        self.read_slot_lits(slot, range, None, out)
+        self.read_slot_lits((slot, None), range, None, out)
     }
 
     /// As `read_slot`, consulting optional per-entry prefetched literal tiles before I/O.
     pub(crate) fn read_slot_lits(
         &self,
-        slot: usize,
+        (slot, held): (usize, Option<&DirPage>),
         range: Range<u64>,
         lits: Option<&LitTiles>,
         out: &mut Vec<u8>,
@@ -2684,7 +2721,7 @@ impl ClusterSequence {
         if slot >= self.entry_count {
             return Err(IndexError::NoEntry(slot as u32));
         }
-        let page = self.page_for(slot, true)?;
+        let page = self.page_near(slot, true, held)?;
         let bases = self.slot_bases(slot, page.as_deref())?;
         if range.start > range.end || range.end > bases {
             return Err(IndexError::Input(format!(
@@ -3242,12 +3279,16 @@ impl ClusterSequence {
         slot: usize,
         range: Range<u64>,
     ) -> Result<Option<ExactSpan>, IndexError> {
-        self.copied_span(slot, range, true)
+        self.copied_span((slot, None), range, true)
     }
 
     /// As `exact_slot_span`, from local bytes or decoded slices alone: `None` when a slice it
     /// needs is neither, or on any failure, which a read of the bases then reports.
-    pub(crate) fn resident_span(&self, slot: usize, range: Range<u64>) -> Option<ExactSpan> {
+    pub(crate) fn resident_span(
+        &self,
+        slot: (usize, Option<&DirPage>),
+        range: Range<u64>,
+    ) -> Option<ExactSpan> {
         self.copied_span(slot, range, self.local).ok().flatten()
     }
 
@@ -3256,17 +3297,18 @@ impl ClusterSequence {
     /// rows have `CERT_EXACT` and all but the first `CERT_CONT`.
     pub(crate) fn certified_tiles(
         &self,
-        entry: usize,
+        (entry, held): (usize, Option<&DirPage>),
         range: Range<u64>,
     ) -> Option<(u64, [usize; 4], usize)> {
         if range.is_empty() || entry >= self.entry_count {
             return None;
         }
         // A remote cluster gives no certificate for a page that it would have to read.
-        let page = match self.page_of(entry) {
-            Some(page) if self.local => Some(self.dir_page(page).ok()?),
-            Some(page) => Some(self.cached_page(page)?),
-            None => None,
+        let page = match (held, self.page_of(entry)) {
+            (Some(page), _) => Some(NearPage::Held(page)),
+            (_, Some(page)) if self.local => Some(NearPage::Kept(self.dir_page(page).ok()?)),
+            (_, Some(page)) => Some(NearPage::Kept(self.cached_page(page)?)),
+            (_, None) => None,
         };
         let contigs = page.as_ref().and_then(|page| {
             let tables = &page.contigs.as_ref()?.tables;
@@ -3332,14 +3374,14 @@ impl ClusterSequence {
     /// As `exact_slot_span`; with `read` unset, slices missing from the decoded cache give `None`.
     fn copied_span(
         &self,
-        slot: usize,
+        (slot, held): (usize, Option<&DirPage>),
         range: Range<u64>,
         read: bool,
     ) -> Result<Option<ExactSpan>, IndexError> {
         if slot >= self.entry_count {
             return Err(IndexError::NoEntry(slot as u32));
         }
-        let page = self.page_for(slot, read)?;
+        let page = self.page_near(slot, read, held)?;
         if slot > 0 && page.is_none() {
             return Ok(None);
         }
@@ -3480,7 +3522,7 @@ impl ClusterSequence {
                 if !can_lend {
                     return Ok(None);
                 }
-                let Some(span) = self.copied_span(slot, range, self.local)? else {
+                let Some(span) = self.copied_span((slot, None), range, self.local)? else {
                     return Ok(None);
                 };
                 span
@@ -3493,14 +3535,14 @@ impl ClusterSequence {
     /// literal tiles when one literal span holds all of `range` across at most `LEND_TILES` tiles.
     pub(crate) fn lend_literal<T>(
         &self,
-        slot: usize,
+        (slot, held): (usize, Option<&DirPage>),
         range: Range<u64>,
         visit: impl FnOnce(CleanPackedView<'_>) -> T,
     ) -> Result<Option<T>, IndexError> {
         if slot == 0 || slot >= self.entry_count || range.is_empty() {
             return Ok(None);
         }
-        let page = self.page_for(slot, self.local)?;
+        let page = self.page_near(slot, self.local, held)?;
         if page.is_none() {
             return Ok(None);
         }
