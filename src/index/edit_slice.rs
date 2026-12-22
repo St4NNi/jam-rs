@@ -906,14 +906,18 @@ impl<'a> Values<'a> {
     }
 }
 
-/// Appends `value` as a LEB128 varint.
+/// Appends `value` as a LEB128 varint; one byte in most cases, which takes no loop.
 #[inline]
-pub(super) fn put(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push(value as u8 | 0x80);
-        value >>= 7;
+pub(super) fn put(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
     }
-    out.push(value as u8);
+    // Encoded in place, as copying a buffer of varying length takes longer than the encoding.
+    let at = out.len();
+    out.extend_from_slice(&[0; 10]);
+    let used = value.encode_var(&mut out[at..]);
+    out.truncate(at + used);
 }
 
 /// A signed step as an unsigned varint value: small steps either way stay small.

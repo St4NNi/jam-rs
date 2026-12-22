@@ -266,6 +266,37 @@ fn shared_sites_once() {
     assert!(size(48) * 6 < 48 * size(1), "{} {}", size(48), size(1));
 }
 
+/// Varints of every width store seven bits a byte, lowest first, with the high bit set on all but
+/// the last byte, behind what the buffer held, and read back.
+#[test]
+fn varint_bytes_fixed() {
+    let mut out = vec![7u8];
+    for (value, bytes) in [
+        (0, &[0][..]),
+        (127, &[0x7f]),
+        (128, &[0x80, 0x01]),
+        (300, &[0xac, 0x02]),
+        (u64::from(u32::MAX), &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+        (u64::MAX, &[255, 255, 255, 255, 255, 255, 255, 255, 255, 1]),
+    ] {
+        out.truncate(1);
+        put(&mut out, value);
+        assert_eq!(out[1..], *bytes, "{value}");
+    }
+    let values: Vec<u64> = (0..64).flat_map(|bit| [(1 << bit) - 1, 1 << bit]).collect();
+    let (mut stored, mut expected) = (Vec::new(), Vec::new());
+    for &value in &values {
+        put(&mut stored, value);
+        let last = (0..10).rev().find(|at| value >> (7 * at) != 0).unwrap_or(0);
+        expected.extend((0..last).map(|at| (value >> (7 * at)) as u8 | 0x80));
+        expected.push((value >> (7 * last)) as u8);
+    }
+    assert_eq!(stored, expected);
+    let mut read = Values(&stored);
+    assert!(values.iter().all(|&value| read.long().unwrap() == value));
+    assert!(read.0.is_empty());
+}
+
 /// Cut, extended or altered slices are refused or decode to pieces within their members, never
 /// past the tile, and a member of another group is refused.
 #[test]
