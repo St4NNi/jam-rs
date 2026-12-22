@@ -9,6 +9,7 @@ use crate::FastMap;
 use crate::storage::lock;
 use integer_encoding::VarInt;
 use rayon::prelude::*;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -28,6 +29,11 @@ const MAX_CHUNKS: usize = 1 << (OFFSET_BITS - CHUNK_SHIFT);
 const COUNT_OVERFLOW: u64 = (1u64 << (64 - OFFSET_BITS)) - 1;
 /// Slot threshold above which stripes grow by 1.25x instead of doubling to avoid RAM cliffs.
 const GROW_LINEAR_MIN: usize = 2 << 20;
+/// Slots of a memo of color sets, the members from which a set is worth one, and the members of
+/// all its sets past which it starts anew.
+const MEMO_SLOTS: usize = 1_024;
+const MEMO_LEAST: usize = 4;
+const MEMO_MEMBERS: usize = 256 << 10;
 
 /// Computes the 64-bit jamhash of `bytes`.
 #[inline]
@@ -302,6 +308,48 @@ impl StripeTable {
     }
 }
 
+/// The color sets that one thread saw last, each with a number that stands for it. Most seeds of
+/// related entries share few sets, and comparing the members of one costs far less than trying
+/// all of its encodings.
+#[derive(Default)]
+struct SetMemo {
+    slots: Vec<(Vec<u32>, u32)>,
+    held: usize,
+}
+
+impl SetMemo {
+    /// The slot of `members`, and whether it holds them.
+    #[inline]
+    fn slot(&mut self, members: &[u32]) -> (usize, bool) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(MEMO_SLOTS, Default::default);
+        }
+        let hash = foldhash::fast::FixedState::default().hash_one(members);
+        let slot = hash as usize % MEMO_SLOTS;
+        (slot, self.slots[slot].0 == members)
+    }
+
+    /// Keeps `members` with their `number` in `slot`.
+    fn keep(&mut self, slot: usize, members: &[u32], number: u32) {
+        self.held = self.held - self.slots[slot].0.len() + members.len();
+        if self.held > MEMO_MEMBERS {
+            self.slots.fill_with(Default::default);
+            self.held = members.len();
+        }
+        let (kept, of) = &mut self.slots[slot];
+        kept.clear();
+        kept.extend_from_slice(members);
+        *of = number;
+    }
+}
+
+/// What one thread keeps between lookups of color sets in one table.
+#[derive(Default)]
+pub(crate) struct SetScratch {
+    bytes: Vec<u8>,
+    memo: SetMemo,
+}
+
 /// Thread-local multi-entry color-set counter backed by a flat byte arena and a compact
 /// open-addressing hash table (exact byte equality is always checked on hash match).
 #[derive(Default)]
@@ -310,6 +358,7 @@ pub(crate) struct LocalColorCounter {
     entries: Vec<LocalEntry>,
     slots: Vec<u32>,
     overflow_counts: FastMap<u32, u64>,
+    memo: SetMemo,
 }
 
 impl LocalColorCounter {
@@ -323,16 +372,46 @@ impl LocalColorCounter {
         entries: u32,
         scratch: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
+        let slot = match members.len() >= MEMO_LEAST {
+            true => match self.memo.slot(members) {
+                (slot, true) => {
+                    self.raise(self.memo.slots[slot].1, 1);
+                    return Ok(());
+                }
+                (slot, false) => Some(slot),
+            },
+            false => None,
+        };
         if encode_members(members, entries, scratch)?.is_none() {
-            self.add(scratch, 1);
+            let entry = self.add(scratch, 1);
+            if let Some(slot) = slot {
+                self.memo.keep(slot, members, entry);
+            }
         }
         Ok(())
     }
 
-    /// Adds `delta` occurrences of the encoded multi-entry color set `bytes`.
-    fn add(&mut self, bytes: &[u8], delta: u64) {
+    /// Adds `delta` occurrences of the encoded multi-entry color set `bytes` and gives its entry.
+    fn add(&mut self, bytes: &[u8], delta: u64) -> u32 {
         let hash = hash64(bytes);
-        self.add_hashed(bytes, hash, delta);
+        self.add_hashed(bytes, hash, delta)
+    }
+
+    /// Adds `delta` occurrences of the set of entry `idx`.
+    #[inline]
+    fn raise(&mut self, idx: u32, delta: u64) {
+        let entry = &mut self.entries[idx as usize];
+        let inline = entry.inline_count();
+        if inline < COUNT_OVERFLOW {
+            let next = inline.saturating_add(delta);
+            entry.set_inline_count(next.min(COUNT_OVERFLOW));
+            if next >= COUNT_OVERFLOW {
+                self.overflow_counts.insert(idx, next);
+            }
+        } else {
+            let total = self.overflow_counts.entry(idx).or_insert(COUNT_OVERFLOW);
+            *total = total.saturating_add(delta);
+        }
     }
 
     #[inline]
@@ -348,7 +427,7 @@ impl LocalColorCounter {
         }
     }
 
-    fn add_hashed(&mut self, bytes: &[u8], hash: u64, delta: u64) {
+    fn add_hashed(&mut self, bytes: &[u8], hash: u64, delta: u64) -> u32 {
         if (self.entries.len() + 1) * 10 >= self.slots.len() * 7 {
             let next = (self.slots.len() * 2).max(64);
             self.rehash(next);
@@ -371,24 +450,12 @@ impl LocalColorCounter {
                     self.overflow_counts.insert(entry_idx, exact);
                 }
                 self.slots[slot] = entry_idx;
-                return;
+                return entry_idx;
             }
             let entry = &self.entries[idx as usize];
             if entry.hash == hash && self.bytes_of(entry) == bytes {
-                let inline = entry.inline_count();
-                if inline < COUNT_OVERFLOW {
-                    let next = inline.saturating_add(delta);
-                    if next < COUNT_OVERFLOW {
-                        self.entries[idx as usize].set_inline_count(next);
-                    } else {
-                        self.entries[idx as usize].set_inline_count(COUNT_OVERFLOW);
-                        self.overflow_counts.insert(idx, next);
-                    }
-                } else {
-                    let total = self.overflow_counts.entry(idx).or_insert(COUNT_OVERFLOW);
-                    *total = total.saturating_add(delta);
-                }
-                return;
+                self.raise(idx, delta);
+                return idx;
             }
             slot = (slot + 1) & mask;
         }
@@ -605,12 +672,29 @@ impl ColorTable {
         self.locs.len()
     }
 
-    pub(crate) fn id_of(&self, members: &[u32], scratch: &mut Vec<u8>) -> Result<u32, IndexError> {
-        if let Some(singleton) = encode_members(members, self.base_id, scratch)? {
+    /// The id of the color set `members`; `scratch` serves this table alone.
+    pub(crate) fn id_of(
+        &self,
+        members: &[u32],
+        scratch: &mut SetScratch,
+    ) -> Result<u32, IndexError> {
+        let SetScratch { bytes, memo } = scratch;
+        let slot = match members.len() >= MEMO_LEAST {
+            true => match memo.slot(members) {
+                (slot, true) => return Ok(memo.slots[slot].1),
+                (slot, false) => Some(slot),
+            },
+            false => None,
+        };
+        if let Some(singleton) = encode_members(members, self.base_id, bytes)? {
             return Ok(singleton);
         }
-        self.lookup(scratch)
-            .ok_or_else(|| IndexError::format("a color set changed between two reads"))
+        let id = (self.lookup(bytes))
+            .ok_or_else(|| IndexError::format("a color set changed between two reads"))?;
+        if let Some(slot) = slot {
+            memo.keep(slot, members, id);
+        }
+        Ok(id)
     }
 
     /// Encoded bytes of the multi-entry color set at `rank`.
@@ -708,6 +792,52 @@ impl ExactSizeIterator for ColorTableIter<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rng;
+    use rand::RngExt;
+
+    /// Sets seen again, sets that share a slot of the memo and a memo that starts anew leave the
+    /// ranks by count and the ids as they are.
+    #[test]
+    fn memo_counts_exact() {
+        const ENTRIES: u32 = 5_000;
+        let mut random = rng(0xc010);
+        let sets: Vec<Vec<u32>> = (0..3 * MEMO_SLOTS)
+            .map(|_| {
+                let length = random.random_range(2..300);
+                let mut members: Vec<u32> = (0..length)
+                    .map(|_| random.random_range(0..ENTRIES))
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
+                members
+            })
+            .collect();
+        assert!(sets.iter().map(Vec::len).sum::<usize>() > MEMO_MEMBERS);
+        let mut counts = std::collections::BTreeMap::<&[u32], u64>::new();
+        let (mut local, mut bytes) = (LocalColorCounter::default(), Vec::new());
+        for _ in 0..20_000 {
+            // A few sets make most of the draws, as conserved seeds do.
+            let most = [16, sets.len()][random.random_range(0..2)];
+            let members = &sets[random.random_range(0..most)];
+            *counts.entry(members).or_default() += 1;
+            local.count(members, ENTRIES, &mut bytes).unwrap();
+        }
+        let counter = ColorCounter::new();
+        counter.merge_local(local);
+        let table = counter.finish(ENTRIES).unwrap();
+        assert_eq!(table.len(), counts.len());
+        let mut by_id = vec![0; table.len()];
+        let mut scratch = SetScratch::default();
+        for _ in 0..2 {
+            for (members, &count) in &counts {
+                let id = table.id_of(members, &mut scratch).unwrap();
+                encode_members(members, ENTRIES, &mut bytes).unwrap();
+                assert_eq!(table.lookup(&bytes), Some(id));
+                by_id[(id - ENTRIES) as usize] = count;
+            }
+        }
+        assert!(by_id.is_sorted_by(|one, next| one >= next && *next > 0));
+    }
 
     #[test]
     fn arena_counts_ranks_and_looks_up() {

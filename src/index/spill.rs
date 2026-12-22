@@ -7,7 +7,7 @@ use super::bits::BitWriter;
 use super::buckets::{
     NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
 };
-use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
+use super::color_table::{ColorCounter, ColorTable, LocalColorCounter, SetScratch};
 use super::locator_sets::{COUNT_BUDGET, LARGE_POSTING, LONE_BUDGET, SetCounter, SetTable, admits};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
@@ -167,6 +167,7 @@ struct SpillReadScratch {
     bytes: Vec<u8>,
     records: Vec<SpillRecord>,
     radix: Vec<SpillRecord>,
+    sets: SetScratch,
 }
 
 /// Most keys are unique. Sort the secondary fields only within equal-key runs.
@@ -1455,17 +1456,14 @@ fn encode_unit(
     let check_bits = units.split.bits - units.bucket_bits;
     let bucket_of = |record: &SpillRecord| (record.key >> check_bits) as usize;
     let mut encoded = Vec::new();
-    let mut set = Vec::new();
     let mut key_entries = Vec::new();
     let mut seeds = Vec::new();
     let mut seed_pairs = Vec::new();
     let mut pair_locations = Vec::new();
     let mut values = Vec::new();
     let mut widths = Vec::new();
-    for group in scratch
-        .records
-        .chunk_by(|a, b| bucket_of(a) == bucket_of(b))
-    {
+    let SpillReadScratch { records, sets, .. } = scratch;
+    for group in records.chunk_by(|a, b| bucket_of(a) == bucket_of(b)) {
         seeds.clear();
         seed_pairs.clear();
         pair_locations.clear();
@@ -1473,7 +1471,7 @@ fn encode_unit(
         ids.clear();
         let mut keys = Vec::new();
         for_each_key(group, &mut key_entries, |key, entries, records| {
-            let id = colors.id_of(entries, &mut set)?;
+            let id = colors.id_of(entries, sets)?;
             seeds.push((key & ((1 << check_bits) - 1), id));
             if record_keys {
                 keys.push(key);

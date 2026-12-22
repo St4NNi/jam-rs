@@ -6,7 +6,7 @@
 use super::buckets::{
     NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
 };
-use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
+use super::color_table::{ColorCounter, ColorTable, LocalColorCounter, SetScratch};
 use super::edit_slice::{Values, put};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::locator_sets::{COUNT_BUDGET, LONE_BUDGET, SetCounter, SetTable};
@@ -2673,7 +2673,8 @@ fn fanout_sketch(
         ctx.window,
         |slice| {
             let mut bufs: Vec<SketchBuf> = (0..wave_len).map(|_| SketchBuf::default()).collect();
-            let (mut mapped, mut set_bytes, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut mapped, mut widths) = (Vec::new(), Vec::new());
+            let mut sets: Vec<_> = (0..wave_len).map(|_| SetScratch::default()).collect();
             let keys = slice_keys(slice, slice_bits, key_bits);
             visit_fanout_seeds(ctx, overflow, keys, None, |key, entries| {
                 partition_runs(entries, ctx.entry_owner, &mut mapped, |out, _, members| {
@@ -2685,7 +2686,7 @@ fn fanout_sketch(
                         bufs[out].flush(check_bits[out], &mut widths);
                     }
                     bufs[out].cur = Some(bucket);
-                    let id = colors[out].id_of(members, &mut set_bytes)?;
+                    let id = colors[out].id_of(members, &mut sets[out])?;
                     bufs[out].seeds.push((key & check_masks[out], id));
                     if overflow {
                         bufs[out].keys.push(key);
@@ -3572,7 +3573,7 @@ fn encode_sketch_slice(
     let mut seeds: Vec<(u64, u32)> = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
     let mut merged_entries: Vec<u32> = Vec::new();
-    let mut set_bytes: Vec<u8> = Vec::new();
+    let mut sets = SetScratch::default();
     let mut widths = Vec::new();
     let mut flush = |bucket: usize,
                      seeds: &mut Vec<(u64, u32)>,
@@ -3626,7 +3627,7 @@ fn encode_sketch_slice(
             mask_seeds += 1;
         }
         let members = merge_entries(&inputs, members, &mut merged_entries);
-        let id = colors.id_of(members, &mut set_bytes)?;
+        let id = colors.id_of(members, &mut sets)?;
         seeds.push((key & check_mask, id));
         if tier.overflow {
             keys.push(key);
