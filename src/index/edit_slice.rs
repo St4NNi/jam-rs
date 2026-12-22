@@ -93,9 +93,12 @@ struct Indel {
 pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8> {
     let mut order: Vec<&SlicePiece<'_>> = pieces.iter().collect();
     order.sort_unstable_by_key(|piece| (piece.member, piece.start));
-    let mut taken: Vec<(u32, u32)> = Vec::new();
-    let [mut tags, mut members, mut starts, mut lengths] = [const { Vec::new() }; 4];
-    let [mut places, mut indels, mut inserted] = [const { Vec::new() }; 3];
+    // Each taken site above the piece that takes it, so that both sort as one number.
+    let mut taken: Vec<u64> = Vec::new();
+    let room = 2 * pieces.len();
+    let [mut tags, mut members, mut starts, mut lengths, mut places] =
+        [(); 5].map(|()| Vec::with_capacity(room));
+    let [mut indels, mut inserted] = [const { Vec::new() }; 2];
     let (mut member, mut end, mut edge) = (0u32, 0u64, 0..0u32);
     for (index, &piece) in order.iter().enumerate() {
         let rep_end = piece.rep_start + piece.rep_length;
@@ -159,18 +162,19 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
     let (mut sites, mut marks) = (Vec::new(), Vec::new());
     let mut cover = Cover::new(order.iter().map(|p| (p.rep_start, p.rep_length)));
     let (mut count, mut before) = (0usize, 0u32);
-    for takers in taken.chunk_by(|a, b| a.0 == b.0) {
-        let position = takers[0].0 >> 2;
+    for takers in taken.chunk_by(|a, b| a >> 32 == b >> 32) {
+        let site = (takers[0] >> 32) as u32;
+        let position = site >> 2;
         put(
             &mut sites,
-            u64::from(position - before) << 2 | u64::from(takers[0].0 & 3),
+            u64::from(position - before) << 2 | u64::from(site & 3),
         );
         (before, count) = (position, count + 1);
         let covering = cover.at(position);
         let mark = marks.len();
         marks.resize(mark + covering.len().div_ceil(8), 0u8);
-        for &(_, piece) in takers {
-            if let Ok(bit) = covering.binary_search(&piece) {
+        for &taker in takers {
+            if let Ok(bit) = covering.binary_search(&(taker as u32)) {
                 marks[mark + bit / 8] |= 1 << (bit % 8);
             }
         }
@@ -191,7 +195,7 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
 fn split_script(
     piece: &SlicePiece<'_>,
     index: u32,
-    taken: &mut Vec<(u32, u32)>,
+    taken: &mut Vec<u64>,
     inserted: &mut Vec<u8>,
 ) -> Vec<Indel> {
     let mut indels: Vec<Indel> = Vec::new();
@@ -206,7 +210,8 @@ fn split_script(
                     true => piece.rep_start + piece.rep_length - 1 - oriented,
                     false => piece.rep_start + oriented,
                 };
-                taken.push((position << 2 | u32::from(*xor), index));
+                let site = position << 2 | u32::from(*xor);
+                taken.push(u64::from(site) << 32 | u64::from(index));
                 (oriented, open) = (oriented + 1, false);
                 continue;
             }
@@ -309,6 +314,10 @@ pub(super) struct Placed {
     pub rep_length: u32,
     /// Where the indels of the piece end among those of the slice.
     indels_end: u32,
+    /// Where the site words of the piece end among those of the slice, and the first site word
+    /// that they stand for. A piece without substitutions has none.
+    words_end: u32,
+    first_word: u32,
     pub reverse: bool,
 }
 
@@ -318,29 +327,19 @@ impl Placed {
     }
 }
 
-/// A decoded slice: its checked pieces by member and start, and their edits. The marks stay as
-/// they are stored, a few bits per site, and a window tests those of its own sites alone.
+/// A decoded slice: its checked pieces by member and start, and their edits. The stored marks are
+/// turned by piece, so a window tests 64 sites at once and an exact piece tests none.
 #[derive(Debug)]
 pub(super) struct SliceIndex {
     pieces: Vec<Placed>,
     /// Tile position and xor of each site, ascending: `position << 2 | xor`.
     sites: Vec<u32>,
-    runs: Vec<MarkRun>,
-    /// Per site a bit for each piece that covers it, set when the piece takes it.
-    marks: Vec<u8>,
+    /// Per piece the words from its first to its last taken site, a bit for each site.
+    words: Vec<u64>,
     indels: Vec<Indel>,
     inserted: Vec<u8>,
     /// Bytes the slice takes in memory.
     pub bytes: usize,
-}
-
-/// Neighbouring sites that the same pieces cover, from site `first` on: their marks start at byte
-/// `at` and take `stride` bytes per site.
-#[derive(Clone, Copy, Debug)]
-struct MarkRun {
-    first: u32,
-    at: u32,
-    stride: u32,
 }
 
 impl SliceIndex {
@@ -378,6 +377,8 @@ impl SliceIndex {
                 rep_start: 0,
                 rep_length: 0,
                 indels_end: 0,
+                words_end: 0,
+                first_word: 0,
                 reverse: tag & REVERSE != 0,
             });
         }
@@ -495,7 +496,7 @@ impl SliceIndex {
             }
             sites.push(site);
         }
-        let (runs, marks) = read_marks(&mut values, &sites, &pieces)?;
+        let words = read_marks(&mut values, &sites, &mut pieces)?;
         if values.0.len() != from as usize {
             return Err(wrong());
         }
@@ -504,15 +505,13 @@ impl SliceIndex {
         let bytes = 64
             + pieces.capacity() * size_of::<Placed>()
             + sites.capacity() * size_of::<u32>()
-            + runs.capacity() * size_of::<MarkRun>()
-            + marks.capacity()
+            + words.capacity() * size_of::<u64>()
             + indels.capacity() * size_of::<Indel>()
             + inserted.capacity();
         Ok(Self {
             pieces,
             sites,
-            runs,
-            marks,
+            words,
             indels,
             inserted,
             bytes,
@@ -561,42 +560,40 @@ impl SliceIndex {
 
     /// Calls `visit` with each site that piece `index` takes within tile bases `range` of its own,
     /// ascending, until `visit` returns false. Gives whether it never did.
+    #[inline]
     fn each_site(
         &self,
         index: usize,
         range: Range<u32>,
         mut visit: impl FnMut(u32) -> bool,
     ) -> bool {
-        let mut at = self.sites.partition_point(|site| site >> 2 < range.start);
-        let last = at + self.sites[at..].partition_point(|site| site >> 2 < range.end);
-        let mut run = self.runs.partition_point(|run| run.first as usize <= at);
-        while at < last {
-            let MarkRun {
-                first,
-                at: marks,
-                stride,
-            } = self.runs[run - 1];
-            let next = self
-                .runs
-                .get(run)
-                .map_or(last, |next| (next.first as usize).min(last));
-            let bit = self.rank(index, self.sites[at] >> 2);
-            let row = marks as usize + (at - first as usize) * stride as usize + bit / 8;
-            let taken = self.marks[row..].iter().step_by(stride as usize);
-            for (&site, &marks) in self.sites[at..next].iter().zip(taken) {
-                if marks >> (bit % 8) & 1 != 0 && !visit(site) {
+        let from = index
+            .checked_sub(1)
+            .map_or(0, |before| self.pieces[before].words_end) as usize;
+        let piece = &self.pieces[index];
+        let words = &self.words[from..piece.words_end as usize];
+        if words.is_empty() {
+            return true;
+        }
+        let first = self.sites.partition_point(|site| site >> 2 < range.start);
+        let last = first + self.sites[first..].partition_point(|site| site >> 2 < range.end);
+        let base = piece.first_word as usize;
+        for word in (first / 64).max(base)..last.div_ceil(64).min(base + words.len()) {
+            let mut taken = words[word - base];
+            if word == first / 64 {
+                taken &= u64::MAX << (first % 64);
+            }
+            if last < (word + 1) * 64 {
+                taken &= (1 << (last % 64)) - 1;
+            }
+            while taken != 0 {
+                if !visit(self.sites[word * 64 + taken.trailing_zeros() as usize]) {
                     return false;
                 }
+                taken &= taken - 1;
             }
-            (at, run) = (next, run + 1);
         }
         true
-    }
-
-    /// The place of piece `index` among those that cover tile base `position`.
-    fn rank(&self, index: usize, position: u32) -> usize {
-        let covers = |piece: &&Placed| position.wrapping_sub(piece.rep_start) < piece.rep_length;
-        self.pieces[..index].iter().filter(covers).count()
     }
 
     /// The tile bases that `window` of piece `index` (entry coordinates, within the piece) copies
@@ -684,8 +681,8 @@ impl SliceIndex {
         if piece.reverse {
             bases.reverse();
             for base in bases {
-                // Complementary codes differ in both bits.
-                *base = MUTATED[2][usize::from(*base & 31)];
+                // A and T differ in the bits 0x15, C and G, which alone have bit 1, in 0x04.
+                *base ^= 0x15 ^ (0x11 & (*base >> 1 & 1).wrapping_neg());
             }
         }
     }
@@ -747,51 +744,46 @@ fn check_places(
     Ok(())
 }
 
-/// Takes the marks of all `sites` from `values` and gives the runs of sites that the same pieces
-/// cover, each with as many bits per site as pieces; bits past the last piece are damage.
+/// Takes the marks of all `sites` from `values`, a bit per site for each piece that covers it, and
+/// gives them as words by piece; bits past the last covering piece are damage.
 fn read_marks(
     values: &mut Values<'_>,
     sites: &[u32],
-    pieces: &[Placed],
-) -> Result<(Vec<MarkRun>, Vec<u8>), IndexError> {
-    let copies = || pieces.iter().filter(|piece| piece.rep_length > 0);
-    let mut starts: Vec<u32> = copies().map(|piece| piece.rep_start).collect();
-    let mut ends: Vec<u32> = copies()
-        .map(|piece| piece.rep_start + piece.rep_length)
-        .collect();
-    starts.sort_unstable();
-    ends.sort_unstable();
-    let (mut opened, mut closed) = (0usize, 0usize);
-    let (mut runs, mut covering) = (Vec::new(), 0usize);
-    let (all, mut at) = (values.0, 0usize);
+    pieces: &mut [Placed],
+) -> Result<Vec<u64>, IndexError> {
+    let stride = sites.len().div_ceil(64);
+    let mut table = vec![0u64; stride * pieces.len()];
+    let mut cover = Cover::new((pieces.iter()).map(|piece| (piece.rep_start, piece.rep_length)));
     for (site, position) in sites.iter().map(|site| site >> 2).enumerate() {
-        let before = (opened, closed);
-        while starts.get(opened).is_some_and(|&start| start <= position) {
-            opened += 1;
-        }
-        while ends.get(closed).is_some_and(|&end| end <= position) {
-            closed += 1;
-        }
-        if site == 0 || (opened, closed) != before {
-            covering = opened - closed;
-            runs.push(MarkRun {
-                first: site as u32,
-                at: u32::try_from(at).map_err(|_| slice_wrong())?,
-                stride: covering.div_ceil(8) as u32,
-            });
-        }
-        at += covering.div_ceil(8);
-        let last = (at.checked_sub(1)).filter(|_| covering > 0);
-        let last = *last
-            .and_then(|last| all.get(last))
-            .ok_or_else(slice_wrong)?;
-        if !covering.is_multiple_of(8) && last >> (covering % 8) != 0 {
+        let covering = cover.at(position);
+        if covering.is_empty() {
             return Err(slice_wrong());
         }
+        let marks = values.take(covering.len().div_ceil(8))?;
+        for (word, marks) in marks.chunks(8).enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes[..marks.len()].copy_from_slice(marks);
+            let mut left = u64::from_le_bytes(bytes);
+            while left != 0 {
+                let piece = covering.get(64 * word + left.trailing_zeros() as usize);
+                let piece = *piece.ok_or_else(slice_wrong)? as usize;
+                table[piece * stride + site / 64] |= 1 << (site % 64);
+                left &= left - 1;
+            }
+        }
     }
-    let marks = values.take(at)?.to_vec();
-    runs.shrink_to_fit();
-    Ok((runs, marks))
+    let mut words = Vec::new();
+    for (index, piece) in pieces.iter_mut().enumerate() {
+        let row = &table[index * stride..][..stride];
+        if let Some(first) = row.iter().position(|&word| word != 0) {
+            let last = row.iter().rposition(|&word| word != 0).unwrap_or(first);
+            words.extend_from_slice(&row[first..=last]);
+            piece.first_word = first as u32;
+        }
+        piece.words_end = u32::try_from(words.len()).map_err(|_| slice_wrong())?;
+    }
+    words.shrink_to_fit();
+    Ok(words)
 }
 
 /// Reads the varints and byte strings of an encoded directory or slice in order.
@@ -799,6 +791,7 @@ pub(super) struct Values<'a>(pub &'a [u8]);
 
 impl<'a> Values<'a> {
     /// The next varint; one byte in most cases, which takes no loop.
+    #[inline]
     pub(super) fn long(&mut self) -> Result<u64, IndexError> {
         if let Some((&byte, rest)) = self.0.split_first()
             && byte < 0x80
@@ -811,6 +804,7 @@ impl<'a> Values<'a> {
         Ok(value)
     }
 
+    #[inline]
     pub(super) fn short(&mut self) -> Result<u32, IndexError> {
         u32::try_from(self.long()?).map_err(|_| slice_wrong())
     }
