@@ -152,6 +152,31 @@ fn periodic_chains_enumerated() {
     assert!(found.chains.iter().all(|chain| chain.anchors.len() == 3));
 }
 
+/// A periodic query or window shorter than a chain gives no copy of the repeat: every anchor
+/// lies within both, whichever of the two is the short one.
+#[test]
+fn short_periodic_bounded() {
+    let config = AnchorConfig::default();
+    let minimum = ChainConfig::default().min_length(config.a) as usize;
+    let a = u32::from(config.a);
+    assert_eq!((a, minimum), (15, 40));
+    let long = b"ACGT".repeat(300);
+    for length in [12, 14, 15, 16, 39, 40, 41, 80] {
+        let short = &long[..length];
+        for (query, window) in [(&long[..], short), (short, &long[..]), (short, short)] {
+            let table = QueryTable::new(query, false, config, ChainConfig::default()).unwrap();
+            let copies = periodic_chains(&table, window, CHAINING_BYTES).unwrap();
+            assert_eq!(copies.is_some(), length >= minimum, "{length}");
+            let found = chains(query, false, window);
+            assert!(!found.is_empty() || length < minimum, "{length}");
+            for anchor in found.iter().flat_map(|chain| &chain.anchors) {
+                assert!(anchor.contig + a <= window.len() as u32, "{anchor:?}");
+                assert!(anchor.query + a <= query.len() as u32, "{anchor:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn chains_both_strands() {
     let query = random_bases(&mut rng(1), 3000);

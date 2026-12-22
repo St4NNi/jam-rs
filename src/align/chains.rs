@@ -1264,6 +1264,10 @@ fn periodic_chains(
     let a = u64::from(table.anchors().a);
     let anchors = table.chains().min_anchors as usize;
     let minimum = table.chains().min_length(table.anchors().a);
+    // No diagonal of a shorter query or window has room for the anchors of a chain.
+    if u64::from(table.query_length()) < minimum || (window.len() as u64) < minimum {
+        return Ok(None);
+    }
     let low = minimum as i64 - i64::from(table.query_length());
     let high = window.len() as i64 - minimum as i64;
     let mut total = 0usize;
