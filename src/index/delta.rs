@@ -7617,7 +7617,6 @@ fn cut_segment(
     let mut pieces = Vec::new();
     let (mut cursor, mut next) = (member.start, 0usize);
     let mut start = rep.start;
-    let mut rebuilt = Vec::new();
     while start < rep.end {
         let cut = if reverse {
             // Oriented position o is reference position offset + length - 1 - o.
@@ -7685,12 +7684,8 @@ fn cut_segment(
             novel_owner: false,
         };
         let expected = &codes[piece_start as usize..cursor as usize];
-        let exact = rebuild(
-            &oriented[start as usize..end as usize],
-            &drafted.script,
-            &mut rebuilt,
-        )
-        .is_ok_and(|()| rebuilt == expected);
+        let copied = &oriented[start as usize..end as usize];
+        let exact = makes(copied, &drafted.script, expected);
         debug_assert!(exact, "a delta piece must rebuild its member bases");
         let costly = drafted.weight() as u64 * 4 > member_bases;
         drafted.literal = !exact || costly || member_bases < min_piece;
@@ -8094,6 +8089,34 @@ fn literal_spans(mut mapped: Vec<Range<u64>>, bases: u64) -> Vec<(u64, u64)> {
         spans.push((at, bases - at));
     }
     spans
+}
+
+/// Whether `script` makes codes `made` of oriented reference codes `oriented`, as `rebuild` would.
+fn makes(oriented: &[u8], script: &[Edit], made: &[u8]) -> bool {
+    let (mut from, mut to) = (oriented, made);
+    for edit in script {
+        let (Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. }) = edit;
+        let skip = *skip as usize;
+        let parts = from.split_at_checked(skip).zip(to.split_at_checked(skip));
+        let Some(((_, rest), (_, left))) = parts.filter(|((a, _), (b, _))| a == b) else {
+            return false;
+        };
+        (from, to) = (rest, left);
+        let next = match edit {
+            Edit::Snp { xor, .. } => (from.split_first().zip(to.split_first()))
+                .filter(|((a, _), (b, _))| (1..=3).contains(xor) && **a ^ xor == **b)
+                .map(|((_, rest), (_, left))| (rest, left)),
+            Edit::Del { length, .. } => from.get(*length as usize..).map(|rest| (rest, to)),
+            Edit::Ins { length, packed, .. } => (to.split_at_checked(*length as usize))
+                .filter(|(own, _)| *own == unpack_codes(packed, own.len()))
+                .map(|(_, left)| (from, left)),
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        (from, to) = next;
+    }
+    from == to
 }
 
 /// Rebuilds member codes from oriented reference codes and a piece script.

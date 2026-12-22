@@ -470,6 +470,14 @@ fn edits_rebuild_exactly() {
     let mut out = Vec::new();
     rebuild(&oriented, &script, &mut out).unwrap();
     assert_eq!(out, [0, 3, 2, 1, 2, 2, 1, 0, 3, 2, 3]);
+    // The check of a new piece accepts these codes and no others.
+    assert!(makes(&oriented, &script, &out));
+    assert!(!makes(&oriented, &script, &out[..10]) && !makes(&oriented[..7], &script, &out));
+    for at in 0..out.len() {
+        let mut other = out.clone();
+        other[at] ^= 1;
+        assert!(!makes(&oriented, &script, &other), "base {at}");
+    }
     // Transversions (xor 1 and 3) and invalid xor 0/4.
     let tv = [Edit::Snp { skip: 0, xor: 1 }, Edit::Snp { skip: 0, xor: 3 }];
     rebuild(&[0, 1, 2], &tv, &mut out).unwrap();
@@ -478,6 +486,7 @@ fn edits_rebuild_exactly() {
     assert!(rebuild(&oriented, &[Edit::Snp { skip: 0, xor: 4 }], &mut out).is_err());
     let past = [Edit::Del { skip: 7, length: 2 }];
     assert!(rebuild(&oriented, &past, &mut out).is_err());
+    assert!(!makes(&oriented, &past, &oriented[..7]));
     assert_eq!(
         literal_spans(vec![5..9, 0..2, 9..12], 20),
         [(2, 3), (12, 8)]
