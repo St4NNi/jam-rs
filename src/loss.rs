@@ -106,11 +106,13 @@ impl MissModel {
         while length <= last {
             let at = length;
             length += 1;
-            let (blocks, end) = (at / span, (at / span + 1) * span - 1);
+            let (blocks, end) = (at / span, ((at / span + 1) * span - 1).min(last));
             // Seeds fail most on the shortest copy with the most substitutions, so no length of
-            // these blocks passes this bound. The margin is far above the rounding of floats.
+            // these blocks passes this bound. The margin is far above the rounding of floats. The
+            // bound needs the shortest copy to have a base for each substitution.
             if blocks > EXACT_BLOCKS
                 && previous.is_none_or(|(before, _)| before != blocks)
+                && changes_of(end) <= at
                 && self.union_hit_miss(at, changes_of(end), blocks, hits) * (1.0 + 1e-6) <= worst
             {
                 length = end + 1;
@@ -415,6 +417,31 @@ mod tests {
                 assert_eq!(found, every, "{mismatches} {identity} {required}");
             }
         }
+    }
+
+    /// At a low identity the longest copy of a block count may change more bases than its
+    /// shortest one has; the bound still is the one that looking at every length gives.
+    #[test]
+    fn low_identity_exact() {
+        for mismatches in 0..=2 {
+            let model = MissModel::new(SeedScheme::default(), mismatches).unwrap();
+            for identity in [0.01, 0.05, 0.3, 0.6, 0.8, 0.95, 0.99, 1.0] {
+                for (required, longest) in [(1_938, 1_938), (1_938, 3_875), (2_000, 2_100)] {
+                    let every = (required..=longest).map(|length: u64| {
+                        let changes = ((1.0 - identity) * length as f64 + 1e-9).floor() as u64;
+                        model.union_hit_miss(length, changes, length / 114, 2)
+                    });
+                    let every = every.fold(0.0f64, f64::max).min(1.0);
+                    let found = model.hit_miss_bound(identity, required, longest, 2);
+                    assert_eq!(
+                        found, every,
+                        "{mismatches} {identity} {required}..={longest}"
+                    );
+                }
+            }
+        }
+        let two = MissModel::new(SeedScheme::default(), 2).unwrap();
+        assert_eq!(two.hit_miss_bound(0.05, 1_938, 1_938, 2), 1.0);
     }
 
     #[test]
