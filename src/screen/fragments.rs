@@ -1132,7 +1132,7 @@ impl BatchAlignment<'_> {
                 .map(|slot| slot.as_ref().map_or(0, |(_, bytes)| *bytes))
                 .sum();
             if total_bytes > config.max_fragment_bytes {
-                return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                return Err(ScreenError::AlignStage(Searcher::fragments_too_large(
                     total_bytes as u64,
                     config.max_fragment_bytes as u64,
                 )));
@@ -1171,7 +1171,7 @@ impl BatchAlignment<'_> {
                         kind: Limit::FragmentBytes,
                         needed,
                         ..
-                    } => ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                    } => ScreenError::AlignStage(Searcher::fragments_too_large(
                         (total_bytes as u64).saturating_add(needed),
                         config.max_fragment_bytes as u64,
                     )),
@@ -1181,7 +1181,7 @@ impl BatchAlignment<'_> {
                 let bytes: usize = fragments.iter().map(fragment_bytes).sum();
                 let next_bytes = total_bytes.saturating_add(bytes);
                 if next_bytes > config.max_fragment_bytes {
-                    return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                    return Err(ScreenError::AlignStage(Searcher::fragments_too_large(
                         next_bytes as u64,
                         config.max_fragment_bytes as u64,
                     )));

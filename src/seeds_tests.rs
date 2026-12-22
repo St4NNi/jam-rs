@@ -389,7 +389,7 @@ fn compare_emission(seeder: &Seeder, query: &[u8], indels: bool) {
     seeder.query_neighbours(query, &mut add);
     seeder.query_neighbours_two(query, &mut add);
     if indels {
-        seeder.query_neighbours_indel_at(query, true, add);
+        seeder.query_indel_neighbours(query, true, add);
     }
     expected.sort_unstable();
     let total = expected.len() as u64;

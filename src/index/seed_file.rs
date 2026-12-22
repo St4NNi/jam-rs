@@ -1047,7 +1047,7 @@ pub struct SeedFile {
     #[cfg(test)]
     page_crc_checks: AtomicU64,
     /// Number of locator buckets read in `read_locator_buckets` /
-    /// `read_overflow_locator_buckets` (for tests).
+    /// `load_overflow_locators` (for tests).
     #[cfg(test)]
     locator_bucket_reads: AtomicU64,
     /// Number of posting blocks read (for tests).
@@ -1530,7 +1530,7 @@ impl SeedFile {
         let mut seen = 0u64;
         for first in (0..buckets).step_by(4096) {
             let range: Vec<_> = (first..buckets.min(first + 4096)).collect();
-            self.read_overflow_sketch_buckets(&range, |bucket, part| {
+            self.read_overflow_sketches(&range, |bucket, part| {
                 let prefix = u64::from(bucket) << shift;
                 part.for_each_check(|_, check| {
                     let word = strand_word(unmix_key(prefix | check, self.widths.overflow), 25);
@@ -1741,7 +1741,7 @@ impl SeedFile {
     }
 
     /// Reads the overflow sketch buckets `buckets` (ascending and distinct) and calls `visit`.
-    pub fn read_overflow_sketch_buckets(
+    pub fn read_overflow_sketches(
         &self,
         buckets: &[u32],
         visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
@@ -1902,7 +1902,7 @@ impl SeedFile {
     }
 
     /// Prefetch both locator tiers before parallel reads start.
-    pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
+    pub fn hint_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
         let mut hints = Vec::new();
         for (index, table, check, buckets) in [
             (
@@ -2038,9 +2038,9 @@ impl SeedFile {
     }
 
     /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
-    /// the caller already prefetched the batch via `will_need_locator_buckets`.
+    /// the caller already prefetched the batch via `hint_locator_buckets`.
     #[cfg(test)]
-    pub(crate) fn read_locator_buckets_prehinted(
+    pub(crate) fn read_hinted_locators(
         &self,
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
@@ -2206,7 +2206,7 @@ impl SeedFile {
 
     /// Reads the overflow locator buckets `buckets` (ascending and distinct) and calls `visit`.
     /// Fails when the file has no locator part.
-    pub fn read_overflow_locator_buckets(
+    pub fn load_overflow_locators(
         &self,
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
@@ -3753,7 +3753,7 @@ impl SeedFile {
     }
 
     /// Resets the page CRC-32 counter (for tests).
-    pub(crate) fn reset_page_crc_checks(&self) {
+    pub(crate) fn reset_crc_checks(&self) {
         self.page_crc_checks.store(0, Ordering::Relaxed);
     }
 
@@ -3778,7 +3778,7 @@ impl SeedFile {
     }
 
     /// Resets the locator bucket read counter (for tests).
-    pub(crate) fn reset_locator_bucket_reads(&self) {
+    pub(crate) fn reset_bucket_reads(&self) {
         self.locator_bucket_reads.store(0, Ordering::Relaxed);
     }
 
@@ -3805,7 +3805,7 @@ impl SeedFile {
         self.read_locator_buckets(&main, &mut count)?;
         if self.overflow_bucket_bits > 0 {
             let overflow: Vec<u32> = (0..1u32 << self.overflow_bucket_bits).collect();
-            self.read_overflow_locator_buckets(&overflow, &mut count)?;
+            self.load_overflow_locators(&overflow, &mut count)?;
         }
         Ok((header, Some(walked)))
     }
@@ -5433,7 +5433,7 @@ mod tests {
             [part.start..64 << 16, 89 << 16..part.end]
         );
         assert!(reads.hints.lock().unwrap().is_empty());
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
         assert!(reads.hints.lock().unwrap().is_empty());

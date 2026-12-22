@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 /// Events held between the search and the writer.
 const EVENT_QUEUE: usize = 64;
 /// Shards searched at the same time when one is on S3, so many requests are in flight.
-const S3_SHARDS_AT_ONCE: usize = 4;
+const S3_SHARDS_OPEN: usize = 4;
 const PINNED_SHARDS: usize = 8;
 
 /// The most bases that a batch of queries keeps queued, one longer query alone. They come out of
@@ -252,7 +252,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     let on_s3 = inputs.shards.iter().any(|path| is_s3(path));
     let at_once = match (args.shards_at_once, on_s3) {
         (Some(count), _) => usize::from(count),
-        (None, true) => S3_SHARDS_AT_ONCE,
+        (None, true) => S3_SHARDS_OPEN,
         (None, false) => 1,
     };
     let mut storage = ShardStorage::new()?;
@@ -1632,7 +1632,7 @@ mod tests {
 
     /// Admission units grow with the batch share of the memory plan.
     #[test]
-    fn batch_keys_by_ram() {
+    fn batch_keys_bounded() {
         let gib = 1u64 << 30;
         let keys = |bytes| batch_keys(MemoryPlan::of(Some(bytes), 0, 1).batch);
         assert_eq!(keys(16 * gib), 25 << 22);

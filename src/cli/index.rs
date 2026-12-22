@@ -528,12 +528,7 @@ fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
         if output_is_s3 {
             let out_s3 = args.output.to_string_lossy();
             let s3_cfg = storage.s3()?;
-            options.reshard_locations_to_s3(
-                &locations,
-                &out_s3,
-                s3_cfg,
-                args.sequence_base.as_deref(),
-            )?
+            options.reshard_to_s3(&locations, &out_s3, s3_cfg, args.sequence_base.as_deref())?
         } else {
             options.reshard_locations(&locations, &args.output, args.sequence_base.as_deref())?
         }

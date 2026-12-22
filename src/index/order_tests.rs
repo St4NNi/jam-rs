@@ -390,7 +390,7 @@ fn check_entries(shard: &crate::index::Shard, entries: &[(u32, &[Vec<u8>])]) {
             let mut visit =
                 |_, bucket: LocatorBucket<'_>| bucket.locations(stored.place, rank, &mut values);
             match stored.overflow {
-                true => file.read_overflow_locator_buckets(&[stored.bucket], &mut visit),
+                true => file.load_overflow_locators(&[stored.bucket], &mut visit),
                 false => file.read_locator_buckets(&[stored.bucket], &mut visit),
             }
             .unwrap();

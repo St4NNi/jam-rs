@@ -352,7 +352,7 @@ fn tier_content(file: &SeedFile, overflow: bool) -> Vec<Content> {
         Ok(())
     };
     match overflow {
-        true => file.read_overflow_sketch_buckets(&buckets, sketch).unwrap(),
+        true => file.read_overflow_sketches(&buckets, sketch).unwrap(),
         false => file.read_sketch_buckets(&buckets, sketch).unwrap(),
     }
     let locator = |bucket: u32, part: LocatorBucket<'_>| {
@@ -367,9 +367,7 @@ fn tier_content(file: &SeedFile, overflow: bool) -> Vec<Content> {
         })
     };
     match overflow {
-        true => file
-            .read_overflow_locator_buckets(&buckets, locator)
-            .unwrap(),
+        true => file.load_overflow_locators(&buckets, locator).unwrap(),
         false => file.read_locator_buckets(&buckets, locator).unwrap(),
     }
     contents
@@ -1366,7 +1364,7 @@ fn audit_release() {
         .unwrap();
         if file.overflow_bucket_bits() > 0 {
             let ov_buckets: Vec<u32> = (0..1u32 << file.overflow_bucket_bits()).collect();
-            file.read_overflow_locator_buckets(&ov_buckets, |_, part| {
+            file.load_overflow_locators(&ov_buckets, |_, part| {
                 id_buf.clear();
                 part.named_ids(&mut id_buf);
                 used_ids.extend(id_buf.iter().copied());

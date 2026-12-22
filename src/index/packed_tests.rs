@@ -418,13 +418,13 @@ fn avx2_matches_scalar() {
             assert_eq!(fast.packed, scalar.packed, "phase={phase} len={len}");
             assert_eq!(fast.runs, scalar.runs, "phase={phase} len={len}");
 
-            // Unpack parity: AVX2-dispatched `unpack_2bit_slice` vs `unpack_2bit_slice_scalar`
+            // Unpack parity: AVX2-dispatched `unpack_2bit_slice` vs `unpack_scalar_bases`
             // across aligned and unaligned start/end phases and non-zero `first_byte`.
             let total = fast.bases;
             let mut out_fast = Vec::new();
             let mut out_scalar = Vec::new();
             unpack_2bit_slice(&fast.packed, 0, 0..total, &mut out_fast);
-            unpack_2bit_slice_scalar(&fast.packed, 0, 0..total, &mut out_scalar);
+            unpack_scalar_bases(&fast.packed, 0, 0..total, &mut out_scalar);
             assert_eq!(out_fast, out_scalar, "full unpack phase={phase} len={len}");
 
             if total >= 40 {
@@ -436,7 +436,7 @@ fn avx2_matches_scalar() {
                             out_fast.clear();
                             out_scalar.clear();
                             unpack_2bit_slice(&fast.packed, 0, start..end, &mut out_fast);
-                            unpack_2bit_slice_scalar(&fast.packed, 0, start..end, &mut out_scalar);
+                            unpack_scalar_bases(&fast.packed, 0, start..end, &mut out_scalar);
                             assert_eq!(
                                 out_fast, out_scalar,
                                 "slice {start}..{end} phase={phase} len={len}"

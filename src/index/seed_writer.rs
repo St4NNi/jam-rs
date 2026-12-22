@@ -1480,7 +1480,7 @@ mod tests {
                 .collect();
             overflow_buckets.dedup();
             let mut next = 0;
-            file.read_overflow_locator_buckets(&overflow_buckets, |bucket, part| {
+            file.load_overflow_locators(&overflow_buckets, |bucket, part| {
                 while let Some((seed, lists)) =
                     wanted_overflow.get(next).filter(|w| w.0.bucket == bucket)
                 {
@@ -1764,7 +1764,7 @@ mod tests {
         assert!(mapped.page_crc_checks() > 0);
         assert_eq!(first_found, unmapped.find_seeds(&keys).unwrap());
 
-        mapped.reset_page_crc_checks();
+        mapped.reset_crc_checks();
         let second_found = mapped.find_seeds(&keys).unwrap();
         assert_eq!(mapped.page_crc_checks(), 0);
         assert_eq!(second_found, first_found);
@@ -1787,8 +1787,8 @@ mod tests {
             .collect();
         main_buckets.sort_unstable();
         main_buckets.dedup();
-        mapped.will_need_locator_buckets(&main_buckets, &[]);
-        mapped.reset_page_crc_checks();
+        mapped.hint_locator_buckets(&main_buckets, &[]);
+        mapped.reset_crc_checks();
         let mut first_locs = Vec::new();
         mapped
             .read_locator_buckets(&main_buckets, |bucket, part| {
@@ -1799,7 +1799,7 @@ mod tests {
             })
             .unwrap();
         assert!(mapped.page_crc_checks() > 0);
-        mapped.reset_page_crc_checks();
+        mapped.reset_crc_checks();
         let mut second_locs = Vec::new();
         mapped
             .read_locator_buckets(&main_buckets, |bucket, part| {
@@ -1829,26 +1829,26 @@ mod tests {
             let file = SeedFile::open(Arc::new(UnmappedBytes(bytes.clone(), cost))).unwrap();
             assert_eq!(file.find_seeds(&[sample_key]).unwrap()[0], first_found[0]);
             assert!(file.page_crc_checks() > 0);
-            file.reset_page_crc_checks();
+            file.reset_crc_checks();
             assert_eq!(file.find_seeds(&[sample_key]).unwrap()[0], first_found[0]);
             assert_eq!(file.page_crc_checks(), 0);
         }
         let remote_like =
             SeedFile::open(Arc::new(UnmappedBytes(bytes.clone(), ReadCost::Request))).unwrap();
-        remote_like.reset_page_crc_checks();
+        remote_like.reset_crc_checks();
         assert_eq!(
             remote_like.find_seeds(&[sample_key]).unwrap()[0],
             first_found[0]
         );
         assert!(remote_like.page_crc_checks() > 0);
-        remote_like.reset_page_crc_checks();
+        remote_like.reset_crc_checks();
         assert_eq!(
             remote_like.find_seeds(&[sample_key]).unwrap()[0],
             first_found[0]
         );
         assert!(remote_like.page_crc_checks() > 0);
         // `unmapped` (`Vec<u8>` returned by `write`) is mapped in RAM, so repeat lookups skip CRC.
-        unmapped.reset_page_crc_checks();
+        unmapped.reset_crc_checks();
         assert_eq!(
             unmapped.find_seeds(&[sample_key]).unwrap()[0],
             first_found[0]
@@ -1914,7 +1914,7 @@ mod tests {
                 });
             }
         });
-        shared.reset_page_crc_checks();
+        shared.reset_crc_checks();
         assert_eq!(shared.find_seeds(&keys).unwrap(), first_found);
         assert_eq!(shared.page_crc_checks(), 0);
     }
@@ -2046,7 +2046,7 @@ mod tests {
         // 2. Repeat read of the exact same verified sparse keys on disk is warm -> zero CRC
         // re-hashing and zero disk `with_mapped` PTE pinning (served via `read_ranges_at`).
         source.reset_counts();
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
@@ -2056,7 +2056,7 @@ mod tests {
         // 3. Mixed batch over ALL keys (already-verified sparse pages + unverified remaining
         // pages) uses `read_ranges_at` with zero disk `with_mapped` calls, preserving order.
         source.reset_counts();
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
         assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.mapped.lock().unwrap().is_empty());
@@ -2065,7 +2065,7 @@ mod tests {
 
         // 4. Subsequent full read on disk has zero CRC checks and zero disk `with_mapped`.
         source.reset_counts();
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
         assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.mapped.lock().unwrap().is_empty());
@@ -2082,7 +2082,7 @@ mod tests {
         assert_eq!(ram_source.batched_calls.load(Ordering::Relaxed), 0);
         assert!(!ram_source.mapped.lock().unwrap().is_empty());
         ram_source.reset_counts();
-        ram_file.reset_page_crc_checks();
+        ram_file.reset_crc_checks();
         assert_eq!(ram_file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert_eq!(ram_source.batched_calls.load(Ordering::Relaxed), 0);
         assert!(!ram_source.mapped.lock().unwrap().is_empty());
@@ -2100,12 +2100,12 @@ mod tests {
         // Straddling buckets chain a full read into one span; spaced buckets keep several.
         let spaced: Vec<u32> = main_buckets.iter().copied().step_by(97).collect();
         source.reset_counts();
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         let mut locs_cold = Vec::new();
         file.read_locator_buckets(&spaced[..1], |_, _| Ok(()))
             .unwrap();
         source.reset_counts();
-        file.read_locator_buckets_prehinted(&spaced, |bucket, part| {
+        file.read_hinted_locators(&spaced, |bucket, part| {
             part.for_each(|place, rank, value| {
                 locs_cold.push((bucket, place, rank, value));
                 Ok(())
@@ -2118,7 +2118,7 @@ mod tests {
         assert!(file.page_crc_checks() > 0);
 
         source.reset_counts();
-        file.reset_page_crc_checks();
+        file.reset_crc_checks();
         let mut locs_warm = Vec::new();
         file.read_locator_buckets(&spaced, |bucket, part| {
             part.for_each(|place, rank, value| {
@@ -2141,14 +2141,14 @@ mod tests {
         assert!(network.batched_calls.load(Ordering::Relaxed) > 0);
         assert!(network.hints.lock().unwrap().is_empty());
         network.reset_counts();
-        file.will_need_locator_buckets(&main_buckets, &[]);
+        file.hint_locator_buckets(&main_buckets, &[]);
         assert!(network.hints.lock().unwrap().is_empty());
         network.reset_counts();
-        file.read_locator_buckets_prehinted(&main_buckets, |_, _| Ok(()))
+        file.read_hinted_locators(&main_buckets, |_, _| Ok(()))
             .unwrap();
         assert!(network.hints.lock().unwrap().is_empty());
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
-        file.will_need_locator_buckets(&main_buckets, &[]);
+        file.hint_locator_buckets(&main_buckets, &[]);
         assert!(network.hints.lock().unwrap().is_empty());
 
         // 6. Corrupted page on cold batched path fails CRC and stays unverified on retry.

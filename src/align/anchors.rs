@@ -1027,13 +1027,13 @@ fn find_non_acgt(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 && is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support verified at runtime above.
-        return unsafe { find_non_acgt_avx2(bytes) };
+        return unsafe { find_ambiguous_avx2(bytes) };
     }
-    find_non_acgt_swar(bytes)
+    find_ambiguous_swar(bytes)
 }
 
 #[inline]
-fn find_non_acgt_swar(bytes: &[u8]) -> usize {
+fn find_ambiguous_swar(bytes: &[u8]) -> usize {
     let mut offset = 0usize;
     let (chunks, tail) = bytes.as_chunks::<8>();
     for &chunk in chunks {
@@ -1055,7 +1055,7 @@ fn find_non_acgt_swar(bytes: &[u8]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
+unsafe fn find_ambiguous_avx2(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
     let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
     let lut = _mm256_setr_epi8(
@@ -1099,7 +1099,7 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
         }
         offset += 32;
     }
-    offset + find_non_acgt_swar(&bytes[offset..])
+    offset + find_ambiguous_swar(&bytes[offset..])
 }
 
 fn scan_anchor_source(

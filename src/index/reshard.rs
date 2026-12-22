@@ -97,7 +97,7 @@ const OVERFLOW_SLICE_BITS: u32 = 10;
 const INPUT_POSTING_CAP: u64 = 256 << 20;
 const INPUT_POSTING_MIN: u64 = 16 << 20;
 /// Maximum section-4 size (256 MiB) to pre-decode into `PinnedColors` for local inputs.
-const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 256 << 20;
+const PINNED_COLOR_BYTES: u64 = 256 << 20;
 /// The most bytes that pinned color sets of all inputs of one reshard take together while they
 /// decode, stored offsets and sets with the decoded ones: a quarter of the free RAM up to this.
 /// Inputs past it read their sets on demand.
@@ -613,7 +613,7 @@ pub fn reshard(
     let out_text = output.to_string_lossy();
     if out_text.starts_with("s3://") {
         let cfg = ensure_s3(&mut _runtime, &mut s3_config)?;
-        options.reshard_locations_to_s3(&locations, &out_text, &cfg, None)
+        options.reshard_to_s3(&locations, &out_text, &cfg, None)
     } else {
         options.reshard_locations(&locations, output, None)
     }
@@ -652,17 +652,17 @@ impl ReshardOptions {
     /// Reshards resolved local or S3 [`Location`] inputs directly to the S3 prefix `output_s3` by
     /// streaming multipart uploads, without local disk. Without `sequence_base`, sequence paths are
     /// relative to `output_s3`.
-    pub fn reshard_locations_to_s3(
+    pub fn reshard_to_s3(
         &self,
         inputs: &[Location],
         output_s3: &str,
         config: &S3Config,
         sequence_base: Option<&str>,
     ) -> Result<IndexFile, IndexError> {
-        self.reshard_locations_to_s3_inner(inputs, output_s3, config, sequence_base, None)
+        self.stream_to_s3(inputs, output_s3, config, sequence_base, None)
     }
 
-    fn reshard_locations_to_s3_inner(
+    fn stream_to_s3(
         &self,
         inputs: &[Location],
         output_s3: &str,
@@ -769,7 +769,7 @@ fn reshard_opened_shards(
                     )
                 })?;
                 for file in &shard.manifest.sequence_files {
-                    let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
+                    let (bucket, key) = resolve_sequence_url(url, &file.path)?;
                     let _ = relative_s3_url(base, &bucket, &key)?;
                 }
             }
@@ -1324,12 +1324,12 @@ fn pin_colors(shards: &[InputShard], budget: u64) -> Result<(), IndexError> {
 
 /// The bytes that pinning the color sets of `shard` holds at once, its stored offsets and sets
 /// with the decoded sets and offsets, and whether it may pin: a local input pins at most
-/// `LOCAL_PIN_COLORS_MAX_BYTES`, as its pages come from its file.
+/// `PINNED_COLOR_BYTES`, as its pages come from its file.
 fn pin_cost(shard: &InputShard) -> (u64, bool) {
     let stored = [3, 4].map(|section| shard.seeds.section_range(section));
     let stored: u64 = stored.iter().map(|range| range.end - range.start).sum();
     let decoded = shard.seeds.color_bytes();
-    let eligible = shard.is_s3() || decoded <= LOCAL_PIN_COLORS_MAX_BYTES;
+    let eligible = shard.is_s3() || decoded <= PINNED_COLOR_BYTES;
     (stored + decoded + shard.seeds.offset_bytes(), eligible)
 }
 
@@ -1503,7 +1503,7 @@ enum PieceOrigin {
 
 /// Streams packed sequence pieces from local files and/or S3 sequence objects into a single output
 /// `.jamseq` chunk, matching `write_sequence_files` byte for byte.
-fn write_sequence_file_from_sources(
+fn join_sequence_sources(
     path: &Path,
     name: &str,
     shards: &[InputShard],
@@ -1616,7 +1616,7 @@ impl SeqCopyJob {
         gate: &Arc<PrefetchGate>,
     ) -> Result<Vec<FileRecord>, IndexError> {
         if self.any_s3 {
-            return write_sequence_file_from_sources(
+            return join_sequence_sources(
                 &self.path,
                 &self.name,
                 shards,
@@ -1716,7 +1716,7 @@ fn plan_part(
                                 .into(),
                         )
                     })?;
-                    let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
+                    let (bucket, key) = resolve_sequence_url(url, &file.path)?;
                     (origin, Some(relative_s3_url(base, &bucket, &key)?))
                 }
             }
@@ -2505,9 +2505,7 @@ fn visit_fanout_seeds(
         super::buckets::SketchBucket<'_>,
     ) -> Result<(), IndexError>| {
         if overflow {
-            ctx.input
-                .seeds
-                .read_overflow_sketch_buckets(&buckets, on_bucket)
+            ctx.input.seeds.read_overflow_sketches(&buckets, on_bucket)
         } else {
             ctx.input.seeds.read_sketch_buckets(&buckets, on_bucket)
         }
@@ -3955,9 +3953,7 @@ fn read_sketch_slice(
             }
         };
         if overflow {
-            input
-                .seeds
-                .read_overflow_sketch_buckets(&buckets, &mut visit)?;
+            input.seeds.read_overflow_sketches(&buckets, &mut visit)?;
         } else {
             input.seeds.read_sketch_buckets(&buckets, &mut visit)?;
         }
@@ -3988,9 +3984,7 @@ fn read_sketch_slice(
         Ok(())
     };
     if overflow {
-        input
-            .seeds
-            .read_overflow_sketch_buckets(&buckets, &mut collect)?;
+        input.seeds.read_overflow_sketches(&buckets, &mut collect)?;
     } else {
         input.seeds.read_sketch_buckets(&buckets, &mut collect)?;
     }
@@ -4086,7 +4080,7 @@ fn read_locator_slice(
         if overflow {
             input
                 .seeds
-                .read_overflow_sketch_buckets(&buckets, &mut collect_keys)?;
+                .read_overflow_sketches(&buckets, &mut collect_keys)?;
         } else {
             input
                 .seeds
@@ -4148,9 +4142,7 @@ fn read_locator_slice(
             }
         };
         if overflow {
-            input
-                .seeds
-                .read_overflow_sketch_buckets(&buckets, &mut visit)?;
+            input.seeds.read_overflow_sketches(&buckets, &mut visit)?;
         } else {
             input.seeds.read_sketch_buckets(&buckets, &mut visit)?;
         }
@@ -4167,9 +4159,7 @@ fn read_locator_slice(
             Ok(())
         };
         if overflow {
-            input
-                .seeds
-                .read_overflow_sketch_buckets(&buckets, &mut collect)?;
+            input.seeds.read_overflow_sketches(&buckets, &mut collect)?;
         } else {
             input.seeds.read_sketch_buckets(&buckets, &mut collect)?;
         }
@@ -4222,7 +4212,7 @@ fn read_locator_slice(
     if overflow {
         input
             .seeds
-            .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+            .load_overflow_locators(&loc_buckets, &mut read_loc)?;
     } else {
         input
             .seeds
@@ -4267,7 +4257,7 @@ fn read_locator_spans(
         )
     };
     if overflow {
-        seeds.read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+        seeds.load_overflow_locators(&loc_buckets, &mut read_loc)?;
     } else {
         seeds.read_locator_buckets(&loc_buckets, &mut read_loc)?;
     }
@@ -4421,7 +4411,7 @@ fn normalize_s3_segments(path: &str) -> Result<Vec<&str>, IndexError> {
 
 /// Resolves a sequence file path `relative` (from the manifest of `shard_s3_url`) into its
 /// `(bucket, normalized_key)` pair on S3.
-fn resolve_s3_sequence_url(
+fn resolve_sequence_url(
     shard_s3_url: &str,
     relative: &str,
 ) -> Result<(String, String), IndexError> {
@@ -4665,7 +4655,7 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_reader_correctness_coalescing_and_single_flight() {
+    fn prefetch_reads_once() {
         let mut random = rng(0x5ec0_1234);
         let data = random_bytes(&mut random, 10_240);
         let backing = CountingSource::new(data.clone());
@@ -4848,7 +4838,7 @@ mod tests {
     }
 
     #[test]
-    fn background_prefetch_fetches_next_chunk_inside_bound() {
+    fn background_prefetch_bounded() {
         let data: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
         let backing = CountingSource::new(data.clone());
         let prefetch = PrefetchReader::with_chunks(
@@ -4874,7 +4864,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_s3_path_and_url_cases() {
+    fn relative_s3_paths() {
         assert_eq!(
             relative_s3_path(
                 "indexes/spire-300k/shards/s00",
@@ -4911,7 +4901,7 @@ mod tests {
             relative_s3_path("shards/s00", "b0000.jamseq").unwrap(),
             "../../b0000.jamseq"
         );
-        let (bucket, key) = resolve_s3_sequence_url(
+        let (bucket, key) = resolve_sequence_url(
             "s3://pt-indexes/indexes/stage1/shard-0000.jam",
             "../batches/b0000/b0000.jamseq",
         )
@@ -4925,7 +4915,7 @@ mod tests {
         assert!(relative_s3_url("s3://other-bucket/indexes/shards/s00", &bucket, &key).is_err());
         assert!(relative_s3_url("/local/path", &bucket, &key).is_err());
         assert!(relative_s3_url("s3:///no-bucket", &bucket, &key).is_err());
-        assert!(resolve_s3_sequence_url("s3://pt-indexes/shard.jam", "../escape.jamseq").is_err());
+        assert!(resolve_sequence_url("s3://pt-indexes/shard.jam", "../escape.jamseq").is_err());
     }
 
     fn sample_entries(count: usize) -> Vec<Vec<Vec<u8>>> {
@@ -5123,7 +5113,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_colors_read_and_crc_checked_once() {
+    fn pinned_colors_once() {
         let directory = tempfile::tempdir().unwrap();
         let inputs = write_entries(directory.path(), &sample_entries(6));
         let path = directory.path().join("b0000.jam");
@@ -5165,7 +5155,7 @@ mod tests {
     }
 
     #[test]
-    fn reshard_parity_s3_in_and_direct_s3_multipart_out() {
+    fn s3_reshard_parity() {
         let directory = tempfile::tempdir().unwrap();
         let entries = sample_entries(6);
         let inputs = write_entries(directory.path(), &entries);
@@ -5313,7 +5303,7 @@ mod tests {
                 .reshard_locations(&s3_inputs, &local_ref_dir, Some(&s3_prefix))
                 .unwrap();
             let direct_idx = reshard_opts(shards_n, false)
-                .reshard_locations_to_s3_inner(&s3_inputs, &s3_prefix, &s3, None, Some(4096))
+                .stream_to_s3(&s3_inputs, &s3_prefix, &s3, None, Some(4096))
                 .unwrap();
             assert_eq!(direct_idx, local_ref_idx);
             let stored_dir = store.join(format!("indexes/shards/direct-{shards_n}"));
@@ -5345,7 +5335,7 @@ mod tests {
         // 2d. Direct S3 output rejects --copy-sequences cleanly.
         assert!(
             reshard_opts(1, true)
-                .reshard_locations_to_s3(&s3_inputs, "s3://bucket/indexes/shards/bad", &s3, None)
+                .reshard_to_s3(&s3_inputs, "s3://bucket/indexes/shards/bad", &s3, None)
                 .is_err()
         );
 
@@ -5373,7 +5363,7 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_reader_panic_unwind_wakes_waiters_and_refetches() {
+    fn prefetch_panic_refetches() {
         struct PanicOnceSource {
             data: Vec<u8>,
             panic_next: AtomicBool,
@@ -5414,7 +5404,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_local_and_s3_without_copy_sequences_rejected() {
+    fn mixed_sources_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let entries = sample_entries(4);
         let inputs = write_entries(directory.path(), &entries);
@@ -5747,7 +5737,7 @@ mod tests {
     }
 
     #[test]
-    fn reshard_many_s3_inputs_few_threads_matches_single_thread() {
+    fn s3_reshard_threads() {
         let directory = tempfile::tempdir().unwrap();
         let entries = sample_entries(24);
         let inputs = write_entries(directory.path(), &entries);

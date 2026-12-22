@@ -4417,7 +4417,7 @@ pub(super) fn unpack_2bit_codes(
 }
 
 #[cfg(test)]
-fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+fn unpack_scalar_bases(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
     unpack_slice_scalar::<false>(packed, first_byte, range, out);
 }
 

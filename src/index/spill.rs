@@ -170,7 +170,7 @@ struct SpillReadScratch {
 }
 
 /// Most keys are unique. Sort the secondary fields only within equal-key runs.
-fn radix_sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<SpillRecord>) {
+fn sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<SpillRecord>) {
     if records.len() < SPILL_RADIX_THRESHOLD || records.len() >= u32::MAX as usize {
         records.sort_unstable();
         return;
@@ -186,7 +186,7 @@ fn radix_sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<Spill
     }
 }
 
-fn radix_sort_key_locs(records: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>) {
+fn sort_key_locs(records: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>) {
     if records.len() < ENTRY_RADIX_THRESHOLD || records.len() >= u32::MAX as usize {
         records.sort_unstable();
         return;
@@ -321,7 +321,7 @@ impl SeedSpill {
         }
         let coarse = self.positions && entry & COARSE != 0;
         let input = if coarse { entry & !COARSE } else { entry };
-        radix_sort_key_locs(records, &mut scratch.radix);
+        sort_key_locs(records, &mut scratch.radix);
         records.dedup();
         if let Some(store) = &self.sketches {
             let keys = records.chunk_by(|a, b| a.0 == b.0).map(|run| run[0].0);
@@ -601,7 +601,7 @@ impl Units<'_> {
             )?;
             // Partitions are disjoint and strictly ascending in top key bits, so sorting each
             // partition slice in place produces a globally sorted unit before deduplication.
-            radix_sort_spill_records(&mut scratch.records[start..], &mut scratch.radix);
+            sort_spill_records(&mut scratch.records[start..], &mut scratch.radix);
         }
         if any_disk {
             scratch.records.dedup();
@@ -1650,7 +1650,7 @@ mod tests {
                         bucket.locations(stored.place, rank as u32, &mut values)
                     };
                     match stored.overflow {
-                        true => file.read_overflow_locator_buckets(&[stored.bucket], &mut visit),
+                        true => file.load_overflow_locators(&[stored.bucket], &mut visit),
                         false => file.read_locator_buckets(&[stored.bucket], &mut visit),
                     }
                     .unwrap();
@@ -1995,17 +1995,17 @@ mod tests {
         }
     }
 
-    fn assert_spill_radix_matches(mut input: Vec<SpillRecord>, scratch: &mut Vec<SpillRecord>) {
+    fn assert_spill_sort(mut input: Vec<SpillRecord>, scratch: &mut Vec<SpillRecord>) {
         let mut expected = input.clone();
         expected.sort_unstable();
-        radix_sort_spill_records(&mut input, scratch);
+        sort_spill_records(&mut input, scratch);
         assert_eq!(input, expected);
     }
 
-    fn assert_entry_radix_matches(mut input: Vec<(u64, u32)>, scratch: &mut Vec<(u64, u32)>) {
+    fn assert_entry_sort(mut input: Vec<(u64, u32)>, scratch: &mut Vec<(u64, u32)>) {
         let mut expected = input.clone();
         expected.sort_unstable();
-        radix_sort_key_locs(&mut input, scratch);
+        sort_key_locs(&mut input, scratch);
         assert_eq!(input, expected);
     }
 
@@ -2023,12 +2023,12 @@ mod tests {
             .iter()
             .map(|record| (record.key, record.location))
             .collect();
-        assert_spill_radix_matches(records, &mut Vec::new());
-        assert_entry_radix_matches(pairs, &mut Vec::new());
+        assert_spill_sort(records, &mut Vec::new());
+        assert_entry_sort(pairs, &mut Vec::new());
     }
 
     #[test]
-    fn radix_sort_spill_records_parity() {
+    fn spill_sort_parity() {
         let mut random = rng(0x5a11_0001);
         let mut scratch = Vec::new();
         // Empty, single, below threshold, boundary, medium, and large random slices.
@@ -2042,7 +2042,7 @@ mod tests {
                     location: random.random_range(0..4_000),
                 })
                 .collect();
-            assert_spill_radix_matches(main, &mut scratch);
+            assert_spill_sort(main, &mut scratch);
 
             // Overflow-partition pattern: constant top 8 bits, 36 varying key bits.
             let ov_prefix = 0x5d_u64 << 36;
@@ -2053,7 +2053,7 @@ mod tests {
                     location: random.random::<u32>(),
                 })
                 .collect();
-            assert_spill_radix_matches(overflow, &mut scratch);
+            assert_spill_sort(overflow, &mut scratch);
         }
 
         // Duplicate-heavy slice with many identical keys and tied (entry, location) pairs.
@@ -2065,7 +2065,7 @@ mod tests {
                 location: random.random_range(0..4),
             })
             .collect();
-        assert_spill_radix_matches(dups, &mut scratch);
+        assert_spill_sort(dups, &mut scratch);
 
         // All-identical slice (0 varying bytes).
         let same = vec![
@@ -2076,7 +2076,7 @@ mod tests {
             };
             1_024
         ];
-        assert_spill_radix_matches(same, &mut scratch);
+        assert_spill_sort(same, &mut scratch);
 
         // Full 64-bit random keys + full 32-bit entry and location.
         let full: Vec<SpillRecord> = (0..8_192)
@@ -2086,11 +2086,11 @@ mod tests {
                 location: random.random::<u32>(),
             })
             .collect();
-        assert_spill_radix_matches(full, &mut scratch);
+        assert_spill_sort(full, &mut scratch);
     }
 
     #[test]
-    fn radix_sort_key_locs_parity() {
+    fn entry_sort_parity() {
         let mut random = rng(0x5a11_0002);
         let mut scratch = Vec::new();
         // Empty, small, threshold boundary, medium, and large overflow-mixed tagged keys.
@@ -2102,7 +2102,7 @@ mod tests {
                     (overflow | raw, random.random_range(0..10_000))
                 })
                 .collect();
-            assert_entry_radix_matches(mixed, &mut scratch);
+            assert_entry_sort(mixed, &mut scratch);
         }
 
         // Duplicate-heavy slice with identical keys and varying/duplicate locations.
@@ -2120,16 +2120,16 @@ mod tests {
                 )
             })
             .collect();
-        assert_entry_radix_matches(dups, &mut scratch);
+        assert_entry_sort(dups, &mut scratch);
 
         // All-identical slice (0 varying bytes).
-        assert_entry_radix_matches(vec![(0x1_0000_0000_0042, 99); 1_024], &mut scratch);
+        assert_entry_sort(vec![(0x1_0000_0000_0042, 99); 1_024], &mut scratch);
 
         // Full 64-bit keys + full 32-bit locations.
         let full: Vec<(u64, u32)> = (0..2_048)
             .map(|_| (random.random::<u64>(), random.random::<u32>()))
             .collect();
-        assert_entry_radix_matches(full, &mut scratch);
+        assert_entry_sort(full, &mut scratch);
     }
 
     #[test]

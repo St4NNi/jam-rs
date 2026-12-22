@@ -1456,7 +1456,7 @@ mod tests {
                 Ok(())
             };
             if overflow {
-                seeds.read_overflow_sketch_buckets(&buckets, visit).unwrap();
+                seeds.read_overflow_sketches(&buckets, visit).unwrap();
             } else {
                 seeds.read_sketch_buckets(&buckets, visit).unwrap();
             }

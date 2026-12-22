@@ -568,7 +568,7 @@ fn planted_query_confirmed() {
 }
 
 #[test]
-fn skipped_entry_left_out() {
+fn skipped_entry_omitted() {
     // With entry 1 left out it has no events, and entry 0 has the same events as without.
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
@@ -610,7 +610,7 @@ fn decision_drops_entry() {
 /// An entry whose fragments pass the memory limit is aligned again alone once the other entries
 /// are done, with the limit raised, and decided as with the default limits.
 #[test]
-fn oversized_entry_aligned_again() {
+fn oversized_entry_realigned() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
     let config = config(SearchStage::Align);
@@ -782,7 +782,7 @@ fn raised_contig_only() {
 /// An entry whose next raise is refused after a try that kept one contig is decided within its
 /// limits as when it is aligned within those limits at once.
 #[test]
-fn last_resort_keeps_nothing() {
+fn last_resort_empty() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0x1a57);
     let query = random_bases(&mut random, 110_000);
@@ -833,7 +833,7 @@ fn last_resort_keeps_nothing() {
 /// search completes, and the summary names the entry, the limit and the share kept. Its
 /// fragments stay within the limit that the tiny budget allows, so none is kept here.
 #[test]
-fn oversized_entry_within_limits() {
+fn oversized_entry_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
     let mut config = config(SearchStage::Align);
@@ -1377,7 +1377,7 @@ fn slices_take_all() {
 
 /// Stage 3 query tables are built lazily only once at least one candidate entry is located.
 #[test]
-fn prepared_query_built_lazily() {
+fn prepared_query_lazy() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, planted) = planted_shard(directory.path());
     let unrelated = random_bases(&mut rng(0x1a27), QUERY_LENGTH);
@@ -1443,7 +1443,7 @@ fn locator_passes(count: usize, repeated: Option<usize>, frequent: bool) -> u64 
     };
     let run = |limit| {
         let searcher = Searcher::new(&shard).unwrap().with_location_limit(limit);
-        shard.seed_file().reset_locator_bucket_reads();
+        shard.seed_file().reset_bucket_reads();
         let (summary, events) = search_with(&searcher, &query, false, &config, false);
         assert!(matches!(summary.completion, Completion::Complete));
         assert_eq!(summary.align.confirmed_entries, count as u64);
@@ -1495,7 +1495,7 @@ fn isolates_oversized_entry() {
 /// Frequent-seed locator buckets are read once across multi-slice Stage 2 searches (and bounded
 /// cleanly by super-slice pair budgets), giving exact bit-for-bit results matching single-slice.
 #[test]
-fn frequent_seeds_deduplicated_across_slices() {
+fn frequent_seeds_deduplicated() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0xf2e9);
     let query = random_bases(&mut random, 2_000);
@@ -1520,7 +1520,7 @@ fn frequent_seeds_deduplicated_across_slices() {
         ..config(SearchStage::Align)
     };
     let single = Searcher::new(&shard).unwrap().with_locate_slice(1_000);
-    shard.seed_file().reset_locator_bucket_reads();
+    shard.seed_file().reset_bucket_reads();
     let (expected_summary, expected_events) = search_with(&single, &query, false, &cfg, false);
     let single_locator_reads = shard.seed_file().locator_bucket_reads();
     assert!(expected_summary.sketch.frequent_seeds > 0);
@@ -1531,7 +1531,7 @@ fn frequent_seeds_deduplicated_across_slices() {
     // Multi-slice with single super-slice reads frequent-seed locator buckets ONCE across all 6
     // slices (not 6x), matching the single-slice bucket read count (plus any rare-seed overlap).
     let multi = Searcher::new(&shard).unwrap().with_locate_slice(6);
-    shard.seed_file().reset_locator_bucket_reads();
+    shard.seed_file().reset_bucket_reads();
     let (multi_summary, multi_events) = search_with(&multi, &query, false, &cfg, false);
     let multi_locator_reads = shard.seed_file().locator_bucket_reads();
     assert_eq!(without_times(multi_summary), expected_text);
@@ -1547,7 +1547,7 @@ fn frequent_seeds_deduplicated_across_slices() {
         .unwrap()
         .with_locate_slice(6)
         .with_location_limit(64);
-    shard.seed_file().reset_locator_bucket_reads();
+    shard.seed_file().reset_bucket_reads();
     let (bounded_summary, bounded_events) = search_with(&bounded, &query, false, &cfg, false);
     let bounded_locator_reads = shard.seed_file().locator_bucket_reads();
     assert_eq!(without_times(bounded_summary), expected_text);
@@ -1562,7 +1562,7 @@ fn frequent_seeds_deduplicated_across_slices() {
 /// split fragment placed beyond `query_len + 1_024` across a 16 KiB bin boundary is still found
 /// losslessly.
 #[test]
-fn align_preserves_configured_flank_zero_loss() {
+fn align_preserves_flank() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0xf1a4);
     let query = random_bases(&mut random, 1_300);
@@ -1615,7 +1615,7 @@ fn align_preserves_configured_flank_zero_loss() {
 /// slice and no entry passed locally. It still sets `Completion::ResourceIncomplete` when nothing
 /// failed or stopped, and yields to any later stop or error.
 #[test]
-fn stolen_resource_incomplete_does_not_abort_later_slices_or_mask_stop() {
+fn stolen_limit_continues() {
     use super::AlignStageError;
     use super::LocatedEntry;
     use super::align_stage::Limit;

@@ -471,7 +471,7 @@ fn assert_locators(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
             })
         };
         match overflow {
-            true => file.read_overflow_locator_buckets(&buckets, &mut visit),
+            true => file.load_overflow_locators(&buckets, &mut visit),
             false => file.read_locator_buckets(&buckets, &mut visit),
         }
         .unwrap();

@@ -68,7 +68,7 @@ pub struct SearchConfig {
     pub skip_entry: Option<u32>,
     /// Whether raising a limit in stage 3 flushes the shared contig-table cache. Disabled when
     /// concurrent server requests share the cache so one raise does not evict active searches.
-    pub pause_tables_on_raise: bool,
+    pub pause_on_raise: bool,
     /// Whether the decoded blocks of a cluster leave the shared cache with its last candidate, as
     /// for a search that no other follows. Else they stay for the next search until others need
     /// the room.
@@ -80,7 +80,7 @@ pub struct SearchConfig {
 /// The sketch bytes per lookup above which a shared lookup pass pays. A query's own pass reads up
 /// to its whole sketch part, at about 0.3 ns per byte on CephFS, and the shared pass makes its
 /// lookups a second time, at about 70 ns each (measured on worm): 230 bytes, rounded up.
-const SKETCH_BYTES_PER_LOOKUP: u64 = 256;
+const LOOKUP_SKETCH_BYTES: u64 = 256;
 /// Maximum number of candidates whose reads are requested ahead of the workers.
 pub(super) const ENTRIES_AHEAD: usize = 512;
 
@@ -107,7 +107,7 @@ impl Default for SearchConfig {
             flank: 8_192,
             threads: 0,
             skip_entry: None,
-            pause_tables_on_raise: true,
+            pause_on_raise: true,
             release_clusters: false,
             align: AlignStageConfig::default(),
         }
@@ -689,7 +689,7 @@ impl<'a> Searcher<'a> {
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
-    /// read more sketch bytes than making its lookups again costs, at `SKETCH_BYTES_PER_LOOKUP`.
+    /// read more sketch bytes than making its lookups again costs, at `LOOKUP_SKETCH_BYTES`.
     pub fn shares_lookups(&self, length: u64, circular: bool, config: &SearchConfig) -> bool {
         self.shares_sketch(self.sketch_bytes(), length, circular, config)
     }
@@ -712,7 +712,7 @@ impl<'a> Searcher<'a> {
     }
 
     fn share_sketch(bytes: u64, keys: u64) -> bool {
-        bytes >= keys.saturating_mul(SKETCH_BYTES_PER_LOOKUP)
+        bytes >= keys.saturating_mul(LOOKUP_SKETCH_BYTES)
     }
 
     /// Make shared lookups without filtering them for a particular set of shards.
@@ -932,7 +932,7 @@ impl<'a> Searcher<'a> {
         events: &SyncSender<EntryEvent>,
     ) -> Result<SearchSummary, SearchError> {
         let parts = (None, None, BatchParts::default());
-        self.search_prepared_with_stealer(query, circular, config, control, events, parts, None)
+        self.search_prepared_stealing(query, circular, config, control, events, parts, None)
     }
 
     /// As `search`, allowing an optional stage-3 work stealer to offload located entries when
@@ -948,7 +948,7 @@ impl<'a> Searcher<'a> {
         stealer: &Stage3StealerFn<'_>,
     ) -> Result<SearchSummary, SearchError> {
         let parts = (None, None, BatchParts::default());
-        self.search_prepared_with_stealer(
+        self.search_prepared_stealing(
             query,
             circular,
             config,
@@ -971,11 +971,11 @@ impl<'a> Searcher<'a> {
         events: &SyncSender<EntryEvent>,
         parts: (Option<PreparedKmers>, Option<&SharedQuery>, BatchParts<'_>),
     ) -> Result<SearchSummary, SearchError> {
-        self.search_prepared_with_stealer(query, circular, config, control, events, parts, None)
+        self.search_prepared_stealing(query, circular, config, control, events, parts, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_prepared_with_stealer(
+    fn search_prepared_stealing(
         &self,
         query: &[u8],
         circular: bool,
@@ -1681,7 +1681,7 @@ impl<'a> Searcher<'a> {
         // disabled to avoid flushing concurrent server searches.
         let _paused = (!passed.is_empty()
             && request.config.align.memory_budget > 0
-            && request.config.pause_tables_on_raise)
+            && request.config.pause_on_raise)
             .then(|| self.shard.paused_tables());
         let mut released = false;
         let mut make_room = |align: &AlignStageConfig| {
@@ -2156,7 +2156,7 @@ impl Searcher<'static> {
 
     /// Builds a `Limit::FragmentBytes` overflow error so screen retries can raise
     /// `max_fragment_bytes` cleanly across cached per-contig results.
-    pub fn fragment_bytes_too_large(needed: u64, limit: u64) -> AlignStageError {
+    pub fn fragments_too_large(needed: u64, limit: u64) -> AlignStageError {
         AlignStageError::TooLarge {
             what: "the fragments of one entry",
             needed,
@@ -2850,8 +2850,8 @@ fn order_candidates(shard: &Shard, candidates: &mut [PossibleEntry], threads: us
 /// Most clusters whose entries are searched side by side.
 const CLUSTERS_ASIDE: usize = 12;
 
-/// Round-robin interleaves clustered candidates in balanced batches of up to `threads`
-/// (clamped to 2..=`CLUSTERS_ASIDE`) adjacent clusters to bound simultaneously open packs and decoded blocks.
+/// Round-robin interleaves clustered candidates in balanced batches of up to `threads` (clamped to
+/// 2..=`CLUSTERS_ASIDE`) adjacent clusters, which bounds the open packs and decoded blocks.
 fn interleave_run(
     run: &mut [PossibleEntry],
     cluster_of: impl Fn(u32) -> Option<u32>,
@@ -3124,7 +3124,7 @@ mod tests {
         assert_eq!(summary.locate.entries, 6);
         let reads = shard.seed_file().locator_bucket_reads();
         assert!(reads > 0);
-        shard.seed_file().reset_locator_bucket_reads();
+        shard.seed_file().reset_bucket_reads();
         let split = searcher.with_locate_slice(2);
         let (_, events) = search_with(&split, &query, false, &config, false);
         assert_eq!(events, expected);

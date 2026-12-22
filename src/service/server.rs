@@ -401,7 +401,7 @@ impl Server {
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         let (active, active_guard) = ActiveGuard::enter(&self.state.active);
         config.align.memory_budget = self.retry_budget(active);
-        config.pause_tables_on_raise = active <= 1;
+        config.pause_on_raise = active <= 1;
         // Run inside the dedicated `steal_pool` (which already honors `config.threads`).
         config.threads = 0;
         let state = Arc::clone(&self.state);
@@ -493,7 +493,7 @@ impl Server {
         let (active, active_guard) = ActiveGuard::enter(&self.state.active);
         config.align.memory_budget = self.retry_budget(active);
         // Avoid flushing the shared contig-table cache while other searches run concurrently.
-        config.pause_tables_on_raise = active <= 1;
+        config.pause_on_raise = active <= 1;
         let pool = if self.state.fast_pool.is_some() && (used_fast_lane || (is_fast && active > 1))
         {
             self.state.fast_pool.clone()

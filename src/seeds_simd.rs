@@ -48,16 +48,16 @@ pub(super) fn scan_bases(bytes: &[u8], use_avx2: Avx2Flag) -> usize {
     if use_avx2.0 && bytes.len() >= 32 {
         // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
         // `is_x86_feature_detected!("avx2")`.
-        return unsafe { find_non_acgt_avx2(bytes) };
+        return unsafe { find_ambiguous_avx2(bytes) };
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2.0;
-    find_non_acgt_swar(bytes)
+    find_ambiguous_swar(bytes)
 }
 
 /// Portable 8-byte SWAR scan for the first byte in `bytes` that is not `ACGTacgt`.
 #[inline]
-pub(super) fn find_non_acgt_swar(bytes: &[u8]) -> usize {
+pub(super) fn find_ambiguous_swar(bytes: &[u8]) -> usize {
     let mut offset = 0;
     let (chunks, tail) = bytes.as_chunks::<8>();
     for chunk in chunks {
@@ -93,7 +93,7 @@ fn eq_byte_swar(word: u64, target: u8) -> u64 {
 /// loop iteration.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
+unsafe fn find_ambiguous_avx2(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
 
     let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
@@ -142,7 +142,7 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
         }
         offset += 32;
     }
-    offset + find_non_acgt_swar(&bytes[offset..])
+    offset + find_ambiguous_swar(&bytes[offset..])
 }
 
 /// Converts a slice `src` of clean ASCII bases (`ACGTacgt`) into 2-bit codes (A 0, C 1, G 2, T 3)
@@ -154,17 +154,17 @@ pub(super) fn encode_bases(src: &[u8], dst: &mut [u8], use_avx2: Avx2Flag) {
     if use_avx2.0 && src.len() >= 32 {
         // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, and `src.len() == dst.len()`
         // is enforced above.
-        unsafe { ascii_to_2bit_avx2(src, dst) };
+        unsafe { pack_ascii_avx2(src, dst) };
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2.0;
-    ascii_to_2bit_swar(src, dst);
+    pack_ascii_swar(src, dst);
 }
 
 /// Portable 8-byte SWAR conversion of clean `ACGTacgt` bytes to 2-bit codes.
 #[inline]
-pub(super) fn ascii_to_2bit_swar(src: &[u8], dst: &mut [u8]) {
+pub(super) fn pack_ascii_swar(src: &[u8], dst: &mut [u8]) {
     assert_eq!(src.len(), dst.len());
     let (src_chunks, src_tail) = src.as_chunks::<8>();
     let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
@@ -182,7 +182,7 @@ pub(super) fn ascii_to_2bit_swar(src: &[u8], dst: &mut [u8]) {
 /// AVX2 conversion of clean `ACGTacgt` bytes to 2-bit codes via a single `vpshufb` per 32 bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn ascii_to_2bit_avx2(src: &[u8], dst: &mut [u8]) {
+unsafe fn pack_ascii_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::*;
 
     assert_eq!(src.len(), dst.len());
@@ -204,7 +204,7 @@ unsafe fn ascii_to_2bit_avx2(src: &[u8], dst: &mut [u8]) {
         i += 32;
     }
     if i < len {
-        ascii_to_2bit_swar(&src[i..], &mut dst[i..]);
+        pack_ascii_swar(&src[i..], &mut dst[i..]);
     }
 }
 
@@ -971,7 +971,7 @@ mod tests {
     use crate::test_support::{random_bases, rng};
     use rand::RngExt;
 
-    fn scalar_find_non_acgt(bytes: &[u8]) -> usize {
+    fn find_ambiguous_scalar(bytes: &[u8]) -> usize {
         bytes
             .iter()
             .position(|&b| base_code(b).is_none())
@@ -979,18 +979,18 @@ mod tests {
     }
 
     #[test]
-    fn find_non_acgt_swar_and_avx2_exhaustive_bytes_and_lanes() {
+    fn ambiguous_search_exhaustive() {
         // Test every byte value 0..=255 at every lane position 0..=71 across lengths up to 135.
         let mut buf = vec![b'A'; 135];
         for (i, b) in buf.iter_mut().enumerate() {
             *b = b"ACGTacgt"[i & 7];
         }
-        assert_eq!(find_non_acgt_swar(&buf), buf.len());
+        assert_eq!(find_ambiguous_swar(&buf), buf.len());
         assert_eq!(find_non_acgt(&buf), buf.len());
 
         for len in 0..=135 {
             let slice = &buf[..len];
-            assert_eq!(find_non_acgt_swar(slice), len);
+            assert_eq!(find_ambiguous_swar(slice), len);
             assert_eq!(find_non_acgt(slice), len);
         }
 
@@ -1000,9 +1000,9 @@ mod tests {
             let orig = buf[pos];
             for byte in 0..=u8::MAX {
                 buf[pos] = byte;
-                let expected = scalar_find_non_acgt(&buf[..72]);
+                let expected = find_ambiguous_scalar(&buf[..72]);
                 assert_eq!(
-                    find_non_acgt_swar(&buf[..72]),
+                    find_ambiguous_swar(&buf[..72]),
                     expected,
                     "swar pos={pos} byte={byte:#04x}"
                 );
@@ -1023,8 +1023,8 @@ mod tests {
                 for at in 0..15 {
                     pair_buf[at] = a;
                     pair_buf[at + 1] = b;
-                    let expected = scalar_find_non_acgt(&pair_buf);
-                    assert_eq!(find_non_acgt_swar(&pair_buf), expected);
+                    let expected = find_ambiguous_scalar(&pair_buf);
+                    assert_eq!(find_ambiguous_swar(&pair_buf), expected);
                     assert_eq!(find_non_acgt(&pair_buf), expected);
                     pair_buf[at] = b'A';
                     pair_buf[at + 1] = b'C';
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn ascii_to_2bit_swar_and_avx2_match_scalar() {
+    fn ascii_packing_matches() {
         let mut r = rng(0x51a0);
         for len in 0..=270 {
             let seq: Vec<u8> = (0..len)
@@ -1043,7 +1043,7 @@ mod tests {
             let expected: Vec<u8> = seq.iter().map(|&b| base_code(b).unwrap()).collect();
 
             let mut out_swar = vec![0xFFu8; len];
-            ascii_to_2bit_swar(&seq, &mut out_swar);
+            pack_ascii_swar(&seq, &mut out_swar);
             assert_eq!(out_swar, expected, "swar len={len}");
 
             let mut out_dispatch = vec![0xFFu8; len];
@@ -1081,7 +1081,7 @@ mod tests {
         out
     }
 
-    fn scalar_query_kmers_ref(seeder: &Seeder, query: &[u8]) -> Vec<Kmer> {
+    fn scalar_query_kmers(seeder: &Seeder, query: &[u8]) -> Vec<Kmer> {
         let k = seeder.scheme().k;
         let min_entropy = seeder.scheme().min_entropy;
         let k_usize = usize::from(k);
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn vectorized_kmers_and_query_kmers_match_scalar_bit_for_bit() {
+    fn vectorized_kmers_match() {
         let mut r = rng(0x5eed_1234);
         let mut mixed = Vec::new();
         mixed.extend(random_bases(&mut r, 300));
@@ -1156,7 +1156,7 @@ mod tests {
                     .unwrap();
                     let mut got_qk = Vec::new();
                     seeder.query_kmers(seq, |kmer| got_qk.push(kmer));
-                    let exp_qk = scalar_query_kmers_ref(&seeder, seq);
+                    let exp_qk = scalar_query_kmers(&seeder, seq);
                     assert_eq!(
                         got_qk,
                         exp_qk,
@@ -1181,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn count_acgt_swar_and_avx2_match_scalar_exhaustively() {
+    fn base_counts_match() {
         let scalar = |bytes: &[u8]| -> usize {
             bytes
                 .iter()
@@ -1254,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seeder_neighbour_methods_match_scalar_kmers() {
+    fn seeder_neighbours_match() {
         let mut r = rng(0x5eed_5678);
         let mut query = random_bases(&mut r, 80);
         query[30] = b'N';
@@ -1325,7 +1325,7 @@ mod tests {
         let mut got_indel = Vec::new();
         seeder.query_neighbours_indel(&query, false, |km| got_indel.push(km));
         let mut got_indel_at = Vec::new();
-        seeder.query_neighbours_indel_at(&query, false, |km| got_indel_at.push(km));
+        seeder.query_indel_neighbours(&query, false, |km| got_indel_at.push(km));
         assert!(!got_indel.is_empty());
         assert_eq!(
             &got_indel[..got_indel_at.len()],
@@ -1406,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_prefix_matches_scalar() {
+    fn safe_prefix_matches() {
         let mut draws = rng(0x5a5a);
         for &k in &[15usize, 21, 25, 31] {
             let side = k + 1;
@@ -1484,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_min_matches_scalar() {
+    fn scan_min_matches() {
         let mut draws = rng(0x7711);
         for &span in &[1usize, 7, 16, 32, 64] {
             for &count in &[1usize, 15, 16, 17, 64, 200] {

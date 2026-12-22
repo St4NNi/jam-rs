@@ -723,7 +723,7 @@ impl Seeder {
         mut emit: impl FnMut(Kmer),
     ) {
         for start in 0..query.len() {
-            self.query_neighbours_indel_at(&query[start..], substituted, |mut kmer| {
+            self.query_indel_neighbours(&query[start..], substituted, |mut kmer| {
                 kmer.position = start as u64;
                 emit(kmer);
             });
@@ -732,7 +732,7 @@ impl Seeder {
 
     /// Calls `emit` for each internal indel at the first start, optionally with one substitution.
     #[cfg(test)]
-    pub fn query_neighbours_indel_at(
+    pub fn query_indel_neighbours(
         &self,
         query: &[u8],
         substituted: bool,

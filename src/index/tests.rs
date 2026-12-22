@@ -93,7 +93,7 @@ fn check_seed_file(file: &SeedFile, hash: u64, entry: u32, expected: SeedLocatio
     let mut visit =
         |_, bucket: buckets::LocatorBucket<'_>| bucket.locations(stored.place, rank, &mut values);
     if stored.overflow {
-        file.read_overflow_locator_buckets(&[stored.bucket], &mut visit)
+        file.load_overflow_locators(&[stored.bucket], &mut visit)
             .unwrap();
     } else {
         file.read_locator_buckets(&[stored.bucket], &mut visit)
@@ -902,7 +902,7 @@ fn stored_keys_decode() {
             match (overflow, bucket_bits) {
                 (_, 0) => Ok(()),
                 (false, _) => file.read_sketch_buckets(&buckets, &mut visit),
-                (true, _) => file.read_overflow_sketch_buckets(&buckets, &mut visit),
+                (true, _) => file.read_overflow_sketches(&buckets, &mut visit),
             }
             .unwrap();
         }

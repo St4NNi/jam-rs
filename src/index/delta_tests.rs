@@ -3117,7 +3117,7 @@ fn slot_resident_ratio() {
 /// Multi-page slot packs, whose pages hold whole slice groups, decode each page independently
 /// without cross-page loads and refuse damaged headers or pages.
 #[test]
-fn slot_pages_boundary_and_damage() {
+fn slot_page_boundaries() {
     let mut random = rng(0x5107_0256);
     let rep = random_bases(&mut random, 16_000);
     let mut slots: Vec<Vec<u8>> = Vec::with_capacity(600);

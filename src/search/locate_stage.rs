@@ -630,7 +630,7 @@ fn prefetch_locator_buckets(
             return;
         }
     }
-    seed_file.will_need_locator_buckets(&main_buckets, &overflow_buckets);
+    seed_file.hint_locator_buckets(&main_buckets, &overflow_buckets);
 }
 
 fn locate_chunks<'a>(
@@ -1590,7 +1590,7 @@ mod unit_tests {
                     buckets.dedup();
                     match overflow {
                         false => file.read_locator_buckets(&buckets, |_, _| Ok(())),
-                        true => file.read_overflow_locator_buckets(&buckets, |_, _| Ok(())),
+                        true => file.load_overflow_locators(&buckets, |_, _| Ok(())),
                     }
                     .unwrap();
                 }
