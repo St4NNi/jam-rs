@@ -27,7 +27,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
@@ -936,22 +936,26 @@ impl PostingFilter {
         let count = table.len();
         let num_words = (count.saturating_mul(4).next_power_of_two()).clamp(64, Self::MAX_WORDS);
         let mask = num_words - 1;
-        let mut words = vec![0u64; num_words];
-        let mut joined = Vec::new();
-        let mut lengths = Vec::new();
-        for posting in table.postings() {
-            joined.clear();
-            if decode_joined(posting, &mut joined).is_none() {
-                continue;
-            }
-            let lists = joined[0] as usize;
-            let bounds = &joined[1..lists + 2];
-            let values = &joined[lists + 2..];
-            lengths.clear();
-            lengths.extend(bounds.windows(2).map(|w| w[1] - w[0]));
-            let tag = posting_tag(&lengths, values);
-            words[(tag as usize) & mask] |= Self::bits(tag);
-        }
+        let words: Vec<AtomicU64> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+        (0..count)
+            .into_par_iter()
+            .with_min_len(1_024)
+            .for_each_init(
+                || (Vec::new(), Vec::new()),
+                |(joined, lengths), id| {
+                    joined.clear();
+                    if decode_joined(table.get(id), joined).is_none() {
+                        return;
+                    }
+                    let lists = joined[0] as usize;
+                    let bounds = &joined[1..lists + 2];
+                    lengths.clear();
+                    lengths.extend(bounds.windows(2).map(|pair| pair[1] - pair[0]));
+                    let tag = posting_tag(lengths, &joined[lists + 2..]);
+                    words[(tag as usize) & mask].fetch_or(Self::bits(tag), Ordering::Relaxed);
+                },
+            );
+        let words = words.into_iter().map(AtomicU64::into_inner).collect();
         Self { words, mask }
     }
 
