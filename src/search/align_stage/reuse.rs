@@ -327,6 +327,8 @@ pub(super) fn stride_phase(span: CopySpan, a: u64, stride: u64) -> Option<u8> {
 pub(crate) struct ExactReuse {
     /// Lazily initialized sharded class tables; lock order is strictly `classes` before `copies`.
     classes: OnceLock<Box<[RwLock<ClassMap>]>>,
+    /// Whether any class was claimed by its copy key alone, which only its own cluster can hit.
+    has_keyed: AtomicBool,
     /// Lazily initialized copy-key tables: equal keys hold equal bases without reading.
     copies: OnceLock<Box<[RwLock<HashTable<Learned>>]>>,
     /// Whether any copy key has been learned into `copies`, skipping lock probes when empty.
@@ -364,17 +366,12 @@ pub(crate) struct ExactReuse {
 }
 
 /// One class of equal inputs: aligned by its leader now, or done, with the hashes of the copy
-/// keys that lead to it, so that forgetting the class removes them.
+/// keys that led to it, so that forgetting the class removes those still known.
 struct Class {
     input: Arc<ContigInput>,
-    /// The cluster of the contig that led it, or `NO_CLUSTER`.
-    owner: u64,
     done: Option<Arc<Reused>>,
     copies: Vec<u64>,
 }
-
-/// The owner of classes whose leader lies in no cluster.
-pub(super) const NO_CLUSTER: u64 = u64::MAX;
 
 /// A copy key of a class, with the hash of the key, the input hash and the input of the class.
 struct Learned {
@@ -456,6 +453,7 @@ impl ExactReuse {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
             classes: OnceLock::new(),
+            has_keyed: AtomicBool::new(false),
             copies: OnceLock::new(),
             has_copies: AtomicBool::new(false),
             empties: OnceLock::new(),
@@ -663,6 +661,7 @@ impl ExactReuse {
                 self.free(freed);
             }
         }
+        self.has_keyed.store(false, Ordering::Relaxed);
         if let Some(shards) = self.copies.get() {
             for shard in shards {
                 let copies = std::mem::take(&mut *write_lock(shard));
@@ -710,19 +709,21 @@ impl ExactReuse {
         self.has_regions.store(false, Ordering::Relaxed);
     }
 
-    /// Lets go of all that was kept for members of cluster `cluster` once a search has decided
-    /// the last of them: other clusters copy no reference of it, and get its share of the budget.
+    /// Lets go of what only members of cluster `cluster` can use once a search has decided the last
+    /// of them. Classes claimed by bases stay: contigs of other clusters hold the same bases.
     pub(crate) fn forget_cluster(&self, cluster: u64) {
         let mut freed = 0;
-        for shard in self.classes.get().into_iter().flatten() {
+        let keyed = self.has_keyed.load(Ordering::Relaxed);
+        for shard in self.classes.get().into_iter().flatten().filter(|_| keyed) {
             write_lock(shard).retain(|_, list| {
                 list.retain(|class| {
-                    if class.owner != cluster {
-                        return true;
+                    let key = class.input.copied.as_ref();
+                    let owned = key.is_some_and(|key| key.cluster == cluster);
+                    if owned {
+                        freed += class_bytes(&class.input);
+                        freed += class.done.as_ref().map_or(0, |done| done.bytes());
                     }
-                    freed += class_bytes(&class.input);
-                    freed += class.done.as_ref().map_or(0, |done| done.bytes());
-                    false
+                    !owned
                 });
                 !list.is_empty()
             });
@@ -1563,15 +1564,9 @@ impl ExactReuse {
     }
 
     /// Claims the class of `input`: its result when done, the lead when new, else nothing.
-    #[cfg(test)]
     pub(super) fn claim(&self, input: ContigInput) -> Claim<'_> {
-        self.claim_in(NO_CLUSTER, input)
-    }
-
-    /// As `claim`, for a contig in cluster `owner`, with which a new class is forgotten.
-    pub(super) fn claim_in(&self, owner: u64, input: ContigInput) -> Claim<'_> {
         let key = hash_of(&input);
-        self.claim_owned(key, input, owner).0
+        self.claim_owned(key, input).0
     }
 
     /// The input hash and the input of the class that `copy` leads to, when known.
@@ -1633,7 +1628,7 @@ impl ExactReuse {
     /// when `copy` has not been learned yet.
     pub(super) fn claim_known(&self, copy: &CopyInput) -> Option<Claim<'_>> {
         let (key, input) = self.known(copy)?;
-        Some(self.claim_arc(key, input, copy.key.cluster).0)
+        Some(self.claim_arc(key, input).0)
     }
 
     /// Claims as `claim` does for a contig whose windows copy a cluster reference: by its key
@@ -1646,13 +1641,13 @@ impl ExactReuse {
         read: impl FnOnce() -> Option<ContigInput>,
     ) -> Claim<'_> {
         if let Some((key, input)) = self.known(&copy) {
-            return self.claim_arc(key, input, copy.key.cluster).0;
+            return self.claim_arc(key, input).0;
         }
         let Some(input) = input.or_else(read) else {
             return Claim::own();
         };
         let key = hash_of(&input);
-        let (claim, class) = self.claim_owned(key, input, copy.key.cluster);
+        let (claim, class) = self.claim_owned(key, input);
         if let Some(class) = class {
             self.learn(copy, key, &class);
         }
@@ -1662,7 +1657,7 @@ impl ExactReuse {
     /// Claims by `copy` alone, reading nothing: its class holds the contigs of an equal key,
     /// whose bases are equal, and never one claimed by its bases.
     pub(super) fn claim_key(&self, copy: CopyInput) -> Claim<'_> {
-        self.claim_in(copy.key.cluster, ContigInput::keyed(copy))
+        self.claim(ContigInput::keyed(copy))
     }
 
     /// Keeps that `copy` leads to the class of `input` with hash `key`, while that class lasts
@@ -1736,7 +1731,6 @@ impl ExactReuse {
         &self,
         key: u64,
         input: Arc<ContigInput>,
-        owner: u64,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         {
@@ -1756,17 +1750,12 @@ impl ExactReuse {
                 }
             }
         }
-        self.claim_miss(key, input, owner)
+        self.claim_miss(key, input)
     }
 
     /// Claims the class of `input` with hash `key`, avoiding `Arc` allocation on hits and running
     /// multi-KB base comparisons outside the shard lock.
-    fn claim_owned(
-        &self,
-        key: u64,
-        input: ContigInput,
-        owner: u64,
-    ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
+    fn claim_owned(&self, key: u64, input: ContigInput) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         let tiny = input.copied.is_some();
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
@@ -1806,7 +1795,7 @@ impl ExactReuse {
             }
             checked.push(cand);
         }
-        self.claim_insert((key, owner), Arc::new(input), checked, extra)
+        self.claim_insert(key, Arc::new(input), checked, extra)
     }
 
     /// Fallback when `claim_arc` misses the fast pointer check.
@@ -1814,7 +1803,6 @@ impl ExactReuse {
         &self,
         key: u64,
         input: Arc<ContigInput>,
-        owner: u64,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes_shards()[shard_of(key)];
         let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
@@ -1841,14 +1829,14 @@ impl ExactReuse {
             }
             checked.push(cand);
         }
-        self.claim_insert((key, owner), input, checked, extra)
+        self.claim_insert(key, input, checked, extra)
     }
 
     /// Miss path: acquires shard write lock, re-checks concurrent inserts outside the lock, then
     /// inserts a new `Lead` within budget.
     fn claim_insert(
         &self,
-        (key, owner): (u64, u64),
+        key: u64,
         input: Arc<ContigInput>,
         mut checked: Vec<Arc<ContigInput>>,
         mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)>,
@@ -1878,10 +1866,12 @@ impl ExactReuse {
                     let (kind, class) = if self.reserve(class_bytes(&input)) {
                         let class = Class {
                             input: input.clone(),
-                            owner,
                             done: None,
                             copies: Vec::new(),
                         };
+                        if input.copied.is_some() {
+                            self.has_keyed.store(true, Ordering::Relaxed);
+                        }
                         classes.entry(key).or_default().push(class);
                         let lead = ClaimKind::Lead(Lead {
                             reuse: self,
@@ -2211,6 +2201,32 @@ mod tests {
         assert_eq!((reuse.copies_len(), reuse.classes_len()), (0, 0));
         assert_eq!(reuse.held.load(Ordering::Relaxed), 0);
         assert!(!reuse.knows(&copy(7)));
+    }
+
+    /// A decided cluster takes along its copy keys and the classes that these alone claim, while
+    /// classes claimed by bases stay for contigs of other clusters that hold the same bases.
+    #[test]
+    fn bases_outlive_clusters() {
+        let reuse = ExactReuse::new(1 << 20);
+        let first = reuse.claim_copy(copy(7), Some(input(b"ACGT")), || None);
+        let ClaimKind::Lead(lead) = first.kind else {
+            panic!("the first claim leads");
+        };
+        lead.fill(reused());
+        for cluster in [7, 8] {
+            let ClaimKind::Lead(lead) = reuse.claim_key(copy(cluster)).kind else {
+                panic!("a new key leads");
+            };
+            lead.fill(reused());
+        }
+        reuse.forget_cluster(7);
+        assert!(!reuse.knows(&copy(7)));
+        let kept = |claim: Claim<'_>| matches!(claim.kind, ClaimKind::Hit(_));
+        assert!(kept(reuse.claim(input(b"ACGT"))) && kept(reuse.claim_key(copy(8))));
+        assert!(!kept(reuse.claim_key(copy(7))));
+        let classes = class_bytes(&input(b"ACGT")) + class_bytes(&ContigInput::keyed(copy(8)));
+        let held = classes + 2 * reused().bytes();
+        assert_eq!(reuse.held.load(Ordering::Relaxed), held);
     }
 
     /// Copy keys are kept only while they fit the budget, which the reuse never passes, and

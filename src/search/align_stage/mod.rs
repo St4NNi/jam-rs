@@ -42,8 +42,7 @@ use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
 use reuse::{
-    ChainBand, Claim, ClaimKind, ContigInput, CopyInput, CopySpan, LiftMeta, NO_CLUSTER, Reused,
-    TileProbe,
+    ChainBand, Claim, ClaimKind, ContigInput, CopyInput, CopySpan, LiftMeta, Reused, TileProbe,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -1125,11 +1124,7 @@ impl EntryRequest<'_> {
                 Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
                 Some(ContigKey::EmptyOne(range, anchors)) => Claim::proven_one(range, anchors),
                 Some(ContigKey::Lifted(done)) => Claim::hit(done),
-                Some(ContigKey::Bases(input)) => {
-                    let cluster = self.packed.cluster_member();
-                    let owner = cluster.map_or(NO_CLUSTER, |(cluster, _)| cluster.id());
-                    reuse.claim_in(owner, input)
-                }
+                Some(ContigKey::Bases(input)) => reuse.claim(input),
                 Some(ContigKey::Copy(copy, input)) => {
                     reuse.claim_copy(copy, input, || self.contig_input(window))
                 }
