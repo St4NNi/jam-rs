@@ -7,7 +7,6 @@ use super::anchors::{
     occurrence_counts, packed_count, packed_low_free,
 };
 use super::{AlignmentError, Budgeted, Strand};
-use jamhash::jamhash_u64;
 use std::ops::Range;
 
 /// Colinear anchors of one strand, in increasing oriented contig position.
@@ -623,24 +622,15 @@ fn scan_tile_main(table: &QueryTable, packed: &[u8], len: usize, k: usize) -> Ve
             kmer = k3;
             let base_pos = (seen + 1 - k) as u32;
             seen += 4;
-            let h0 = jamhash_u64(k0);
-            let h1 = jamhash_u64(k1);
-            let h2 = jamhash_u64(k2);
-            let h3 = jamhash_u64(k3);
-            if table.filter_may_hold(h0)
-                | table.filter_may_hold(h1)
-                | table.filter_may_hold(h2)
-                | table.filter_may_hold(h3)
+            if table.filter_may_hold(k0)
+                | table.filter_may_hold(k1)
+                | table.filter_may_hold(k2)
+                | table.filter_may_hold(k3)
             {
-                for (off, (word, hash)) in [(k0, h0), (k1, h1), (k2, h2), (k3, h3)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if table.filter_may_hold(hash) {
-                        let mult = table.multiplicity_slow(word, hash);
-                        if mult > 0 {
-                            hits.push((base_pos + off as u32, mult as u32));
-                        }
+                for (off, word) in [k0, k1, k2, k3].into_iter().enumerate() {
+                    let mult = table.multiplicity(word);
+                    if mult > 0 {
+                        hits.push((base_pos + off as u32, mult as u32));
                     }
                 }
             }
@@ -868,23 +858,17 @@ fn ascii_main_run(
             let k2 = ((k1 << 8) | ((p1 >> 24) & 255)) & mask;
             let k3 = ((k2 << 8) | (p1 >> 56)) & mask;
             kmer = k3;
-            let h0 = jamhash_u64(k0);
-            let h1 = jamhash_u64(k1);
-            let h2 = jamhash_u64(k2);
-            let h3 = jamhash_u64(k3);
-            if table.filter_may_hold(h0)
-                | table.filter_may_hold(h1)
-                | table.filter_may_hold(h2)
-                | table.filter_may_hold(h3)
+            if table.filter_may_hold(k0)
+                | table.filter_may_hold(k1)
+                | table.filter_may_hold(k2)
+                | table.filter_may_hold(k3)
             {
-                for (word, hash) in [(k0, h0), (k1, h1), (k2, h2), (k3, h3)] {
-                    if table.filter_may_hold(hash) {
-                        let more = table.multiplicity_slow(word, hash);
-                        if more > 0 {
-                            *count = count.saturating_add(more);
-                            if !empty_fits(table, max_examined, *count) {
-                                return None;
-                            }
+                for word in [k0, k1, k2, k3] {
+                    let more = table.multiplicity(word);
+                    if more > 0 {
+                        *count = count.saturating_add(more);
+                        if !empty_fits(table, max_examined, *count) {
+                            return None;
                         }
                     }
                 }

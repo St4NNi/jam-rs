@@ -285,10 +285,10 @@ impl QueryTable {
             })
     }
 
-    /// Whether the Bloom-like bit filter accepts `hash`.
+    /// Whether the Bloom-like bit filter accepts `key`.
     #[inline(always)]
-    pub(super) fn filter_may_hold(&self, hash: u64) -> bool {
-        let words = self.filter.len();
+    pub(super) fn filter_may_hold(&self, key: u64) -> bool {
+        let (hash, words) = (filter_hash(key), self.filter.len());
         let word = self.filter[filter_word(hash, words) & (words - 1)];
         let mask = filter_mask(hash);
         (word & mask) == mask
@@ -337,19 +337,18 @@ impl QueryTable {
 
     /// The occurrences of `key` and their left codes, empty when the query lacks it.
     fn entries(&self, key: u64) -> Entries<'_> {
-        let hash = jamhash_u64(key);
-        if !self.filter_may_hold(hash) {
+        if !self.filter_may_hold(key) {
             return Entries::NONE;
         }
-        let (key, flip, hash) = self.slot_hash(key, hash);
+        let (key, flip, hash) = self.slot_hash(key);
         self.slot_entries(key, flip, hash)
     }
 
-    /// The slot key of `key` with its hash, given the hash of `key` itself.
+    /// The slot key of `key` with its hash.
     #[inline(always)]
-    fn slot_hash(&self, key: u64, hash: u64) -> (u64, bool, u64) {
+    fn slot_hash(&self, key: u64) -> (u64, bool, u64) {
         let (slot, flip) = self.slot_key(key);
-        (slot, flip, if flip { jamhash_u64(slot) } else { hash })
+        (slot, flip, jamhash_u64(slot))
     }
 
     /// The table without its entropy limit, so every window k-mer is looked up.
@@ -362,19 +361,18 @@ impl QueryTable {
     /// Slot probe after `filter_may_hold` succeeds, kept out of line to keep hot loops compact.
     #[cold]
     #[inline(never)]
-    pub(super) fn multiplicity_slow(&self, key: u64, hash: u64) -> usize {
-        let (slot_key, flip, slot_hash) = self.slot_hash(key, hash);
+    pub(super) fn multiplicity_slow(&self, key: u64) -> usize {
+        let (slot_key, flip, slot_hash) = self.slot_hash(key);
         self.slot_entries(slot_key, flip, slot_hash).len()
     }
 
     /// Occurrences of `key` on both strands.
     #[inline(always)]
     pub(super) fn multiplicity(&self, key: u64) -> usize {
-        let hash = jamhash_u64(key);
-        if !self.filter_may_hold(hash) {
+        if !self.filter_may_hold(key) {
             return 0;
         }
-        self.multiplicity_slow(key, hash)
+        self.multiplicity_slow(key)
     }
 
     /// Forward query positions of `key` that do not follow a base of code `left`, when `key` has
@@ -782,9 +780,8 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let hash = jamhash_u64(forward);
-                within_cap = !table.filter_may_hold(hash) || {
-                    let (key, flip, hash) = table.slot_hash(forward, hash);
+                within_cap = !table.filter_may_hold(forward) || {
+                    let (key, flip, hash) = table.slot_hash(forward);
                     append((start as u32, key, flip, hash), anchors, &mut reverse)
                 };
                 within_cap
@@ -797,11 +794,11 @@ fn collect_anchors(
         let mut filters = [None; DISTANCE];
         let mut slots = [None; DISTANCE];
         let mut cursor = 0;
-        let mut step = |next: Option<(u32, u64, u64)>| {
+        let mut step = |next: Option<(u32, u64)>| {
             let ready = std::mem::replace(&mut filters[cursor], next);
-            let hit = (ready.filter(|&(_, _, hash)| table.filter_may_hold(hash))).map(
-                |(start, forward, hash)| {
-                    let (key, flip, hash) = table.slot_hash(forward, hash);
+            let hit = (ready.filter(|&(_, forward)| table.filter_may_hold(forward))).map(
+                |(start, forward)| {
+                    let (key, flip, hash) = table.slot_hash(forward);
                     (start, key, flip, hash)
                 },
             );
@@ -818,9 +815,9 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let hash = jamhash_u64(forward);
-                prefetch_read(&raw const table.filter[filter_word(hash, filter_len)]);
-                within_cap = step(Some((start as u32, forward, hash)));
+                let word = filter_word(filter_hash(forward), filter_len);
+                prefetch_read(&raw const table.filter[word]);
+                within_cap = step(Some((start as u32, forward)));
                 within_cap
             },
         );
@@ -870,21 +867,17 @@ pub(super) fn packed_count(
     bases: PackedBases<'_>,
     fits: impl Fn(usize) -> bool,
 ) -> Option<usize> {
-    // Words are hashed in batches, whose independent multiplies and filter loads overlap.
+    // Words are looked up in batches, whose independent multiplies and filter loads overlap.
     const BATCH: usize = 64;
     let (mut words, mut held) = ([0u64; BATCH], 0);
     let mut count = 0usize;
     let mut within = fits(0);
     let look_up = |words: &[u64], count: &mut usize| {
-        let mut hashes = [0u64; BATCH];
-        for (hash, &word) in hashes.iter_mut().zip(words) {
-            *hash = jamhash_u64(word);
-        }
-        for (&word, &hash) in words.iter().zip(&hashes) {
-            if !table.filter_may_hold(hash) {
+        for &word in words {
+            if !table.filter_may_hold(word) {
                 continue;
             }
-            let more = table.multiplicity_slow(word, hash);
+            let more = table.multiplicity_slow(word);
             if more > 0 {
                 *count = count.saturating_add(more);
                 if !fits(*count) {
@@ -1738,20 +1731,20 @@ fn index_pairs(
     let mut links: Vec<(u32, u8, u32)> = Vec::new();
     let mut maximum = 0;
     for chunk in pairs.chunks(32) {
-        let mut hashes = [(0u64, 0u64); 32];
+        let mut hashes = [(0u64, [0u64; 2]); 32];
         for (entry, pair) in hashes.iter_mut().zip(chunk) {
-            let h1 = jamhash_u64(pair.0);
-            let h2 = jamhash_u64(reverse_code(pair.0, usize::from(a)));
-            *entry = (h1, h2);
-            prefetch_read(&raw const slots[home_slot(h1, slots.len())]);
-            prefetch_read(&raw const filter[filter_word(h1, words)]);
-            prefetch_read(&raw const filter[filter_word(h2, words)]);
+            let strands = [pair.0, reverse_code(pair.0, usize::from(a))].map(filter_hash);
+            *entry = (jamhash_u64(pair.0), strands);
+            prefetch_read(&raw const slots[home_slot(entry.0, slots.len())]);
+            for hash in strands {
+                prefetch_read(&raw const filter[filter_word(hash, words)]);
+            }
         }
-        for (&(hash, rev_hash), &(key, code, position)) in hashes.iter().zip(chunk) {
+        for (&(hash, strands), &(key, code, position)) in hashes.iter().zip(chunk) {
             let at = key_slot(slots, key, hash);
             let slot = &mut slots[at];
             if slot.key == EMPTY {
-                for h in [hash, rev_hash] {
+                for h in strands {
                     filter[filter_word(h, words)] |= filter_mask(h);
                 }
                 if !palindrome(key) {
@@ -1988,16 +1981,27 @@ fn home_slot(hash: u64, slots: usize) -> usize {
     (hash >> (64 - slots.trailing_zeros())) as usize
 }
 
+/// The hash of a k-mer for the filter: one multiplication, as few window k-mers get past it. Its
+/// high bits depend on all bases.
+#[inline(always)]
+fn filter_hash(key: u64) -> u64 {
+    key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
 /// The 64-bit word of `hash` in a blocked filter of `words` words (a power of two >= 16).
 #[inline(always)]
 fn filter_word(hash: u64, words: usize) -> usize {
     (hash >> (64 - words.trailing_zeros())) as usize
 }
 
-/// Three bit positions within one 64-bit filter word from the low 18 bits of `hash`.
+/// Three bit positions within one 64-bit filter word from 18 bits of `hash` below those that
+/// choose the word.
 #[inline(always)]
 fn filter_mask(hash: u64) -> u64 {
-    (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63)) | (1u64 << ((hash >> 12) & 63))
+    [24, 30, 36]
+        .map(|from| 1u64 << ((hash >> from) & 63))
+        .iter()
+        .fold(0, |all, bit| all | bit)
 }
 
 /// The Shannon entropy in bits of `k` bases with the base counts `counts`.
