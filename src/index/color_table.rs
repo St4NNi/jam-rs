@@ -329,16 +329,30 @@ impl SetMemo {
         (slot, self.slots[slot].0 == members)
     }
 
-    /// Keeps `members` with their `number` in `slot`.
+    /// Keeps `members` with their `number` in `slot`, bounding total retained capacity by
+    /// `MEMO_MEMBERS` and bypassing oversized sets.
     fn keep(&mut self, slot: usize, members: &[u32], number: u32) {
-        self.held = self.held - self.slots[slot].0.len() + members.len();
-        if self.held > MEMO_MEMBERS {
+        if members.len() > MEMO_MEMBERS {
+            return;
+        }
+        let prev = self.slots[slot].0.capacity();
+        if self.held - prev + members.len() > MEMO_MEMBERS {
             self.slots.fill_with(Default::default);
-            self.held = members.len();
+            self.held = 0;
+        } else {
+            self.held -= prev;
         }
         let (kept, of) = &mut self.slots[slot];
         kept.clear();
+        if kept.capacity() > members.len().saturating_mul(2).max(64)
+            || self.held + kept.capacity().max(members.len()) > MEMO_MEMBERS
+        {
+            *kept = Vec::with_capacity(members.len());
+        } else if kept.capacity() < members.len() {
+            kept.reserve_exact(members.len() - kept.capacity());
+        }
         kept.extend_from_slice(members);
+        self.held += kept.capacity();
         *of = number;
     }
 }
@@ -837,6 +851,32 @@ mod tests {
             }
         }
         assert!(by_id.is_sorted_by(|one, next| one >= next && *next > 0));
+    }
+
+    /// Oversized sets bypass the memo, and replacing long sets with short ones across slots keeps
+    /// total allocated capacity within `MEMO_MEMBERS`.
+    #[test]
+    fn memo_bounds_capacity() {
+        let cap = |memo: &SetMemo| memo.slots.iter().map(|(v, _)| v.capacity()).sum::<usize>();
+        let mut memo = SetMemo::default();
+        let huge: Vec<u32> = (0..=MEMO_MEMBERS as u32).collect();
+        let (slot, hit) = memo.slot(&huge);
+        assert!(!hit);
+        memo.keep(slot, &huge, 1);
+        assert_eq!(cap(&memo), 0);
+        assert_eq!(memo.held, 0);
+        assert!(!memo.slot(&huge).1);
+
+        let long: Vec<u32> = (0..10_000).collect();
+        let short = [1u32, 2, 3];
+        for slot in 0..MEMO_SLOTS {
+            memo.keep(slot, &long, slot as u32);
+            assert_eq!(cap(&memo), memo.held);
+            assert!(memo.held <= MEMO_MEMBERS);
+            memo.keep(slot, &short, slot as u32);
+            assert_eq!(cap(&memo), memo.held);
+            assert!(memo.held <= MEMO_MEMBERS);
+        }
     }
 
     #[test]
