@@ -959,6 +959,17 @@ struct PostingScratch {
     bytes: Vec<u8>,
 }
 
+impl PostingScratch {
+    /// Bytes that the posting takes at most, told without encoding it: no difference of two bins
+    /// takes more than a sign bit over the largest number.
+    fn most_bytes(&self) -> usize {
+        let numbers = self.lengths.iter().chain(&self.values);
+        let all = numbers.fold(self.lengths.len() as u32, |all, &number| all | number);
+        let bits = 1 + all.max(1).ilog2() as usize + 1;
+        (1 + self.lengths.len() + self.values.len()) * bits.div_ceil(7)
+    }
+}
+
 /// One distinct posting observed within a single Pass-1 unit, in first-seen key order.
 enum UnitPosting {
     /// Seen once in this unit, absent from prior rounds, and rejected by `admits(1, _)`.
@@ -1291,10 +1302,8 @@ fn count_unit(
                     }
                 }
             } else {
-                // A number takes at most five bytes, so shorter lists need no encoding.
-                let numbers = scratch.posting.lengths.len() + scratch.posting.values.len();
-                let single_ok =
-                    numbers >= LARGE_POSTING / 5 && admits(1, encode_scratch(&mut scratch.posting));
+                let single_ok = scratch.posting.most_bytes() >= LARGE_POSTING
+                    && admits(1, encode_scratch(&mut scratch.posting));
                 let event = if single_ok {
                     let start = arena.len();
                     arena.extend_from_slice(&scratch.posting.bytes);
@@ -1818,6 +1827,31 @@ mod tests {
             assert!(table(threads, 40 << 10) == small, "{threads} threads");
             assert!(table(threads, usize::MAX) == open, "{threads} threads");
         }
+    }
+
+    /// The bound that spares short postings an encoding is never below the bytes they take.
+    #[test]
+    fn posting_bound_holds() {
+        let mut random = rng(0x90b5);
+        let mut tight = 0;
+        for _ in 0..4_000 {
+            let mut scratch = PostingScratch::default();
+            let most = 1u32 << random.random_range(1..32);
+            for _ in 0..random.random_range(1..12) {
+                let mut list: Vec<u32> = (0..random.random_range(1..9))
+                    .map(|_| random.random_range(0..most))
+                    .collect();
+                list.sort_unstable();
+                list.dedup();
+                scratch.lengths.push(list.len() as u32);
+                scratch.values.extend(list);
+            }
+            let bound = scratch.most_bytes();
+            let taken = encode_scratch(&mut scratch).len();
+            assert!(taken <= bound, "{taken} of {bound}");
+            tight += usize::from(2 * taken > bound);
+        }
+        assert!(tight > 2_000, "{tight}");
     }
 
     /// Cached and uncached Pass-1 -> Pass-2 spill writes produce byte-for-byte identical files, on
