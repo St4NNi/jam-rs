@@ -741,7 +741,7 @@ fn rewrite_block(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>), cut: Range<u64>)
         .to_vec();
     edit(&mut encoded);
     let mut out = bytes[..32].to_vec();
-    encode_block(&encoded, &mut out).unwrap();
+    encode_block(&encoded, ENTRY_LEVEL, &mut out).unwrap();
     let written = (out.len() - 32) as u64;
     out[20..28].copy_from_slice(&written.to_le_bytes());
     let mut body = bytes[32 + stored..].to_vec();
@@ -762,7 +762,8 @@ fn rewrite_page(bytes: &[u8], page: usize, edit: impl FnOnce(&mut StoredPage)) -
     let mut stored: StoredPage = postcard::from_bytes(&raw).unwrap();
     edit(&mut stored);
     let mut block = Vec::new();
-    encode_block(&postcard::to_allocvec(&stored).unwrap(), &mut block).unwrap();
+    let raw = postcard::to_allocvec(&stored).unwrap();
+    encode_block(&raw, ENTRY_LEVEL, &mut block).unwrap();
     let length = block.len() as u32;
     let body = [&bytes[..at.start], &block, &bytes[at.end..]].concat();
     rewrite(&body, |header| header.page_sizes[page] = length, 0..0)
@@ -910,7 +911,7 @@ fn structure_damage_refused() {
     // The last name in a trailing name chunk keeps its newline.
     let replace_chunk = |lines: &'static [u8]| {
         let mut stored = Vec::new();
-        encode_block(lines, &mut stored).unwrap();
+        encode_block(lines, ENTRY_LEVEL, &mut stored).unwrap();
         let old = {
             let page = cluster.dir_page(0).unwrap();
             let contigs = page.contigs.as_ref().unwrap();
@@ -946,7 +947,7 @@ fn structure_damage_refused() {
     .unwrap();
     let restored = |encoded: &[u8], group: usize| {
         let mut block = Vec::new();
-        encode_block(encoded, &mut block).unwrap();
+        encode_block(encoded, ENTRY_LEVEL, &mut block).unwrap();
         cluster
             .decode_slice_block((t, group), &block, Some(&page))
             .is_ok()

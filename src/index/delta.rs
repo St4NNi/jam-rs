@@ -7,9 +7,9 @@ use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
 use super::edit_slice::{Edit, SliceIndex, SlicePiece, Values, add_zigzag, encode_slice, zigzag};
 use super::packed::{
-    BLOCK_RAW, CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block,
-    decode_tile_models, encode_block, encode_tile_bank, packed_blocks, raw_tile_payload,
-    unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
+    BLOCK_RAW, CleanPackedView, DELTA_SAVING, ENTRY_LEVEL, MarkovModel, ModelBank, SLOT_LEVEL,
+    decode_block, decode_tile_models, encode_block, encode_tile_bank, packed_blocks,
+    raw_tile_payload, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress, zstd_decompress,
 };
 use super::scratch::{use_mmap, with_bytes};
 use crate::FastMap;
@@ -779,13 +779,7 @@ fn encode<M: Members + ?Sized>(
     let origin = |at: usize| kept_slots.as_ref().map_or(at, |orig| orig[at]);
     (drafts.par_iter_mut().enumerate())
         .try_for_each(|(at, draft)| draft.inline_gaps(members, origin(at), options.max_inline))?;
-    let slices = slice_drafts(
-        &mut drafts,
-        &reference,
-        tile,
-        options,
-        (form == Form::Slots, stash_left),
-    )?;
+    let slices = slice_drafts(&mut drafts, &reference, tile, options, (form, stash_left))?;
     let collected = (drafts.par_iter_mut().enumerate())
         .map(|(at, draft)| {
             let taken = draft.take_literals(members, origin(at), tile);
@@ -1010,7 +1004,7 @@ impl StoredBlocks<'_> {
             names_bytes: 0,
             model_zstd: match self.models {
                 [] => Vec::new(),
-                models => zstd_compress(models, 19)?,
+                models => zstd_compress(models, self.form.level())?,
             },
         };
         let stored_len = |block: &[u8]| u32::try_from(block.len()).map_err(|_| layout_wrong());
@@ -1058,7 +1052,7 @@ impl StoredBlocks<'_> {
             .map(|page| {
                 let raw = postcard::to_allocvec(&page.finish()).map_err(layout_error)?;
                 let mut block = Vec::new();
-                encode_block(&raw, &mut block).map(|()| block)
+                encode_block(&raw, self.form.level(), &mut block).map(|()| block)
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         for page in &pages {
@@ -1070,7 +1064,7 @@ impl StoredBlocks<'_> {
         }];
         postcard::to_io(&header, &mut encoded).map_err(layout_error)?;
         let mut directory = Vec::new();
-        encode_block(&encoded, &mut directory)?;
+        encode_block(&encoded, self.form.level(), &mut directory)?;
         let page_bytes: usize = pages.iter().map(Vec::len).sum();
         let body = (at + stats.literal_bytes) as usize + names.len() + page_bytes;
         let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + directory.len() + body);
@@ -1210,7 +1204,7 @@ fn slice_drafts(
     reference: &Reference,
     tile: u64,
     options: &DeltaOptions,
-    (slot_pack, stash_left): (bool, &AtomicUsize),
+    (form, stash_left): (Form, &AtomicUsize),
 ) -> Result<Vec<StoredSlice>, IndexError> {
     let group = options.group as usize;
     let mut cells = Vec::new();
@@ -1224,7 +1218,7 @@ fn slice_drafts(
     }
     cells.sort_unstable();
     let runs: Vec<_> = cells.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
-    let starts: Vec<Vec<u64>> = if slot_pack {
+    let starts: Vec<Vec<u64>> = if form == Form::Slots {
         Vec::new()
     } else {
         (drafts.par_iter())
@@ -1243,7 +1237,13 @@ fn slice_drafts(
         .map(|run| {
             let pieces: Vec<(usize, usize)> = run.iter().map(|cell| (cell.2, cell.3)).collect();
             let bounds = (tile, tile_bases(run[0].0));
-            cap_slice(&pieces, view, &starts, bounds, options.slice_cap)
+            cap_slice(
+                &pieces,
+                view,
+                &starts,
+                bounds,
+                (options.slice_cap, form.level()),
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut slices = Vec::with_capacity(capped.len());
@@ -5040,6 +5040,14 @@ enum Form {
 }
 
 impl Form {
+    /// The zstd level of the directory, slices and names.
+    fn level(self) -> i32 {
+        match self {
+            Self::Contigs => ENTRY_LEVEL,
+            Self::Slots => SLOT_LEVEL,
+        }
+    }
+
     /// The stored description of one entry and its contig table.
     fn describe(self, contigs: EntryContigs<'_>) -> Result<(Shape, ContigTable), IndexError> {
         match self {
@@ -7745,7 +7753,7 @@ fn cap_slice(
     drafts: &[Draft],
     starts: &[Vec<u64>],
     (tile, tile_bases): (u64, u64),
-    cap: u32,
+    (cap, level): (u32, i32),
 ) -> Result<Capped, IndexError> {
     // No bytes for no pieces, and none at all past the cap.
     let encode_kept = |kept: &[(usize, usize)]| -> Result<Option<Vec<u8>>, IndexError> {
@@ -7768,7 +7776,7 @@ fn cap_slice(
             })
             .collect();
         let mut block = Vec::new();
-        encode_block(&encode_slice(&stored, tile_bases), &mut block)?;
+        encode_block(&encode_slice(&stored, tile_bases), level, &mut block)?;
         Ok(Some(block).filter(|block| block.len() <= cap as usize))
     };
     if let Some(stored) = encode_kept(pieces)? {
@@ -8118,7 +8126,7 @@ fn pack_raw_meta(
         in_chunk += 1;
         if in_chunk == NAME_CHUNK {
             let mut stored = Vec::new();
-            encode_block(&chunk_buf, &mut stored)?;
+            encode_block(&chunk_buf, ENTRY_LEVEL, &mut stored)?;
             name_chunks.push(stored);
             chunk_buf.clear();
             in_chunk = 0;
@@ -8126,7 +8134,7 @@ fn pack_raw_meta(
     }
     if in_chunk > 0 {
         let mut stored = Vec::new();
-        encode_block(&chunk_buf, &mut stored)?;
+        encode_block(&chunk_buf, ENTRY_LEVEL, &mut stored)?;
         name_chunks.push(stored);
     }
     let mut encoded = Vec::new();
@@ -8174,7 +8182,7 @@ fn pack_meta_codes(contigs: EntryContigs<'_>, keep_codes: bool) -> Result<Packed
         in_chunk += 1;
         if in_chunk == NAME_CHUNK {
             let mut stored = Vec::new();
-            encode_block(&chunk_buf, &mut stored)?;
+            encode_block(&chunk_buf, ENTRY_LEVEL, &mut stored)?;
             name_chunks.push(stored);
             chunk_buf.clear();
             in_chunk = 0;
@@ -8262,7 +8270,7 @@ fn pack_meta_codes(contigs: EntryContigs<'_>, keep_codes: bool) -> Result<Packed
     }
     if in_chunk > 0 {
         let mut stored = Vec::new();
-        encode_block(&chunk_buf, &mut stored)?;
+        encode_block(&chunk_buf, ENTRY_LEVEL, &mut stored)?;
         name_chunks.push(stored);
     }
     let contig_table = ContigTable::new(lengths, runs);

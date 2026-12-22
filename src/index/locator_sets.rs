@@ -30,8 +30,8 @@ const BLOOM_MAX_BYTES: usize = 4 << 20;
 /// Bytes of one directory row: the first posting id and the logical bytes of a block (u32
 /// each), then its stored end (u64).
 pub(crate) const ROW_BYTES: usize = 16;
-/// The zstd level of posting blocks; reads cost the same at every level.
-const BLOCK_LEVEL: i32 = 12;
+/// The zstd level of posting blocks: denser levels save little more and take far longer.
+const BLOCK_LEVEL: i32 = 6;
 /// Ids per entry of the index from ids to blocks: the block found there is the one of the id
 /// or lies a few blocks before it.
 const INDEX_SHIFT: u32 = 6;

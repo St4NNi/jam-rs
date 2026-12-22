@@ -806,7 +806,7 @@ fn frame_one_block() {
 fn stored_blocks_choose() {
     let random = crate::test_support::random_bytes(&mut rng(31), 8_192);
     let mut stored = Vec::new();
-    encode_block(&random, &mut stored).unwrap();
+    encode_block(&random, SLOT_LEVEL, &mut stored).unwrap();
     assert_eq!(stored.len(), random.len() + 5);
     assert!(matches!(
         decode_block(&stored, 8_192).unwrap(),
@@ -815,7 +815,7 @@ fn stored_blocks_choose() {
     assert_eq!(decode_block(&stored, 8_192).unwrap(), &random[..]);
     let repeated = b"ACGTTGCA".repeat(1_024);
     let mut packed = Vec::new();
-    encode_block(&repeated, &mut packed).unwrap();
+    encode_block(&repeated, SLOT_LEVEL, &mut packed).unwrap();
     assert!(packed.len() < 200);
     assert_eq!(decode_block(&packed, 8_192).unwrap(), &repeated[..]);
     assert!(decode_block(&packed, 8_191).is_err());
@@ -855,7 +855,7 @@ fn tile_codecs_smallest() {
     let mut framed = Vec::new();
     encode_tile(&repeated, &mut framed).unwrap();
     let mut packed_frame = Vec::new();
-    encode_block(&pack_codes(&repeated), &mut packed_frame).unwrap();
+    encode_block(&pack_codes(&repeated), SLOT_LEVEL, &mut packed_frame).unwrap();
     assert_eq!(tag(&framed), BLOCK_CODES);
     assert!(
         framed.len() < packed_frame.len(),

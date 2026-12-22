@@ -562,9 +562,10 @@ pub(crate) const BLOCK_RAW: u8 = 0;
 const BLOCK_ZSTD: u8 = 1;
 /// The zstd level of stored blocks, as for name blocks.
 const BLOCK_LEVEL: i32 = 1;
-/// The zstd level of directories, edit slices and names in clusters: read often and written once,
-/// they take the densest level, which decodes as fast as the others.
-const META_LEVEL: i32 = 19;
+/// The zstd level of directories, edit slices and names of whole-entry clusters, and of slot
+/// packs, whose slices hold few shared sites: the densest levels save little more for far longer.
+pub(super) const ENTRY_LEVEL: i32 = 12;
+pub(super) const SLOT_LEVEL: i32 = 3;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
 /// Delta tiles must save at least 1/20 (5.0%) so balanced-GC tiles stay zero-decode raw 2-bit.
@@ -1845,10 +1846,8 @@ fn pack_codes_into(codes: &[u8], out: &mut Vec<u8>) {
 
 /// Appends one stored block of the split-tile layout: the smaller of `bytes` and their zstd
 /// frame, a tag byte, then the CRC-32 of both. Raw blocks keep their bytes at offset 0.
-pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
+pub(crate) fn encode_block(bytes: &[u8], level: i32, out: &mut Vec<u8>) -> Result<(), IndexError> {
     let start = out.len();
-    // The densest level takes memory in step with its input, for each encoding thread.
-    let level = if bytes.len() > 1 << 20 { 9 } else { META_LEVEL };
     let compressed = zstd_compress(bytes, level)?;
     if compressed.len() + bytes.len() / BLOCK_SAVING < bytes.len() {
         out.extend_from_slice(&compressed);
