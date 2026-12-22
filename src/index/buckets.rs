@@ -1785,8 +1785,17 @@ pub(crate) fn encode_posting(
     out: &mut Vec<u8>,
 ) {
     put(out, lengths.len() as u64);
-    put_all(out, lengths);
     scratch.clear();
+    if let ([first, ..], true) = (values, lengths.len() == values.len()) {
+        // One value a list, as most seeds have in each entry that holds them.
+        out.resize(out.len() + lengths.len(), 1);
+        scratch.push(*first);
+        let steps = values.windows(2).map(|pair| pair[1].wrapping_sub(pair[0]));
+        scratch.extend(steps.map(zigzag));
+        put_all(out, scratch);
+        return;
+    }
+    put_all(out, lengths);
     let (mut at, mut before) = (0usize, None);
     for &length in lengths {
         let list = &values[at..at + length as usize];
@@ -1858,6 +1867,15 @@ pub(crate) fn decode_joined(bytes: &[u8], out: &mut Vec<u32>) -> Option<()> {
         stream: bytes,
         at: values_at,
     };
+    if total == count as u64 {
+        let mut value = codes.next()?;
+        out.push(value);
+        for _ in 1..count {
+            value = value.wrapping_add(unzigzag(codes.next()?));
+            out.push(value);
+        }
+        return (codes.at == bytes.len()).then_some(());
+    }
     for pair in 0..count {
         let bound = |at: usize| out[start + 1 + at] as usize + first;
         let length = bound(pair + 1) - bound(pair);

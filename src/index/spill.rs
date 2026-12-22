@@ -765,22 +765,26 @@ const PROMOTED: u32 = 1 << 31;
 /// Fast 64-bit fingerprint of `(lengths, values)` for Pass-2 Bloom filtering.
 #[inline]
 fn posting_tag(lengths: &[u32], values: &[u32]) -> u64 {
-    let mut a = SEED_A.build_hasher();
-    a.write_usize(lengths.len());
-    a.write(bytemuck::cast_slice::<u32, u8>(lengths));
-    a.write(bytemuck::cast_slice::<u32, u8>(values));
-    a.finish()
+    hash_lists(SEED_A.build_hasher(), lengths, values)
+}
+
+/// The hash of the lists of a posting. As many values as lists are one each, which needs no
+/// lengths to tell.
+#[inline]
+fn hash_lists(mut hasher: impl Hasher, lengths: &[u32], values: &[u32]) -> u64 {
+    hasher.write_usize(lengths.len());
+    if lengths.len() != values.len() {
+        hasher.write(bytemuck::cast_slice::<u32, u8>(lengths));
+    }
+    hasher.write(bytemuck::cast_slice::<u32, u8>(values));
+    hasher.finish()
 }
 
 /// Deterministic 128-bit fingerprint of `(lengths, values)` without encoding bytes.
 #[inline]
 fn posting_pair(lengths: &[u32], values: &[u32]) -> (u64, u64) {
     let first = posting_tag(lengths, values);
-    let mut b = SEED_B.build_hasher();
-    b.write_usize(lengths.len());
-    b.write(bytemuck::cast_slice::<u32, u8>(lengths));
-    b.write(bytemuck::cast_slice::<u32, u8>(values));
-    (first, b.finish())
+    (first, hash_lists(SEED_B.build_hasher(), lengths, values))
 }
 
 /// 95-bit posting fingerprint + 1-bit promoted flag (12 bytes, 4-byte aligned).
