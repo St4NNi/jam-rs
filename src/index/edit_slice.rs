@@ -255,8 +255,10 @@ struct Cover {
     spans: Vec<(u32, u32, u32)>,
     next: usize,
     active: Vec<u32>,
-    /// The first past-the-last base among the active pieces.
+    /// The first past-the-last base among the active pieces, and the position up to which none
+    /// of them ends and no other one starts.
     least_end: u32,
+    same_until: u32,
     ends: Vec<u32>,
 }
 
@@ -276,12 +278,21 @@ impl Cover {
             next: 0,
             active: Vec::new(),
             least_end: u32::MAX,
+            same_until: 0,
             ends,
         }
     }
 
     /// The pieces that cover `position`, which must not descend between calls.
+    #[inline]
     fn at(&mut self, position: u32) -> &[u32] {
+        if position >= self.same_until {
+            self.advance(position);
+        }
+        &self.active
+    }
+
+    fn advance(&mut self, position: u32) {
         if self.least_end <= position {
             let ends = &self.ends;
             self.active.retain(|&piece| ends[piece as usize] > position);
@@ -300,7 +311,8 @@ impl Cover {
                 self.least_end = self.least_end.min(end);
             }
         }
-        &self.active
+        let start = self.spans.get(self.next).map_or(u32::MAX, |span| span.0);
+        self.same_until = self.least_end.min(start);
     }
 }
 
@@ -759,14 +771,21 @@ fn read_marks(
         if covering.is_empty() {
             return Err(slice_wrong());
         }
+        let rest = values.0;
         let marks = values.take(covering.len().div_ceil(8))?;
-        for (word, marks) in marks.chunks(8).enumerate() {
-            let mut bytes = [0u8; 8];
-            bytes[..marks.len()].copy_from_slice(marks);
-            let mut left = u64::from_le_bytes(bytes);
+        let spare = covering.len() % 8;
+        if spare != 0 && marks.last().is_some_and(|last| last >> spare != 0) {
+            return Err(slice_wrong());
+        }
+        for (word, covering) in covering.chunks(64).enumerate() {
+            // Whole words are read past the marks where the slice goes on, then cut to them.
+            let mut left = match rest[8 * word..].first_chunk() {
+                Some(bytes) => u64::from_le_bytes(*bytes),
+                None => (marks[8 * word..].iter().rev())
+                    .fold(0, |all, &byte| all << 8 | u64::from(byte)),
+            } & u64::MAX >> (64 - covering.len());
             while left != 0 {
-                let piece = covering.get(64 * word + left.trailing_zeros() as usize);
-                let piece = *piece.ok_or_else(slice_wrong)? as usize;
+                let piece = covering[left.trailing_zeros() as usize] as usize;
                 table[piece * stride + site / 64] |= 1 << (site % 64);
                 left &= left - 1;
             }
@@ -791,20 +810,25 @@ pub(super) struct Values<'a>(pub &'a [u8]);
 
 impl<'a> Values<'a> {
     /// The next varint; one byte in most cases, which takes no loop.
-    #[inline]
+    #[inline(always)]
     pub(super) fn long(&mut self) -> Result<u64, IndexError> {
-        if let Some((&byte, rest)) = self.0.split_first()
-            && byte < 0x80
-        {
-            self.0 = rest;
-            return Ok(u64::from(byte));
+        match self.0.split_first() {
+            Some((&byte, rest)) if byte < 0x80 => {
+                self.0 = rest;
+                Ok(u64::from(byte))
+            }
+            _ => self.wide(),
         }
+    }
+
+    /// The next varint, of any length.
+    fn wide(&mut self) -> Result<u64, IndexError> {
         let (value, used) = u64::decode_var(self.0).ok_or_else(slice_wrong)?;
         self.0 = &self.0[used..];
         Ok(value)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn short(&mut self) -> Result<u32, IndexError> {
         u32::try_from(self.long()?).map_err(|_| slice_wrong())
     }
