@@ -1,5 +1,5 @@
 //! Read-ahead of clusters and slot packs for the windows of a search: the directory pages, then
-//! the slices, then the tiles that these copy, each wave in one batch of reads per file.
+//! the slices, then the tiles that these copy, each wave in batches of joined reads per file.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -10,10 +10,13 @@ use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-/// Bytes read at once by one wave of a source that does not map its file.
-const WAVE_BYTES: usize = 16 << 20;
-/// Most joined reads of one batch.
-const WAVE_READS: usize = 256;
+/// Bytes and joined reads of one batch of a source that does not map its file. Each thread holds
+/// one, and a few threads keep all readers of a network file system busy.
+const WAVE_BYTES: usize = 2 << 20;
+const WAVE_READS: usize = 16;
+/// Bytes between two blocks up to which one read takes both. Blocks of a wave are small and many
+/// reads run at once, so wider gaps would mostly fetch bytes that nothing needs.
+const WAVE_GAP: u64 = 8 << 10;
 
 /// An open cluster or slot pack, where it starts in its sequence file, and the windows of its
 /// entries or slots that a search reads next.
@@ -107,15 +110,16 @@ fn shift(reads: &PackReads, range: Range<u64>) -> Range<u64> {
     reads.base + range.start..reads.base + range.end
 }
 
-/// Gives the bytes of each job to `visit` on all threads. A file that the kernel reads ahead is
-/// advised of all of them at once; another one is read in joined ranges, a batch at a time.
+/// Gives the bytes of each job to `visit` on all threads. The kernel is advised of all ranges of a
+/// mapped file at once. Any other source is read in joined ranges, a batch at a time: on a network
+/// file system advice is dropped under memory pressure, and each block would wait on its own.
 fn read_wave<T: Sync>(
     source: &dyn ReadAt,
     mut jobs: Vec<Job<T>>,
     visit: impl Fn(&T, &[u8]) + Sync,
 ) {
     jobs.sort_unstable_by_key(|(range, _)| range.start);
-    if use_mmap(source) || source.kernel_advice() {
+    if use_mmap(source) {
         let mut ranges: Vec<(u64, u64)> =
             (jobs.iter().map(|(range, _)| (range.start, range.end))).collect();
         will_need_ranges(source, &mut ranges);
@@ -127,64 +131,85 @@ fn read_wave<T: Sync>(
         });
         return;
     }
-    let cost = source.read_cost();
-    let limits = (cost.join_gap(), cost.join_limit(), WAVE_BYTES);
+    let limits = (WAVE_GAP, source.read_cost().join_limit(), WAVE_BYTES);
     read_coalesced(source, &jobs, limits, visit);
 }
 
 /// Reads offset-sorted `jobs` in `read_ranges_at` batches of up to `most` bytes, joining those
-/// within `gap` of each other into reads of up to `limit` bytes, and visits each batch in parallel.
+/// within `gap` of each other into reads of up to `limit` bytes. Each thread visits its batch as
+/// soon as it arrives, while the readers of the source go on with those of other threads.
 fn read_coalesced<T: Sync>(
     source: &dyn ReadAt,
     jobs: &[Job<T>],
-    (gap, limit, most): (u64, u64, usize),
+    limits: (u64, u64, usize),
     visit: impl Fn(&T, &[u8]) + Sync,
 ) {
-    let mut left = jobs;
-    while !left.is_empty() {
-        // Joined reads: their file range and how many jobs they hold.
-        let mut joined: Vec<(Range<u64>, usize)> = Vec::new();
+    let (mut batches, mut left) = (Vec::new(), jobs);
+    while let Some(batch) = Batch::of(left, limits) {
+        left = &left[batch.jobs.len()..];
+        batches.push(batch);
+    }
+    (batches.into_par_iter()).for_each(|batch| batch.read(source).visit(&visit));
+}
+
+/// Jobs that one batch of joined reads brings.
+struct Batch<'a, T> {
+    jobs: &'a [Job<T>],
+    /// Each joined read with its bytes and the end of its jobs.
+    reads: Vec<(Range<u64>, Vec<u8>, usize)>,
+}
+
+impl<'a, T: Sync> Batch<'a, T> {
+    /// The first of the offset-sorted `jobs` that one batch takes, not read yet.
+    fn of(jobs: &'a [Job<T>], (gap, limit, most): (u64, u64, usize)) -> Option<Self> {
+        let mut reads: Vec<(Range<u64>, Vec<u8>, usize)> = Vec::new();
         let (mut bytes, mut count) = (0usize, 0usize);
-        for (range, _) in left {
-            let joins = joined.last().is_some_and(|(read, _)| {
+        for (range, _) in jobs {
+            let joins = reads.last().is_some_and(|(read, ..)| {
                 range.start <= read.end.saturating_add(gap)
                     && range.end.max(read.end) - read.start <= limit
             });
-            let end = joined.last().filter(|_| joins).map(|(read, _)| read.end);
+            let end = reads.last().filter(|_| joins).map(|(read, ..)| read.end);
             let more = range.end.saturating_sub(end.unwrap_or(range.start)) as usize;
-            let full = bytes + more > most || (!joins && joined.len() >= WAVE_READS);
+            let full = bytes + more > most || (!joins && reads.len() >= WAVE_READS);
             if count > 0 && full {
                 break;
             }
-            match joined.last_mut().filter(|_| joins) {
-                Some((read, jobs)) => (read.end, *jobs) = (read.end.max(range.end), *jobs + 1),
-                None => joined.push((range.clone(), 1)),
-            }
             (bytes, count) = (bytes + more, count + 1);
-        }
-        let mut buffers: Vec<Vec<u8>> = (joined.iter())
-            .map(|(read, _)| vec![0; (read.end - read.start) as usize])
-            .collect();
-        let mut reads: Vec<(u64, &mut [u8])> = (joined.iter().zip(&mut buffers))
-            .map(|((read, _), buffer)| (read.start, buffer.as_mut_slice()))
-            .collect();
-        let read = source.read_ranges_at(&mut reads);
-        let (batch, rest) = left.split_at(count);
-        left = rest;
-        if read.is_err() {
-            continue;
-        }
-        // The end of the jobs of each joined read in the batch.
-        let ends = joined.iter().scan(0, |end, (_, jobs)| {
-            *end += jobs;
-            Some(*end)
-        });
-        let ends: Vec<usize> = ends.collect();
-        (joined.par_iter().zip(&buffers).zip(&ends)).for_each(|(((read, jobs), buffer), &end)| {
-            for (range, item) in &batch[end - jobs..end] {
-                let at = (range.start - read.start) as usize..(range.end - read.start) as usize;
-                visit(item, &buffer[at]);
+            match reads.last_mut().filter(|_| joins) {
+                Some((read, _, last)) => (read.end, *last) = (read.end.max(range.end), count),
+                None => reads.push((range.clone(), Vec::new(), count)),
             }
-        });
+        }
+        (count > 0).then(|| Self {
+            jobs: &jobs[..count],
+            reads,
+        })
+    }
+
+    /// Reads the bytes of the batch; after an error it holds none.
+    fn read(mut self, source: &dyn ReadAt) -> Self {
+        let mut ranges: Vec<(u64, &mut [u8])> = (self.reads.iter_mut())
+            .map(|(read, bytes, _)| {
+                bytes.resize((read.end - read.start) as usize, 0);
+                (read.start, bytes.as_mut_slice())
+            })
+            .collect();
+        if source.read_ranges_at(&mut ranges).is_err() {
+            self.reads.clear();
+        }
+        self
+    }
+
+    /// Gives the bytes of each job to `visit`.
+    fn visit(&self, visit: &impl Fn(&T, &[u8])) {
+        let mut first = 0;
+        for (read, bytes, end) in &self.reads {
+            for (range, item) in &self.jobs[first..*end] {
+                let at = (range.start - read.start) as usize..(range.end - read.start) as usize;
+                visit(item, &bytes[at]);
+            }
+            first = *end;
+        }
     }
 }

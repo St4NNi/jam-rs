@@ -1387,6 +1387,11 @@ impl ReadAt for Counted {
         self.cost
     }
 
+    /// A file on CephFS takes advice, which must not replace its joined reads.
+    fn kernel_advice(&self) -> bool {
+        self.cost == ReadCost::Network
+    }
+
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
         let round = (ranges.iter()).map(|(at, buffer)| *at..*at + buffer.len() as u64);
         self.rounds.lock().unwrap().push(round.collect());
