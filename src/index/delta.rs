@@ -6299,6 +6299,8 @@ struct Reference {
 
 /// Bases from which a scan runs in four stripes; a shorter contig takes twice the seeds.
 const STRIPED_BASES: usize = 256;
+/// Steps of a striped scan whose hits are taken together, a bit for each of four lanes and step.
+const SCAN_BATCH: usize = 16;
 /// K-mers that a lazy scan of a contig hashes at first and after each stretch that it skips.
 const SCAN_BLOCK: usize = 512;
 /// Bases of a contig from which its scan is lazy: a shorter one is hashed at once for less.
@@ -6446,42 +6448,48 @@ unsafe fn scan_delta_avx2(
     let (mut s1, mut s2, mut s3) = STRIPE_SEEDS.take();
     [&mut s1, &mut s2, &mut s3].into_iter().for_each(Vec::clear);
     let stripes = [&mut *out, &mut s1, &mut s2, &mut s3];
-    let mut w = _mm256_setzero_si256();
-    for j in 0..step {
-        w = match j % 4 {
-            0 => _mm256_setr_epi64x(load(c0, j), load(c1, j), load(c2, j), load(c3, j)),
-            _ => _mm256_srli_epi64::<8>(w),
-        };
-        let b = _mm256_and_si256(w, vthree);
-        fwd = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi64::<2>(fwd), b), vmask);
-        let comp = _mm256_sll_epi64(_mm256_xor_si256(vthree, b), vshift);
-        rev = _mm256_or_si256(_mm256_srli_epi64::<2>(rev), comp);
-        // `k <= 31` keeps bit 63 clear, so signed comparison equals unsigned.
-        let rev_lt = _mm256_cmpgt_epi64(fwd, rev);
-        let canon = _mm256_blendv_epi8(fwd, rev, rev_lt);
-        let x = _mm256_xor_si256(canon, _mm256_srli_epi64::<23>(canon));
-        let lo = _mm256_mul_epu32(x, vc1);
-        let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), vc2);
-        let h = _mm256_xor_si256(lo, _mm256_shuffle_epi32::<0xB1>(hi));
-        let h = _mm256_xor_si256(h, _mm256_srli_epi64::<31>(h));
-        let gt = _mm256_cmpgt_epi64(_mm256_xor_si256(h, vsign), vcut);
-        let mut hits = !_mm256_movemask_pd(_mm256_castsi256_pd(gt)) & 0xf;
-        if hits == 0 {
-            continue;
-        }
-        let (mut hs, mut ks, mut rl) = ([0u64; 4], [0u64; 4], [0u64; 4]);
-        // SAFETY: each array is 32 bytes writable.
-        unsafe {
-            _mm256_storeu_si256(hs.as_mut_ptr().cast(), h);
-            _mm256_storeu_si256(ks.as_mut_ptr().cast(), canon);
-            _mm256_storeu_si256(rl.as_mut_ptr().cast(), rev_lt);
+    // Hits are rare and come at random, so the steps of a batch only mark them: a branch at each
+    // step would cost more than its hash.
+    let mut kept = [[_mm256_setzero_si256(); 2]; SCAN_BATCH];
+    for from in (0..step).step_by(SCAN_BATCH) {
+        let count = (step - from).min(SCAN_BATCH);
+        let (mut w, mut hits) = (_mm256_setzero_si256(), 0u64);
+        for (at, kept) in kept[..count].iter_mut().enumerate() {
+            let j = from + at;
+            w = match at % 4 {
+                0 => _mm256_setr_epi64x(load(c0, j), load(c1, j), load(c2, j), load(c3, j)),
+                _ => _mm256_srli_epi64::<8>(w),
+            };
+            let b = _mm256_and_si256(w, vthree);
+            fwd = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi64::<2>(fwd), b), vmask);
+            let comp = _mm256_sll_epi64(_mm256_xor_si256(vthree, b), vshift);
+            rev = _mm256_or_si256(_mm256_srli_epi64::<2>(rev), comp);
+            // `k <= 31` keeps bit 63 clear, so signed comparison equals unsigned.
+            let rev_lt = _mm256_cmpgt_epi64(fwd, rev);
+            let canon = _mm256_blendv_epi8(fwd, rev, rev_lt);
+            let x = _mm256_xor_si256(canon, _mm256_srli_epi64::<23>(canon));
+            let lo = _mm256_mul_epu32(x, vc1);
+            let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), vc2);
+            let h = _mm256_xor_si256(lo, _mm256_shuffle_epi32::<0xB1>(hi));
+            let h = _mm256_xor_si256(h, _mm256_srli_epi64::<31>(h));
+            let gt = _mm256_cmpgt_epi64(_mm256_xor_si256(h, vsign), vcut);
+            let over = _mm256_movemask_pd(_mm256_castsi256_pd(gt)) as u32;
+            hits |= u64::from(!over & 0xf) << (4 * at);
+            // The strand goes with the k-mer in its free bit 63.
+            *kept = [h, _mm256_or_si256(canon, _mm256_and_si256(rev_lt, vsign))];
         }
         while hits != 0 {
-            let lane = hits.trailing_zeros() as usize;
+            let (at, lane) = (hits.trailing_zeros() as usize / 4, hits.trailing_zeros() % 4);
             hits &= hits - 1;
-            let (pos, reverse) = (lane * step + j, rl[lane] != 0);
-            let stripe = &mut *stripes[lane];
-            push_delta_seed(hs[lane], ks[lane], pos, reverse, hom_mask, di_mask, stripe);
+            let [h, canon] = kept[at].map(|vector| {
+                let mut lanes = [0u64; 4];
+                // SAFETY: the array is 32 bytes writable.
+                unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), vector) };
+                lanes[lane as usize]
+            });
+            let (pos, reverse) = (lane as usize * step + from + at, canon >> 63 != 0);
+            let (canon, stripe) = (canon & !(1 << 63), &mut *stripes[lane as usize]);
+            push_delta_seed(h, canon, pos, reverse, hom_mask, di_mask, stripe);
         }
     }
     for stripe in [&mut s1, &mut s2, &mut s3] {
