@@ -8,7 +8,9 @@ use super::buckets::{
     NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
 };
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter, SetScratch};
-use super::locator_sets::{COUNT_BUDGET, LARGE_POSTING, LONE_BUDGET, SetCounter, SetTable, admits};
+use super::locator_sets::{
+    COUNT_BUDGET, LARGE_POSTING, LONE_BUDGET, SetCounter, SetTable, admits, half_hash,
+};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -23,14 +25,18 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
 const PARTITION_BITS: u32 = 12;
-/// Units counted in parallel per round before deterministic unit-order posting merge.
+/// Units counted in parallel per round before deterministic unit-order posting merge, at least,
+/// and the most of small ones that make up `ROUND_BYTES` of spill files together.
 const COUNT_ROUND: usize = 32;
+const LONGEST_ROUND: usize = 512;
+const ROUND_BYTES: u64 = 32 << 20;
 /// Independent hash shards of `SeenSet` updated in parallel per round.
 const SEEN_SHARDS: usize = 16;
 /// Overflow tier spill partitions: 2^8 = 256 files (top 8 bits; next 4 bits live in run headers).
@@ -583,6 +589,15 @@ impl Units<'_> {
         1 << self.bucket_bits.min(self.split.file_bits)
     }
 
+    /// Bytes of the spill files of `unit`, none for one that cannot be read.
+    fn file_bytes(&self, unit: usize) -> u64 {
+        let per_unit = self.paths.len() / self.count();
+        let paths = &self.paths[unit * per_unit..][..per_unit];
+        (paths.iter().filter_map(|path| path.metadata().ok()))
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
     fn read_into(&self, unit: usize, scratch: &mut SpillReadScratch) -> Result<(), IndexError> {
         let per_unit = self.paths.len() / self.count();
         let first = unit * per_unit;
@@ -1029,18 +1044,29 @@ impl UnitPosting {
             Self::Once { key, .. } | Self::Promoted { key, .. } => key,
         }
     }
+
+    /// The part of the seen postings that holds this one.
+    #[inline]
+    fn shard(&self) -> usize {
+        (self.key().0 >> 60) as usize
+    }
 }
 
-/// One promoted posting recorded by a `SeenSet` shard during Pass-1 round merge.
-#[derive(Clone, Copy)]
+/// Marks a `ShardHit::start` in the arena of its shard rather than of its unit.
+const OWN_ARENA: usize = 1 << (usize::BITS - 1);
+
+/// One posting to count that a `SeenSet` shard found while a round is settled.
 struct ShardHit {
-    unit: u16,
-    order: u32,
+    /// Its unit and its place among the events of the unit.
+    event: (u16, u32),
     start: usize,
-    len: u32,
+    length: u32,
     add: u32,
     /// Whether an earlier round promoted the posting already.
     known: bool,
+    /// The `half_hash` of its bytes, and its place in the counter if an earlier round added it.
+    half: u32,
+    place: Option<u32>,
 }
 
 /// Results of counting one spill partition, merged sequentially in unit order per round.
@@ -1118,141 +1144,54 @@ fn count_color_sets(
     let units = main_units + tiers[1].count();
     let all_units: Vec<usize> = (0..units).collect();
     let pool: Mutex<Vec<CountScratch>> = Mutex::new(Vec::new());
-    let mut seeds = [0u64; 2];
-    let mut shard_lists: [Vec<(u16, u32)>; SEEN_SHARDS] = std::array::from_fn(|_| Vec::new());
-    let chunk_size = (COUNT_ROUND / rayon::current_num_threads().max(1)).clamp(1, 8);
-    // Fixed rounds scan units lock-free, update `seen` across 16 shards in parallel, then merge
-    // only promoted postings into `total` in strict `(unit, event)` order.
-    for round in all_units.chunks(COUNT_ROUND) {
-        let batches = round
-            .par_chunks(chunk_size)
-            .map(|batch| {
+    let count_round = |round: &[usize]| {
+        (round.par_iter())
+            .map(|&unit| {
                 let mut scratch = lock(&pool).pop().unwrap_or_else(|| {
-                    let mut s = CountScratch::default();
+                    let mut scratch = CountScratch::default();
                     if entries <= DENSE_ENTRIES {
-                        s.entry_counts.resize(entries as usize, 0);
+                        scratch.entry_counts.resize(entries as usize, 0);
                     }
-                    s
+                    scratch
                 });
-                let mut out = Vec::with_capacity(batch.len());
-                let mut err = None;
-                for &unit in batch {
-                    match count_unit(
-                        (&tiers, main_units, unit),
-                        (entries, locators),
-                        &counter,
-                        &mut scratch,
-                    ) {
-                        Ok(item) => out.push(item),
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
+                let place = (&tiers, main_units, unit);
+                let output = count_unit(place, (entries, locators), &counter, &mut scratch);
                 lock(&pool).push(scratch);
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(out),
-                }
+                output
             })
-            .collect::<Result<Vec<Vec<UnitOutput>>, IndexError>>()?;
-        let mut outputs: Vec<UnitOutput> = batches.into_iter().flatten().collect();
-        for (u, out) in outputs.iter().enumerate() {
-            seeds[out.tier] += out.seeds;
-            for (idx, event) in out.events.iter().enumerate() {
-                let s = (event.key().0 >> 60) as usize;
-                shard_lists[s].push((u as u16, idx as u32));
+            .collect::<Result<Vec<UnitOutput>, IndexError>>()
+    };
+    let mut seeds = [0u64; 2];
+    // Counting needs no other round, but the postings enter `total` in one order of all units and
+    // events, in part on one thread, so each round is settled while the next one counts.
+    let sizes: Vec<u64> = (all_units.par_iter())
+        .map(|&unit| {
+            let tier = usize::from(unit >= main_units);
+            tiers[tier].file_bytes(unit - tier * main_units)
+        })
+        .collect();
+    let mut rounds = count_rounds(&sizes)
+        .into_iter()
+        .map(|round| &all_units[round]);
+    let mut counted = rounds.next().map(count_round).transpose()?;
+    while let Some(mut outputs) = counted {
+        let round = rounds.next();
+        let settle = || {
+            for out in &outputs {
+                seeds[out.tier] += out.seeds;
             }
-        }
-        if locators {
-            let total_events: usize = shard_lists.iter().map(Vec::len).sum();
-            if total_events > 0 {
-                let run_shard = |(list, shard): (&Vec<(u16, u32)>, &mut SeenSet)| {
-                    let mut scratch = PostingScratch::default();
-                    let mut hits = Vec::new();
-                    let mut arena = Vec::new();
-                    for &(unit, order) in list {
-                        let out = &outputs[unit as usize];
-                        match out.events[order as usize] {
-                            UnitPosting::Promoted {
-                                key,
-                                start,
-                                len,
-                                count,
-                            } => {
-                                let prior = shard.record_promoted(key);
-                                hits.push(ShardHit {
-                                    unit,
-                                    order,
-                                    start,
-                                    len,
-                                    add: count + u32::from(prior == SeenState::Promote),
-                                    known: prior == SeenState::Promoted,
-                                });
-                            }
-                            UnitPosting::Once { key, start, end } => match shard.record_once(key) {
-                                SeenState::First => {}
-                                state => {
-                                    let add = 1 + u32::from(state == SeenState::Promote);
-                                    fill_posting(&out.records[start..end], &mut scratch);
-                                    let bytes = encode_scratch(&mut scratch);
-                                    let at = arena.len();
-                                    arena.extend_from_slice(bytes);
-                                    hits.push(ShardHit {
-                                        unit,
-                                        order,
-                                        start: at | (1 << (usize::BITS - 1)),
-                                        len: bytes.len() as u32,
-                                        add,
-                                        known: state == SeenState::Promoted,
-                                    });
-                                }
-                            },
-                        }
-                    }
-                    (hits, arena)
-                };
-                let promoted: Vec<(Vec<ShardHit>, Vec<u8>)> = if total_events >= 4_096 {
-                    shard_lists
-                        .par_iter()
-                        .zip(seen.par_iter_mut())
-                        .map(run_shard)
-                        .collect()
-                } else {
-                    shard_lists
-                        .iter()
-                        .zip(seen.iter_mut())
-                        .map(run_shard)
-                        .collect()
-                };
-                let mut order: Vec<(u8, ShardHit)> = Vec::new();
-                for (s, (hits, _)) in promoted.iter().enumerate() {
-                    for &hit in hits {
-                        order.push((s as u8, hit));
-                    }
-                }
-                order.sort_unstable_by_key(|&(_, hit)| (hit.unit, hit.order));
-                let local_flag = 1usize << (usize::BITS - 1);
-                for (s, hit) in order {
-                    let bytes = if (hit.start & local_flag) != 0 {
-                        let at = hit.start & !local_flag;
-                        &promoted[s as usize].1[at..at + hit.len as usize]
-                    } else {
-                        &outputs[hit.unit as usize].arena[hit.start..hit.start + hit.len as usize]
-                    };
-                    total.add_known(bytes, hit.add, hit.known);
-                }
-                for list in &mut shard_lists {
-                    list.clear();
-                }
+            if locators {
+                settle_round(&outputs, &mut seen, &mut total);
             }
-        }
-        if let Some(cache) = cache {
             for out in &mut outputs {
-                cache.put(out.tier, out.part, &mut out.records);
+                if let Some(cache) = cache {
+                    cache.put(out.tier, out.part, &mut out.records);
+                }
             }
-        }
+            drop(outputs);
+        };
+        let (next, ()) = rayon::join(|| round.map(count_round).transpose(), settle);
+        counted = next?;
     }
     // Drop `seen` before `SetCounter::finish` rebuilds `SetTable`'s index so RAM does not stack.
     drop(seen);
@@ -1279,6 +1218,107 @@ fn count_color_sets(
         seeds: (seeds[0], seeds[1]),
         entry_locations: per_entry,
     })
+}
+
+/// Splits units of these `sizes` into rounds of `COUNT_ROUND` units, or of more small ones, which
+/// changes only how many threads find work at once: the order of the units stays.
+fn count_rounds(sizes: &[u64]) -> Vec<Range<usize>> {
+    let mut rounds = Vec::new();
+    let mut start = 0;
+    while start < sizes.len() {
+        let (mut end, mut bytes) = (start, 0);
+        while end < sizes.len()
+            && (end - start < COUNT_ROUND || bytes < ROUND_BYTES)
+            && end - start < LONGEST_ROUND
+        {
+            (bytes, end) = (bytes + sizes[end], end + 1);
+        }
+        rounds.push(start..end);
+        start = end;
+    }
+    rounds
+}
+
+/// Marks the postings of a round in `seen`, then counts in `total` those that repeat or are
+/// admitted alone, in the order of their units and events.
+fn settle_round(outputs: &[UnitOutput], seen: &mut [SeenSet], total: &mut SetCounter) {
+    let mut lists: [Vec<(u16, u32)>; SEEN_SHARDS] = std::array::from_fn(|_| Vec::new());
+    for (unit, out) in outputs.iter().enumerate() {
+        for (order, event) in out.events.iter().enumerate() {
+            lists[event.shard()].push((unit as u16, order as u32));
+        }
+    }
+    let events: usize = lists.iter().map(Vec::len).sum();
+    let known: &SetCounter = total;
+    let run_shard = |(list, seen): (&Vec<(u16, u32)>, &mut SeenSet)| {
+        let mut scratch = PostingScratch::default();
+        let (mut hits, mut arena) = (Vec::new(), Vec::new());
+        for &(unit, order) in list {
+            let out = &outputs[unit as usize];
+            let (count, state, start, length) = match out.events[order as usize] {
+                UnitPosting::Promoted {
+                    key,
+                    start,
+                    len,
+                    count,
+                } => (count, seen.record_promoted(key), start, len as usize),
+                UnitPosting::Once { key, start, end } => match seen.record_once(key) {
+                    SeenState::First => continue,
+                    state => {
+                        fill_posting(&out.records[start..end], &mut scratch);
+                        let at = arena.len();
+                        arena.extend_from_slice(encode_scratch(&mut scratch));
+                        (1, state, at | OWN_ARENA, arena.len() - at)
+                    }
+                },
+            };
+            let bytes = match start & OWN_ARENA {
+                0 => &out.arena[start..start + length],
+                _ => &arena[start & !OWN_ARENA..],
+            };
+            let half = half_hash(bytes);
+            hits.push(ShardHit {
+                event: (unit, order),
+                start,
+                length: length as u32,
+                add: count + u32::from(state == SeenState::Promote),
+                known: state == SeenState::Promoted,
+                half,
+                place: known.place(bytes, half),
+            });
+        }
+        (hits, arena)
+    };
+    let settled: Vec<(Vec<ShardHit>, Vec<u8>)> = match events >= 4_096 {
+        true => (lists.par_iter().zip(seen.par_iter_mut()))
+            .map(run_shard)
+            .collect(),
+        false => lists.iter().zip(seen.iter_mut()).map(run_shard).collect(),
+    };
+    // Each shard holds its hits in the order of the events, so one pass over these merges them.
+    let mut next: Vec<_> = (settled.iter().map(|(hits, _)| hits.iter().peekable())).collect();
+    for (unit, out) in outputs.iter().enumerate() {
+        for (order, event) in out.events.iter().enumerate() {
+            let shard = event.shard();
+            let at = (unit as u16, order as u32);
+            let Some(hit) = next[shard].next_if(|hit| hit.event == at) else {
+                continue;
+            };
+            if let Some(place) = hit.place {
+                total.raise(place, hit.add);
+                continue;
+            }
+            let bytes = match hit.start & OWN_ARENA {
+                0 => &out.arena[hit.start..],
+                _ => &settled[shard].1[hit.start & !OWN_ARENA..],
+            };
+            total.add_hashed(
+                &bytes[..hit.length as usize],
+                hit.half,
+                (hit.add, hit.known),
+            );
+        }
+    }
 }
 
 /// Scans one spill partition in parallel, deduplicating local postings without touching `seen`.
@@ -2213,6 +2253,20 @@ mod tests {
         assert_eq!(cache.used.load(Ordering::Relaxed), 0);
     }
 
+    /// Rounds hold every unit once and in order: few large ones, more small ones up to a limit.
+    #[test]
+    fn rounds_by_size() {
+        let lengths = |sizes: &[u64]| -> Vec<usize> {
+            let rounds = count_rounds(sizes);
+            assert!(rounds.iter().cloned().flatten().eq(0..sizes.len()));
+            rounds.iter().map(ExactSizeIterator::len).collect()
+        };
+        assert!(lengths(&[]).is_empty());
+        assert_eq!(lengths(&[ROUND_BYTES; 70]), [32, 32, 6]);
+        assert_eq!(lengths(&[ROUND_BYTES / 128; 300]), [128, 128, 44]);
+        assert_eq!(lengths(&[0; 1_000]), [512, 488]);
+    }
+
     /// Pass-1 `SeenSet` matches exact `SetCounter` on single-use large, 2-use same-round,
     /// cross-round, same-unit, and 3-use tiny postings; `PostingFilter` has zero false negatives.
     #[test]
@@ -2248,10 +2302,10 @@ mod tests {
         push_key(1, 1, &[(0, &[50_000]), (1, &[60_000, 70_000])]);
         push_key(2, 1, &[(0, &[50_000]), (1, &[60_000, 70_000])]);
         push_key(1, 2, &[(0, &[80_000]), (1, &[90_000, 99_000])]);
-        push_key(40, 1, &[(0, &[80_000]), (1, &[90_000, 99_000])]);
+        push_key(600, 1, &[(0, &[80_000]), (1, &[90_000, 99_000])]);
         push_key(0, 9, &[(0, &[1]), (1, &[2])]);
         push_key(3, 9, &[(0, &[1]), (1, &[2])]);
-        push_key(50, 9, &[(0, &[1]), (1, &[2])]);
+        push_key(1_500, 9, &[(0, &[1]), (1, &[2])]);
         // Single-use large clonal posting (>= 8 pairs, >= 24 values, >= 64 B, small deltas).
         let clonal: Vec<(u32, &[u32])> = (0..24u32).map(|e| (e, &[500, 501, 502][..])).collect();
         push_key(5, 1, &clonal);
