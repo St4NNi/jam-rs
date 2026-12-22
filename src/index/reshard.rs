@@ -7,6 +7,7 @@ use super::buckets::{
     NO_POSTING, decode_joined, encode_locator_bucket, encode_posting, encode_sketch_bucket,
 };
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
+use super::edit_slice::{Values, put};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::locator_sets::{COUNT_BUDGET, LONE_BUDGET, SetCounter, SetTable};
 use super::manifest::{
@@ -27,7 +28,6 @@ use super::{AtPath, IndexError};
 use crate::FastMap;
 use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, ReadAt, ReadCost, S3Config, checked_end, lock};
-use integer_encoding::VarInt;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -3415,25 +3415,20 @@ fn append_replay(
     out: &mut Vec<u8>,
     mut on_posting: impl FnMut(&[u8]),
 ) {
-    let mut var = [0u8; 5];
-    let push_u32 = |out: &mut Vec<u8>, value: u32, var: &mut [u8; 5]| {
-        let used = value.encode_var(var);
-        out.extend_from_slice(&var[..used]);
-    };
-    push_u32(out, bucket as u32, &mut var);
-    push_u32(out, seed_pairs.len() as u32, &mut var);
+    put(out, bucket as u64);
+    put(out, seed_pairs.len() as u64);
     let (mut pair, mut at) = (0usize, 0usize);
     for &count in seed_pairs {
         let lengths = &pair_locations[pair..pair + count as usize];
         let length = lengths.iter().sum::<u32>() as usize;
         if count == 1 && length == 1 {
             out.push(0);
-            push_u32(out, values[at], &mut var);
+            put(out, u64::from(values[at]));
         } else {
             bytes.clear();
             encode_posting(lengths, &values[at..at + length], deltas, bytes);
             on_posting(bytes);
-            push_u32(out, bytes.len() as u32, &mut var);
+            put(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
         (pair, at) = (pair + count as usize, at + length);
@@ -3509,22 +3504,18 @@ fn encode_replay_slice(
     let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
     let mut joined = Vec::new();
     let has_postings = !postings.is_empty();
-    let mut at = 0usize;
-    while at < raw.len() {
-        let (bucket, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
-        at += used;
-        let (num_seeds, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
-        at += used;
+    let mut input = Values(raw);
+    while !input.0.is_empty() {
+        let bucket = input.short().map_err(|_| corrupt())?;
+        let num_seeds = input.short().map_err(|_| corrupt())?;
         seed_pairs.clear();
         pair_locations.clear();
         values.clear();
         ids.clear();
         for _ in 0..num_seeds {
-            let (tag, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
-            at += used;
+            let tag = input.short().map_err(|_| corrupt())?;
             if tag == 0 {
-                let (bin, used) = u32::decode_var(&raw[at..]).ok_or_else(corrupt)?;
-                at += used;
+                let bin = input.short().map_err(|_| corrupt())?;
                 seed_pairs.push(1);
                 pair_locations.push(1);
                 values.push(bin);
@@ -3532,10 +3523,7 @@ fn encode_replay_slice(
                     ids.push(NO_POSTING);
                 }
             } else {
-                let len = tag as usize;
-                let end = at.checked_add(len).ok_or_else(corrupt)?;
-                let posting = raw.get(at..end).ok_or_else(corrupt)?;
-                at = end;
+                let posting = input.take(tag as usize).map_err(|_| corrupt())?;
                 if has_postings {
                     ids.push(postings.id_of(posting));
                 }

@@ -5,6 +5,7 @@
 
 use super::IndexError;
 use super::bits::{BitWriter, bits_needed, read_bits, u16_at, u32_at};
+use super::edit_slice::put;
 use integer_encoding::VarInt;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
@@ -1783,14 +1784,9 @@ pub(crate) fn encode_posting(
     scratch: &mut Vec<u32>,
     out: &mut Vec<u8>,
 ) {
-    let mut buffer = [0u8; 5];
-    let mut push = |out: &mut Vec<u8>, value: u32| {
-        let used = value.encode_var(&mut buffer);
-        out.extend_from_slice(&buffer[..used]);
-    };
-    push(out, lengths.len() as u32);
+    put(out, lengths.len() as u64);
     for &length in lengths {
-        push(out, length);
+        put(out, u64::from(length));
     }
     scratch.clear();
     let (mut at, mut before) = (0usize, None);
@@ -1800,7 +1796,7 @@ pub(crate) fn encode_posting(
         (before, at) = (Some(list), at + length as usize);
     }
     for &value in scratch.iter() {
-        push(out, value);
+        put(out, u64::from(value));
     }
 }
 
@@ -2796,13 +2792,8 @@ fn pack_lists_with(
     }
     stream.clear();
     stream.reserve(seed_pairs.len() + pair_locations.len() + locations.len());
-    let mut buffer = [0u8; 5];
-    let mut push = |stream: &mut Vec<u8>, value: u32| {
-        let used = value.encode_var(&mut buffer);
-        stream.extend_from_slice(&buffer[..used]);
-    };
     for &count in seed_pairs.iter().chain(pair_locations) {
-        push(stream, count);
+        put(stream, u64::from(count));
     }
     let (mut pair, mut at) = (0usize, 0usize);
     for &count in seed_pairs {
@@ -2812,7 +2803,7 @@ fn pack_lists_with(
             deltas.clear();
             push_deltas(list, before, deltas);
             for &value in deltas.iter() {
-                push(stream, value);
+                put(stream, u64::from(value));
             }
             (before, at) = (Some(list), at + length as usize);
         }

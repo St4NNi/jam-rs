@@ -865,6 +865,7 @@ impl<'a> Values<'a> {
 }
 
 /// Appends `value` as a LEB128 varint.
+#[inline]
 pub(super) fn put(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
