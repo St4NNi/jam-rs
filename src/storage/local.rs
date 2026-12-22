@@ -287,6 +287,9 @@ pub struct LocalFile {
     on_ceph: bool,
     /// Whether the file lies on tmpfs, where its bytes already reside in RAM.
     on_tmpfs: bool,
+    /// Whether the file lies on ZFS. Its cache is not the page cache: a mapping copies each page
+    /// from it at a fault, and advice on a range with mapped pages waits for the read.
+    on_zfs: bool,
     /// CLI search on CephFS: advice reaches the kernel and multi-range reads run via `CephPool`.
     direct: bool,
     /// Lazy persistent whole-file read-only mapping for `with_mapped`.
@@ -296,6 +299,10 @@ pub struct LocalFile {
 /// The `f_type` of CephFS in `statfs`.
 #[cfg(target_os = "linux")]
 const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
+
+/// The `f_type` of ZFS in `statfs`.
+#[cfg(target_os = "linux")]
+const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
 
 /// The `f_type` of ramfs in `statfs` (`linux/magic.h`).
 #[cfg(target_os = "linux")]
@@ -345,7 +352,7 @@ impl LocalFile {
         let file = File::open(path).map_err(failed)?;
         let size = file.metadata().map_err(failed)?.len();
         #[cfg(target_os = "linux")]
-        let (on_ceph, on_tmpfs) = {
+        let (on_ceph, on_tmpfs, on_zfs) = {
             use std::os::fd::AsRawFd;
             // SAFETY: the descriptor is open, and the call only sets advice.
             unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
@@ -353,15 +360,17 @@ impl LocalFile {
             (
                 magic == Some(CEPH_SUPER_MAGIC),
                 magic.is_some_and(is_tmpfs_magic),
+                magic == Some(ZFS_SUPER_MAGIC),
             )
         };
         #[cfg(not(target_os = "linux"))]
-        let (on_ceph, on_tmpfs) = (false, false);
+        let (on_ceph, on_tmpfs, on_zfs) = (false, false, false);
         Ok(Self {
             file: Arc::new(file),
             size,
             on_ceph,
             on_tmpfs,
+            on_zfs,
             direct: false,
             map: OnceLock::new(),
         })
@@ -391,7 +400,7 @@ impl LocalFile {
 
     /// Lazily maps the entire immutable file once for zero-syscall `with_mapped` reads.
     fn mapped(&self) -> Option<&memmap2::Mmap> {
-        if self.on_ceph || self.size == 0 {
+        if self.on_ceph || self.on_zfs || self.size == 0 {
             return None;
         }
         self.map
@@ -655,9 +664,9 @@ impl ReadAt for LocalFile {
 
     /// Slices directly into a lazy persistent read-only mapping of the file in O(1) with zero
     /// syscalls and zero per-span TLB shootdowns. A file on CephFS is not mapped, as each page
-    /// fault would cost a remote read.
+    /// fault would cost a remote read, nor is one on ZFS.
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-        if self.on_ceph || length == 0 {
+        if self.on_ceph || self.on_zfs || length == 0 {
             return false;
         }
         let Some(map) = self.mapped() else {
