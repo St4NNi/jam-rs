@@ -4022,6 +4022,80 @@ fn short_literals_inline() {
     assert!(stats.literal_bases >= 40 * 100, "{stats:?}");
 }
 
+/// An inline gap that its slice has no room for turns literal without a second copy of its codes
+/// in the stash: a cluster encoded from the stash equals one that reads its members again.
+#[test]
+fn dropped_gap_literal() {
+    let mut random = rng(0x1d0e);
+    let rep = one_contig("rep", random_bases(&mut random, 4_096));
+    let novel = random_bases(&mut random, 1_134);
+    let next = random_bases(&mut random, 1_000);
+    // Others copy the new bases but for 974..1124 and the ten after them, a copy too short to
+    // keep, so the stash holds the gap 974..1134 in three spans that the tile end and it cut.
+    let mut members = vec![
+        vec![
+            (b"novel".to_vec(), novel.clone()),
+            (b"alone".to_vec(), random_bases(&mut random, 50)),
+            (b"next".to_vec(), next.clone()),
+        ],
+        one_contig("head", novel[..974].to_vec()),
+        one_contig("tail", [&novel[1_124..], &next].concat()),
+    ];
+    // Copies of the first tile with substitutions of their own, which take more than its slice may.
+    for at in 0..36 {
+        let mut bases = novel[..974].to_vec();
+        for start in (30..930).step_by(55) {
+            let site = start + random.random_range(0..20);
+            substitute(&mut bases[site..=site], 1.0, &mut random);
+        }
+        members.push(one_contig(&format!("copy_{at}"), bases));
+    }
+    let open = DeltaOptions {
+        tile_bases: 1_024,
+        ..DeltaOptions::default()
+    };
+    let capped = DeltaOptions {
+        slice_cap: 256,
+        ..open
+    };
+    let free = round_trip(&rep, &members, &open);
+    assert_eq!(
+        (free.inline_bases, free.literal_bases),
+        (160, 50),
+        "{free:?}"
+    );
+    let tight = round_trip(&rep, &members, &capped);
+    // The gap is the largest piece of the slice, so it goes before any copy of the reference.
+    assert_eq!(tight.inline_bases, 0, "{tight:?}");
+    let copies = tight.literal_bases - (160 + 50);
+    assert!(copies > 0 && copies.is_multiple_of(974), "{tight:?}");
+    let entries: Vec<&Entry> = std::iter::once(&rep).chain(&members).collect();
+    let decoded = [STASH_CAP, 0].map(|stash| {
+        let (encoded, left) = encode_stashed(&rep, &members, &capped, stash);
+        assert_eq!(left, stash);
+        let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+        let mut decoded = Vec::new();
+        for (entry, contigs) in entries.iter().enumerate() {
+            let table = cluster.table(entry).unwrap();
+            assert_eq!(table.contig_count(), contigs.len());
+            let mut bases = Vec::new();
+            cluster
+                .read_bases(entry, 0..table.bases(), &mut bases)
+                .unwrap();
+            let expected: Vec<&[u8]> = contigs.iter().map(|(_, own)| own.as_slice()).collect();
+            assert!(
+                bases == expected.concat(),
+                "entry {entry} with stash {stash}"
+            );
+            let mut lengths = Vec::new();
+            table.encode(&mut lengths);
+            decoded.push((lengths, bases));
+        }
+        decoded
+    });
+    assert!(decoded[0] == decoded[1]);
+}
+
 /// A weak handle to a decoded tile, as the thread-local cache keeps many, holds the counts and a
 /// pointer once the tile is evicted, never its bases.
 #[test]

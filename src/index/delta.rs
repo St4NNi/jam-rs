@@ -1251,6 +1251,10 @@ fn slice_drafts(
         for (index, at) in capped.dropped {
             let draft = &mut drafts[index];
             draft.pieces[at].literal = true;
+            // An inline gap came from the stash, which still holds its codes.
+            if draft.pieces[at].record.rep_length == 0 {
+                continue;
+            }
             let span = draft.pieces[at].entry_span(&draft.table);
             let codes = rebuild_piece(reference, &draft.pieces[at])?;
             Stash::keep(&mut draft.stash, span, &codes, stash_left);
