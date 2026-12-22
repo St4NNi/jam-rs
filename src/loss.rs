@@ -99,23 +99,36 @@ impl MissModel {
         let rate = 1.0 - identity.min(1.0);
         let last = longest.min(2 * required - 1).max(required);
         let factorials = ln_factorials(last.min((EXACT_BLOCKS + 1) * span));
+        // The small term keeps a product such as 0.05 * 740 from rounding down below 37.
+        let changes_of = |length: u64| ((rate * length as f64 + 1e-9).floor() as u64).min(length);
         let (mut worst, mut previous) = (0.0f64, None);
-        for length in required..=last {
-            // The small term keeps a product such as 0.05 * 740 from rounding down below 37.
-            let changes = ((rate * length as f64 + 1e-9).floor() as u64).min(length);
-            let blocks = length / span;
+        let mut length = required;
+        while length <= last {
+            let at = length;
+            length += 1;
+            let (blocks, end) = (at / span, (at / span + 1) * span - 1);
+            // Seeds fail most on the shortest copy with the most substitutions, so no length of
+            // these blocks passes this bound. The margin is far above the rounding of floats.
+            if blocks > EXACT_BLOCKS
+                && previous.is_none_or(|(before, _)| before != blocks)
+                && self.union_hit_miss(at, changes_of(end), blocks, hits) * (1.0 + 1e-6) <= worst
+            {
+                length = end + 1;
+                continue;
+            }
+            let changes = changes_of(at);
             // At the same blocks and substitutions a longer copy spreads them wider: only the
             // shortest length of each pair can be the largest.
             if previous == Some((blocks, changes)) {
                 continue;
             }
             previous = Some((blocks, changes));
-            let union = self.union_hit_miss(length, changes, blocks, hits);
+            let union = self.union_hit_miss(at, changes, blocks, hits);
             if union <= worst {
                 continue;
             }
             worst = if blocks <= EXACT_BLOCKS {
-                self.exact_hit_miss(length, changes, blocks, hits, &factorials)
+                self.exact_hit_miss(at, changes, blocks, hits, &factorials)
             } else {
                 union
             }
@@ -385,6 +398,23 @@ mod tests {
         // A long query takes the union bound above 16 blocks, far below any target.
         let long = two.hit_miss_bound(0.95, 5_000, 10_000, 2);
         assert!(long > 0.0 && long < 1e-20, "{long}");
+    }
+
+    /// Passing over whole block counts gives the very value that looking at every length gives.
+    #[test]
+    fn block_skips_exact() {
+        for (mismatches, identity) in [(0, 0.95), (1, 0.9), (2, 0.8), (2, 0.99)] {
+            let model = MissModel::new(SeedScheme::default(), mismatches).unwrap();
+            for required in [2_000u64, 2_250, 9_000] {
+                let every = (required..2 * required).map(|length| {
+                    let changes = ((1.0 - identity) * length as f64 + 1e-9).floor() as u64;
+                    model.union_hit_miss(length, changes, length / 114, 2)
+                });
+                let every = every.fold(0.0f64, f64::max).min(1.0);
+                let found = model.hit_miss_bound(identity, required, 4 * required, 2);
+                assert_eq!(found, every, "{mismatches} {identity} {required}");
+            }
+        }
     }
 
     #[test]
