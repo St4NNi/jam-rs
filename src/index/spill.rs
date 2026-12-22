@@ -32,9 +32,9 @@ use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
 const PARTITION_BITS: u32 = 12;
-/// Units counted in parallel per round before deterministic unit-order posting merge, at least,
-/// and the most of small ones that make up `ROUND_BYTES` of spill files together.
-const COUNT_ROUND: usize = 32;
+/// Units counted in parallel per round before deterministic unit-order posting merge: at least
+/// one a thread within `COUNT_ROUND`, and more small ones up to `ROUND_BYTES` of spill files.
+const COUNT_ROUND: Range<usize> = 16..32;
 const LONGEST_ROUND: usize = 512;
 const ROUND_BYTES: u64 = 32 << 20;
 /// Independent hash shards of `SeenSet` updated in parallel per round.
@@ -1174,7 +1174,9 @@ fn count_color_sets(
             tiers[tier].file_bytes(unit - tier * main_units)
         })
         .collect();
-    let mut rounds = count_rounds(&sizes)
+    // Two rounds are held at once, so large units get no more a round than threads need.
+    let least = rayon::current_num_threads().clamp(COUNT_ROUND.start, COUNT_ROUND.end);
+    let mut rounds = count_rounds(&sizes, least)
         .into_iter()
         .map(|round| &all_units[round]);
     let mut counted = rounds.next().map(count_round).transpose()?;
@@ -1224,15 +1226,15 @@ fn count_color_sets(
     })
 }
 
-/// Splits units of these `sizes` into rounds of `COUNT_ROUND` units, or of more small ones, which
+/// Splits units of these `sizes` into rounds of `least` units, or of more small ones, which
 /// changes only how many threads find work at once: the order of the units stays.
-fn count_rounds(sizes: &[u64]) -> Vec<Range<usize>> {
+fn count_rounds(sizes: &[u64], least: usize) -> Vec<Range<usize>> {
     let mut rounds = Vec::new();
     let mut start = 0;
     while start < sizes.len() {
         let (mut end, mut bytes) = (start, 0);
         while end < sizes.len()
-            && (end - start < COUNT_ROUND || bytes < ROUND_BYTES)
+            && (end - start < least || bytes < ROUND_BYTES)
             && end - start < LONGEST_ROUND
         {
             (bytes, end) = (bytes + sizes[end], end + 1);
@@ -2261,7 +2263,7 @@ mod tests {
     #[test]
     fn rounds_by_size() {
         let lengths = |sizes: &[u64]| -> Vec<usize> {
-            let rounds = count_rounds(sizes);
+            let rounds = count_rounds(sizes, 32);
             assert!(rounds.iter().cloned().flatten().eq(0..sizes.len()));
             rounds.iter().map(ExactSizeIterator::len).collect()
         };
