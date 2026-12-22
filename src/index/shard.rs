@@ -1301,8 +1301,8 @@ impl Shard {
     }
 
     /// Opens the clusters of `windows` with the directory pages these need, and gives by sequence
-    /// file the stored ranges to ask for. On a network file system it decodes them instead, once
-    /// for all members of a cluster, so that no entry waits for its slices and then its tiles.
+    /// file the stored ranges to ask for. A network file system that takes no advice has them
+    /// decoded here instead, once for all members of a cluster.
     fn cluster_hints(
         &self,
         windows: BTreeMap<u32, Vec<SlotWindow>>,
@@ -1355,7 +1355,9 @@ impl Shard {
             };
             let budget = self.decoded.limit_bytes() / 4;
             warm_pages(file.as_ref(), &packs, budget);
-            match self.is_network() && budget > 0 {
+            // Advice returns at once and the kernel reads on while the first entries align, so a
+            // search must not wait here for the blocks themselves.
+            match self.is_network() && !file.kernel_advice() && budget > 0 {
                 true => drop(warm_blocks(file.as_ref(), &packs, (budget, true))),
                 false => hints.push((index, planned_ranges(&packs))),
             }
@@ -1439,7 +1441,7 @@ impl Shard {
             if !self.is_remote() {
                 warm_pages(source.as_ref(), &reads, budget);
             }
-            match self.is_network() && budget > 0 {
+            match self.is_network() && !source.kernel_advice() && budget > 0 {
                 true => drop(warm_blocks(source.as_ref(), &reads, (budget, true))),
                 false => hints.push((file, planned_ranges(&reads))),
             }

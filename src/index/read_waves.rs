@@ -10,13 +10,10 @@ use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-/// Bytes and joined reads of one batch of a source that does not map its file. Each thread holds
-/// one, and a few threads keep all readers of a network file system busy.
-const WAVE_BYTES: usize = 2 << 20;
-const WAVE_READS: usize = 16;
-/// Bytes between two blocks up to which one read takes both. Blocks of a wave are small and many
-/// reads run at once, so wider gaps would mostly fetch bytes that nothing needs.
-const WAVE_GAP: u64 = 8 << 10;
+/// Bytes and joined reads of one wave of a source that does not map its file. The source reads
+/// them side by side, so one wave at a time keeps a network file system busy.
+const WAVE_BYTES: usize = 8 << 20;
+const WAVE_READS: usize = 256;
 
 /// An open cluster or slot pack, where it starts in its sequence file, and the windows of its
 /// entries or slots that a search reads next.
@@ -111,8 +108,7 @@ fn shift(reads: &PackReads, range: Range<u64>) -> Range<u64> {
 }
 
 /// Gives the bytes of each job to `visit` on all threads. The kernel is advised of all ranges of a
-/// mapped file at once. Any other source is read in joined ranges, a batch at a time, as advice
-/// alone may be dropped on a network file system, and each block would then wait on its own.
+/// mapped file at once; any other source is read in waves of joined ranges.
 fn read_wave<T: Sync>(
     source: &dyn ReadAt,
     mut jobs: Vec<Job<T>>,
@@ -131,45 +127,27 @@ fn read_wave<T: Sync>(
         });
         return;
     }
-    let limits = (WAVE_GAP, source.read_cost().join_limit(), WAVE_BYTES);
-    read_coalesced(source, &jobs, limits, visit);
+    let cost = source.read_cost();
+    let limits = (cost.join_gap(), cost.join_limit(), WAVE_BYTES);
+    let mut left = jobs.as_slice();
+    while let Some(wave) = Wave::of(left, limits) {
+        left = &left[wave.jobs.len()..];
+        wave.read(source).visit(&visit);
+    }
 }
 
-/// Reads offset-sorted `jobs` in `read_ranges_at` batches of up to `most` bytes, joining those
-/// within `gap` of each other into reads of up to `limit` bytes. Each thread visits its batch as
-/// soon as it arrives, while the readers of the source go on with those of other threads.
-fn read_coalesced<T: Sync>(
-    source: &dyn ReadAt,
-    jobs: &[Job<T>],
-    limits: (u64, u64, usize),
-    visit: impl Fn(&T, &[u8]) + Sync,
-) {
-    let (mut batches, mut left) = (Vec::new(), jobs);
-    while let Some(batch) = Batch::of(left, limits) {
-        left = &left[batch.jobs.len()..];
-        batches.push(batch);
-    }
-    // Advice of the same ranges lets the kernel fetch more at once than there are readers. Where
-    // it drops some under memory pressure, the batches still bring them in joined reads.
-    if source.kernel_advice() {
-        for (read, ..) in batches.iter().flat_map(|batch| &batch.reads) {
-            source.will_need(read.start, read.end - read.start);
-        }
-    }
-    (batches.into_par_iter()).for_each(|batch| batch.read(source).visit(&visit));
-}
-
-/// Jobs that one batch of joined reads brings.
-struct Batch<'a, T> {
+/// Jobs that one `read_ranges_at` of joined reads brings.
+struct Wave<'a, T> {
     jobs: &'a [Job<T>],
-    /// Each joined read with its bytes and the end of its jobs.
-    reads: Vec<(Range<u64>, Vec<u8>, usize)>,
+    /// Each joined read with its bytes and its jobs.
+    reads: Vec<(Range<u64>, Vec<u8>, Range<usize>)>,
 }
 
-impl<'a, T: Sync> Batch<'a, T> {
-    /// The first of the offset-sorted `jobs` that one batch takes, not read yet.
+impl<'a, T: Sync> Wave<'a, T> {
+    /// The first of the offset-sorted `jobs`, up to `most` bytes, not read yet: those within `gap`
+    /// of each other join into reads of up to `limit` bytes.
     fn of(jobs: &'a [Job<T>], (gap, limit, most): (u64, u64, usize)) -> Option<Self> {
-        let mut reads: Vec<(Range<u64>, Vec<u8>, usize)> = Vec::new();
+        let mut reads: Vec<(Range<u64>, Vec<u8>, Range<usize>)> = Vec::new();
         let (mut bytes, mut count) = (0usize, 0usize);
         for (range, _) in jobs {
             let joins = reads.last().is_some_and(|(read, ..)| {
@@ -182,11 +160,13 @@ impl<'a, T: Sync> Batch<'a, T> {
             if count > 0 && full {
                 break;
             }
-            (bytes, count) = (bytes + more, count + 1);
             match reads.last_mut().filter(|_| joins) {
-                Some((read, _, last)) => (read.end, *last) = (read.end.max(range.end), count),
-                None => reads.push((range.clone(), Vec::new(), count)),
+                Some((read, _, held)) => {
+                    (read.end, held.end) = (read.end.max(range.end), count + 1);
+                }
+                None => reads.push((range.clone(), Vec::new(), count..count + 1)),
             }
+            (bytes, count) = (bytes + more, count + 1);
         }
         (count > 0).then(|| Self {
             jobs: &jobs[..count],
@@ -194,7 +174,7 @@ impl<'a, T: Sync> Batch<'a, T> {
         })
     }
 
-    /// Reads the bytes of the batch; after an error it holds none.
+    /// Reads the bytes of the wave; after an error it holds none.
     fn read(mut self, source: &dyn ReadAt) -> Self {
         let mut ranges: Vec<(u64, &mut [u8])> = (self.reads.iter_mut())
             .map(|(read, bytes, _)| {
@@ -208,15 +188,13 @@ impl<'a, T: Sync> Batch<'a, T> {
         self
     }
 
-    /// Gives the bytes of each job to `visit`.
-    fn visit(&self, visit: &impl Fn(&T, &[u8])) {
-        let mut first = 0;
-        for (read, bytes, end) in &self.reads {
-            for (range, item) in &self.jobs[first..*end] {
+    /// Gives the bytes of each job to `visit` on all threads.
+    fn visit(&self, visit: &(impl Fn(&T, &[u8]) + Sync)) {
+        self.reads.par_iter().for_each(|(read, bytes, held)| {
+            for (range, item) in &self.jobs[held.clone()] {
                 let at = (range.start - read.start) as usize..(range.end - read.start) as usize;
                 visit(item, &bytes[at]);
             }
-            first = *end;
-        }
+        });
     }
 }
