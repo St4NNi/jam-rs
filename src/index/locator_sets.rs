@@ -55,6 +55,19 @@ pub(crate) fn hash_posting(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
 }
 
+/// The upper half of `hash_posting`, which a counter keeps for each of its postings.
+#[inline]
+pub(crate) fn half_hash(posting: &[u8]) -> u32 {
+    (hash_posting(posting) >> 32) as u32
+}
+
+/// A table hash of 64 bits from a kept half: tables take their slots and their tags of it from
+/// opposite ends.
+#[inline]
+fn whole_hash(half: u32) -> u64 {
+    u64::from(half) << 32 | u64::from(half)
+}
+
 /// Whether a posting occurring `count` times belongs in Section 9: one that repeats often enough
 /// to pay for its id, or a large one.
 pub(crate) fn admits(count: u32, posting: &[u8]) -> bool {
@@ -85,6 +98,9 @@ struct Slot {
 pub(crate) struct SetCounter {
     arena: Vec<u8>,
     slots: Vec<Slot>,
+    /// Half of the hash of each posting, so that neither growth nor a merge hashes it again. The
+    /// budget leaves them out: it settles which postings a shard names.
+    hashes: Vec<u32>,
     index: HashTable<u32>,
     /// Optional 64-bit hash pre-filter for count-1 postings not admitted on first sight.
     seen: Option<HashTable<u64>>,
@@ -101,6 +117,7 @@ impl SetCounter {
         Self {
             arena: Vec::new(),
             slots: Vec::new(),
+            hashes: Vec::new(),
             index: HashTable::new(),
             seen: None,
             budget,
@@ -126,7 +143,8 @@ impl SetCounter {
         }
     }
 
-    /// Bytes that the counter allocated: its arena, slots, index and optional pre-filter.
+    /// Bytes that the counter allocated within its budget: its arena, slots, index and optional
+    /// pre-filter.
     pub(crate) fn held_bytes(&self) -> usize {
         let slots = self.slots.capacity() * size_of::<Slot>();
         let seen = self.seen.as_ref().map_or(0, HashTable::allocation_size);
@@ -159,27 +177,44 @@ impl SetCounter {
     /// [`SetCounter::add`], where `known` says that the posting was added before, so that one
     /// refused as single-use enters as a repeated one.
     pub(crate) fn add_known(&mut self, posting: &[u8], count: u32, known: bool) {
-        let hash = hash_posting(posting);
-        let (arena, slots) = (&self.arena, &self.slots);
+        self.add_hashed(posting, half_hash(posting), (count, known));
+    }
+
+    /// The place of a posting whose `half_hash` is `half`, which it keeps while the counter grows.
+    pub(crate) fn place(&self, posting: &[u8], half: u32) -> Option<u32> {
         let same = |&slot: &u32| {
-            let slot = slots[slot as usize];
-            &arena[slot.start as usize..][..slot.length as usize] == posting
+            self.hashes[slot as usize] == half && self.bytes(&self.slots[slot as usize]) == posting
         };
-        let taken = posting.len() + size_of::<Slot>();
-        if let Some(&slot) = self.index.find(hash, same) {
-            let slot = &mut self.slots[slot as usize];
-            if slot.count == 1 && self.lone_budget > 0 {
-                self.lone -= taken;
-            }
-            slot.count = slot.count.saturating_add(count);
-            return;
+        self.index.find(whole_hash(half), same).copied()
+    }
+
+    /// Counts the posting at `place` `count` more times.
+    pub(crate) fn raise(&mut self, place: u32, count: u32) {
+        let slot = &mut self.slots[place as usize];
+        if slot.count == 1 && self.lone_budget > 0 {
+            self.lone -= slot.length as usize + size_of::<Slot>();
         }
+        slot.count = slot.count.saturating_add(count);
+    }
+
+    /// [`SetCounter::add_known`] for a posting whose `half_hash` is `half`.
+    pub(crate) fn add_hashed(&mut self, posting: &[u8], half: u32, (count, known): (u32, bool)) {
+        match self.place(posting, half) {
+            Some(place) => self.raise(place, count),
+            None => self.add_new(posting, half, (count, known)),
+        }
+    }
+
+    /// [`SetCounter::add_hashed`] for a posting that the counter does not hold.
+    fn add_new(&mut self, posting: &[u8], half: u32, (count, known): (u32, bool)) {
+        let taken = posting.len() + size_of::<Slot>();
         let mut effective = count + u32::from(known);
         let roomy = self.lone.saturating_add(taken) <= self.lone_budget;
         if let Some(seen) = self.seen.as_mut()
             && effective == 1
             && !(admits(1, posting) && (roomy || self.lone_budget == 0))
         {
+            let hash = hash_posting(posting);
             if let Ok(entry) = seen.find_entry(hash, |&h| h == hash) {
                 entry.remove();
                 effective = 2;
@@ -220,19 +255,26 @@ impl SetCounter {
             count: effective,
         });
         self.arena.extend_from_slice(posting);
-        let (arena, slots) = (&self.arena, &self.slots);
-        let rehash = |&slot: &u32| {
-            let slot = slots[slot as usize];
-            hash_posting(&arena[slot.start as usize..][..slot.length as usize])
-        };
-        self.index.insert_unique(hash, slot, rehash);
+        self.hashes.push(half);
+        let hashes = &self.hashes;
+        let rehash = |&slot: &u32| whole_hash(hashes[slot as usize]);
+        self.index.insert_unique(whole_hash(half), slot, rehash);
     }
 
     /// Adds the counts of `other`, its postings in the order it first saw them, so that merging
     /// the counters of parts in one order gives the same table every time.
     pub(crate) fn merge(&mut self, other: &SetCounter) {
-        for slot in &other.slots {
-            self.add(other.bytes(slot), slot.count);
+        // Finding a posting misses the cache a few times, so all threads do that. `other` holds
+        // each only once, so what is not found now is not added before its turn either.
+        let slots = other.slots.par_iter().zip(&other.hashes);
+        let places: Vec<Option<u32>> = (slots.with_min_len(512))
+            .map(|(slot, &half)| self.place(other.bytes(slot), half))
+            .collect();
+        for ((slot, &half), place) in other.slots.iter().zip(&other.hashes).zip(places) {
+            match place {
+                Some(place) => self.raise(place, slot.count),
+                None => self.add_new(other.bytes(slot), half, (slot.count, false)),
+            }
         }
     }
 
@@ -242,11 +284,12 @@ impl SetCounter {
         let Self {
             mut arena,
             mut slots,
+            hashes,
             index,
             seen,
             ..
         } = self;
-        drop(index);
+        drop((hashes, index));
         drop(seen);
         slots.retain(|slot| {
             let bytes = &arena[slot.start as usize..][..slot.length as usize];
@@ -364,7 +407,7 @@ impl SetTable {
         self.slots.is_empty()
     }
 
-    fn get(&self, id: usize) -> &[u8] {
+    pub(crate) fn get(&self, id: usize) -> &[u8] {
         let slot = self.slots[id];
         &self.arena[slot.start as usize..][..slot.length as usize]
     }
@@ -856,6 +899,29 @@ mod tests {
         assert!(small.len() < full.len() && !small.is_empty());
         let again = table(budget);
         assert!(small.postings().eq(again.postings()));
+        // A merge keeps what adding the postings one by one keeps.
+        for budget in [budget, usize::MAX] {
+            let [mut merged, mut added] = [(); 2].map(|()| {
+                let counter = SetCounter::with_seen(budget);
+                counter.with_lone(budget.min(500))
+            });
+            for part in &parts {
+                let mut local = SetCounter::new(usize::MAX);
+                part.iter().for_each(|posting| local.add(posting, 1));
+                merged.merge(&local);
+                for slot in &local.slots {
+                    added.add(local.bytes(slot), slot.count);
+                }
+            }
+            let counts = |counter: &SetCounter| {
+                let slots = counter.slots.iter();
+                let counts: Vec<(Vec<u8>, u32)> = slots
+                    .map(|slot| (counter.bytes(slot).to_vec(), slot.count))
+                    .collect();
+                (counts, counter.lone)
+            };
+            assert_eq!(counts(&merged), counts(&added));
+        }
         let mut counter = SetCounter::new(budget);
         for posting in parts.iter().flatten() {
             counter.add(posting, 1);

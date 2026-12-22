@@ -2097,6 +2097,7 @@ struct FanoutCtx<'a> {
     entry_owner: &'a [(u16, u32)],
     workers: usize,
     window: usize,
+    pool: &'a rayon::ThreadPool,
 }
 
 /// Splits one input shard into many outputs in memory-bounded waves (1 input read per wave).
@@ -2202,6 +2203,7 @@ fn fanout_wave(
         entry_owner: &entry_owner,
         workers,
         window,
+        pool,
     };
     let counters: Vec<ColorCounter> = (0..wave_len).map(|_| ColorCounter::new()).collect();
     let main_tier = MergeTier::new(
@@ -2844,11 +2846,15 @@ fn fanout_locators(
             c_bytes + r_bytes
         },
         |slice, (counted, compressed)| {
-            for (out, (sub, (bytes, raw_len))) in counted.into_iter().zip(compressed).enumerate() {
-                counters[out].merge(&sub);
-                replays[out].store(slice, bytes, raw_len)?;
-            }
-            Ok(())
+            let outputs = (counters.par_iter_mut()).zip(replays.par_iter_mut());
+            ctx.pool.install(|| {
+                (outputs.zip(counted).zip(compressed)).try_for_each(
+                    |(((counter, replay), sub), (bytes, raw_len))| {
+                        counter.merge(&sub);
+                        replay.store(slice, bytes, raw_len)
+                    },
+                )
+            })
         },
     )
 }
@@ -3392,7 +3398,7 @@ fn count_and_replay(
         },
         |(counted, compressed, _)| counted.held_bytes() + compressed.capacity(),
         |slice, (counted, compressed, raw_len)| {
-            counter.merge(&counted);
+            pool.install(|| counter.merge(&counted));
             if let Some(store) = replay.as_mut() {
                 store.store(slice, compressed, raw_len)?;
             }
