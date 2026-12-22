@@ -23,8 +23,8 @@ pub use chains::{
     window_chains,
 };
 pub(crate) use chains::{
-    TileAnchors, anchor_bytes_for, ascii_empty, chain_anchor_slice, chains_with_anchors,
-    packed_empty,
+    TileAnchors, TileRun, anchor_bytes_for, ascii_empty, chain_anchor_slice, chains_with_anchors,
+    empty_fits, gap_anchors, packed_empty, seam_anchors,
 };
 #[cfg(test)]
 pub use cigar::parse_cigar;

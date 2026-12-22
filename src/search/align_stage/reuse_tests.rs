@@ -1085,6 +1085,100 @@ fn clonal_atb_benchmark() {
     assert_eq!(def8_sum, plain8_sum, "t=8 summary parity");
 }
 
+/// The anchors that a window has by the copies of its reference are those that a scan of its bases
+/// finds, for substitutions close together, indels, foreign bases, both strands and tile edges.
+#[test]
+fn copied_proofs_exact() {
+    use super::window::{CopyProof, WindowBuffers, find_copies, prove_bases, prove_copied};
+    use super::{AlignStageConfig, ExactReuse, PreparedQuery};
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xc0_91ed);
+    let mut query = random_bases(&mut random, 1_542);
+    query[700..748].fill(b'A');
+    let mut genome = random_bases(&mut random, 90_000);
+    // Pieces of the query below and above the fewest anchors of a chain, some of low complexity.
+    for (index, start) in (500..89_000).step_by(1_100).enumerate() {
+        let length = 15 + index % 24;
+        let from = if index % 7 == 0 {
+            705
+        } else {
+            index * 17 % 1_500
+        };
+        genome[start..start + length].copy_from_slice(&query[from..from + length]);
+    }
+    let mut entries = vec![vec![genome.clone()]];
+    for member in 0..9usize {
+        let mut copy = Vec::new();
+        let (mut at, mut close) = (member * 37, 0);
+        while at < genome.len() {
+            close = if random.random_ratio(1, 400) {
+                40
+            } else {
+                close
+            };
+            let odds = if close > 0 { 8 } else { 900 };
+            close = usize::saturating_sub(close, 1);
+            match random.random_range(0..odds * 8) {
+                0..8 => copy.push(b"ACGT"[random.random_range(0..4)]),
+                8 => at += random.random_range(1..30),
+                9 => {
+                    let more = random.random_range(1..20);
+                    copy.extend(random_bases(&mut random, more));
+                }
+                10 if close == 0 => copy.extend(random_bases(&mut random, 700)),
+                _ => copy.push(genome[at]),
+            }
+            at += 1;
+        }
+        entries.push(vec![match member % 2 {
+            0 => copy,
+            _ => reverse_complement(&copy),
+        }]);
+    }
+    let shard = clustered(directory.path(), &entries);
+    let config = AlignStageConfig::default();
+    let (mut empty, mut anchored, mut unknown) = (0, 0, 0);
+    for query in [query, random_bases(&mut random, 900)] {
+        let prepared = PreparedQuery::new(&query, false, &config).unwrap();
+        let (reuse, mut buffers) = (ExactReuse::new(64 << 20), WindowBuffers::default());
+        for entry in 0..shard.manifest().entries.len() as u32 {
+            let packed = shard.packed(entry).unwrap();
+            let bases = packed.contig_range(0).unwrap().end;
+            for _ in 0..400 {
+                let start = random.random_range(0..bases - 20);
+                let end = (start + random.random_range(1..9_000)).min(bases);
+                let range = start..end;
+                let Some((cluster, key)) = find_copies(&packed, 0, &range, &mut buffers) else {
+                    continue;
+                };
+                assert_eq!(key, packed.exact_key(0, std::slice::from_ref(&range)));
+                let (query, reads) = (&prepared, &mut buffers);
+                let found =
+                    prove_copied(cluster, &packed, 0, &range, query, &config, &reuse, reads);
+                let mut read = Vec::new();
+                packed.read(0, range.clone(), &mut read).unwrap();
+                let scanned = prove_bases(&read, &prepared, &config);
+                match found {
+                    CopyProof::Empty(anchors) => {
+                        assert_eq!(scanned, Some(anchors), "{entry} {range:?}");
+                        empty += 1;
+                    }
+                    CopyProof::Anchored => {
+                        assert_eq!(scanned, None, "{entry} {range:?}");
+                        anchored += 1;
+                    }
+                    CopyProof::Unknown => unknown += 1,
+                }
+            }
+        }
+    }
+    eprintln!("{empty} empty, {anchored} anchored, {unknown} unknown");
+    assert!(
+        empty > 1_000 && anchored > 1_000,
+        "{empty} {anchored} {unknown}"
+    );
+}
+
 /// Cold reverse-strand and cross-tile exact copies prove empty directly from `Rep(t)` without
 /// claiming reuse classes, matching reuse-off and proof-off searches on plain and low queries.
 #[test]

@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
-use window::RoundWindow;
+use window::{CopyProof, RoundWindow};
 
 /// Why stage 3 could not decide an entry.
 #[derive(Debug, Error)]
@@ -1569,19 +1569,25 @@ impl EntryRequest<'_> {
     }
 
     /// Reads one window into reusable scratch, proves emptiness before touching `ExactReuse`, and
-    /// allocates `ContigInput::Bases` only when non-empty.
+    /// allocates `ContigInput::Bases` only when non-empty. `proof` is what the copies of the
+    /// window tell, which may spare the read or the second look.
     fn plan_single_bases(
         &self,
         contig: u32,
         range: &Range<u64>,
         length: u64,
-        mark_noncopy: bool,
+        (mark_noncopy, proof): (bool, CopyProof),
         buffers: Option<&mut window::WindowBuffers>,
     ) -> ContigPlan {
         let base = range.start;
         let run = |buffers: &mut window::WindowBuffers| {
             let scratch = &mut buffers.bases;
-            let result = if mark_noncopy {
+            let result = if let CopyProof::Empty(anchors) = proof {
+                Ok(Err(anchors))
+            } else if proof == CopyProof::Anchored {
+                let read = self.packed.read(contig as usize, range.clone(), scratch);
+                read.map(|()| Ok(scratch.to_vec())).map_err(drop)
+            } else if mark_noncopy {
                 match window::probe_literal(
                     self.packed,
                     contig,
@@ -1661,6 +1667,12 @@ impl EntryRequest<'_> {
         if self.control.check().is_err() {
             return ContigPlan::own(length);
         }
+        let Some(buffers) = buffers else {
+            return self.workspace.lend(|ws| {
+                let (flags, buffers) = ((selective, bases), Some(&mut ws.windows));
+                self.plan_single(contig, range, length, reuse, flags, tile_width, buffers)
+            });
+        };
         let length = match length {
             Some(length) => length,
             None => match self.packed.contig_range(contig as usize) {
@@ -1693,9 +1705,13 @@ impl EntryRequest<'_> {
             {
                 return ContigPlan::proven_one(range.clone(), anchors, length);
             }
-            let found = match selective || !bases {
-                true => self.packed.resident_key(contig as usize, spans),
-                false => self.packed.exact_key(contig as usize, spans),
+            let copies = window::find_copies(self.packed, contig, range, buffers);
+            let (cluster, found) = match copies {
+                Some((cluster, key)) => (Some(cluster), key),
+                None if selective || !bases => {
+                    (None, self.packed.resident_key(contig as usize, spans))
+                }
+                None => (None, self.packed.exact_key(contig as usize, spans)),
             };
             if let Some(key) = found
                 && key.copies.len() == 1
@@ -1768,7 +1784,7 @@ impl EntryRequest<'_> {
                                 copy.at_end.clone(),
                                 &[copy_span],
                                 reuse,
-                                buffers,
+                                Some(buffers),
                             ) {
                                 PartialRead::AllEmpty => {
                                     let anchors = proven[0].unwrap_or(0);
@@ -1791,7 +1807,14 @@ impl EntryRequest<'_> {
                 };
             }
             if bases {
-                return self.plan_single_bases(contig, range, length, true, buffers);
+                let proof = cluster.map_or(CopyProof::Unknown, |cluster| {
+                    let (packed, query, config) = (self.packed, self.query, self.config);
+                    window::prove_copied(
+                        cluster, packed, contig, range, query, config, reuse, buffers,
+                    )
+                });
+                let known = (true, proof);
+                return self.plan_single_bases(contig, range, length, known, Some(buffers));
             }
             return ContigPlan {
                 key: None,
@@ -1804,26 +1827,13 @@ impl EntryRequest<'_> {
         if !bases {
             return ContigPlan::own(Some(length));
         }
-        let mut buffers = buffers;
-        let proven = match buffers.as_deref_mut() {
-            Some(buf) => {
-                window::prove_empty(self.packed, contig, range, self.query, self.config, buf)
-            }
-            None => self.workspace.lend(|ws| {
-                window::prove_empty(
-                    self.packed,
-                    contig,
-                    range,
-                    self.query,
-                    self.config,
-                    &mut ws.windows,
-                )
-            }),
-        };
+        let proven =
+            window::prove_empty(self.packed, contig, range, self.query, self.config, buffers);
         if let Some(anchors) = proven {
             return ContigPlan::proven_one(range.clone(), anchors, length);
         }
-        self.plan_single_bases(contig, range, length, false, buffers)
+        let known = (false, CopyProof::Unknown);
+        self.plan_single_bases(contig, range, length, known, Some(buffers))
     }
 
     /// Plans how one contig enters reuse: checks each window's reference copy at most once, hits
@@ -2125,7 +2135,6 @@ impl EntryRequest<'_> {
         let mut kept_proven = Vec::new();
         let mut any_nonempty = false;
         let mut run = |buffers: &mut window::WindowBuffers| {
-            let scratch = &mut buffers.bases;
             let mut failed = false;
             for (at, (span, slot)) in spans.iter().zip(proven.iter_mut()).enumerate() {
                 if let Some(anchors) = *slot {
@@ -2133,11 +2142,25 @@ impl EntryRequest<'_> {
                     bases.push(Vec::new());
                     continue;
                 }
-                if self.packed.read(contig, span.clone(), scratch).is_err() {
-                    failed = true;
-                    break;
-                }
-                if let Some(anchors) = window::prove_bases(scratch, self.query, self.config) {
+                let (packed, query, config) = (self.packed, self.query, self.config);
+                let copies = window::find_copies(packed, contig as u32, span, buffers);
+                let proof = copies.map_or(CopyProof::Unknown, |(cluster, _)| {
+                    let contig = contig as u32;
+                    window::prove_copied(
+                        cluster, packed, contig, span, query, config, reuse, buffers,
+                    )
+                });
+                let scratch = &mut buffers.bases;
+                let anchors = match proof {
+                    CopyProof::Empty(anchors) => Some(anchors),
+                    _ if packed.read(contig, span.clone(), scratch).is_err() => {
+                        failed = true;
+                        break;
+                    }
+                    CopyProof::Anchored => None,
+                    CopyProof::Unknown => window::prove_bases(scratch, query, config),
+                };
+                if let Some(anchors) = anchors {
                     *slot = Some(anchors);
                     if let Some(copy_span) = copied.get(at).copied().flatten() {
                         reuse.cache_empty(copy_span, anchors);

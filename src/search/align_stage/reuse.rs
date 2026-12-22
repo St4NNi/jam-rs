@@ -792,6 +792,38 @@ impl ExactReuse {
         }
     }
 
+    /// Gives the anchor index of reference tile `tile` to `visit`, built from what `load` gives
+    /// once enough windows asked for it; `None` before that and without room for it.
+    pub(super) fn with_tile<T>(
+        &self,
+        (cluster, tile): (u64, usize),
+        query: &PreparedQuery,
+        load: impl FnOnce() -> Option<(u64, u64, usize, TileBytes)>,
+        visit: impl FnOnce(&TileAnchors) -> T,
+    ) -> Option<T> {
+        let hash = hash_of(&(cluster, tile));
+        let shard = &self.tiles_shards()[shard_of(hash)];
+        let held = |e: &TileEntry| e.cluster == cluster && e.tile == tile;
+        if let Some(entry) = read_lock(shard).find(hash, held) {
+            return Some(visit(&entry.anchors));
+        }
+        // One of the threads that miss the tile builds it while the others read their windows. The
+        // count goes on, so a tile that shares it or was let go has its turn later.
+        let slot = &self.touch_sketch()[(hash as usize) & (TILE_SKETCH - 1)];
+        if slot.fetch_add(1, Ordering::Relaxed) % 16 != TILE_HOT_THRESHOLD {
+            return None;
+        }
+        if self.tile_held.load(Ordering::Relaxed) >= self.tile_budget {
+            return None;
+        }
+        let (_, _, bases, packed) = load()?;
+        let anchors = TileAnchors::build(&query.table, query.low.as_ref(), &packed, bases)?;
+        self.cache_tile(cluster, tile, anchors);
+        read_lock(shard)
+            .find(hash, held)
+            .map(|entry| visit(&entry.anchors))
+    }
+
     /// Increments the hot-tile miss sketch for `(cluster, tile)` and builds `TileAnchors` once
     /// misses reach `TILE_HOT_THRESHOLD`, returning `Missed`, `Empty`, or `NonEmpty`.
     #[allow(clippy::too_many_arguments)]

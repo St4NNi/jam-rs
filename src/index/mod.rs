@@ -43,7 +43,7 @@ pub use buckets::{LocatorBucket, SketchBucket};
 pub use build::{BuildOptions, EntryInput, build_shard, index_file_path};
 pub use contig_table::ContigTable;
 pub use copy::{CopySummary, copy_index};
-pub(crate) use delta::{ExactKey, TileBytes};
+pub(crate) use delta::{ClusterSequence, CopyRuns, ExactKey, TileBytes};
 pub use index_file::{IndexFile, ShardRecord};
 pub use manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FileRecord, Manifest, Parameters, SequenceRecord,

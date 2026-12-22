@@ -3,12 +3,15 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
-use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, TileAnchors, Walk, ascii_empty,
-    chains_with_anchors, dense_walks, forward_extent, packed_empty,
+use super::{
+    AlignStageConfig, AlignStageError, AlignWork, ExactReuse, PreparedQuery, SearchControl,
 };
-use crate::index::PackedSequence;
+use crate::align::{
+    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, TileAnchors, TileRun, Walk,
+    ascii_empty, chains_with_anchors, dense_walks, empty_fits, forward_extent, gap_anchors,
+    packed_empty, seam_anchors,
+};
+use crate::index::{ClusterSequence, CopyRuns, ExactKey, PackedSequence};
 use std::mem::size_of;
 use std::ops::Range;
 #[cfg(test)]
@@ -69,6 +72,7 @@ const MAX_SCRATCH_BASES: usize = 64 << 10;
 pub(super) struct WindowBuffers {
     anchors: Vec<Anchor>,
     pub(super) bases: Vec<u8>,
+    copied: CopyRuns,
     lent: LendGate,
 }
 
@@ -425,6 +429,116 @@ pub(super) fn prove_bases(
         config.max_dense_bytes,
         config.max_examined,
     )
+}
+
+/// What the reference copies of a window tell of its anchors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CopyProof {
+    /// No chain and no walk starts in the window, which has this many anchors.
+    Empty(usize),
+    /// The window has too many anchors to be proven empty.
+    Anchored,
+    /// The window must be read.
+    Unknown,
+}
+
+/// Finds what window `range` of a contig copies, for `prove_copied`. Gives the cluster, and the
+/// key of the window when it copies the reference without a change.
+pub(super) fn find_copies<'a>(
+    packed: &'a PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    buffers: &mut WindowBuffers,
+) -> Option<(&'a ClusterSequence, Option<ExactKey>)> {
+    let cluster = packed.copy_runs(contig as usize, range, &mut buffers.copied)?;
+    let key = buffers.copied.exact_key(cluster, range.end - range.start);
+    Some((cluster, key))
+}
+
+/// Counts the anchors of window `range` of a contig from those of the tiles of `cluster` that it
+/// copies, as `find_copies` found last, looking up only k-mers that hold a change or join copies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_copied(
+    cluster: &ClusterSequence,
+    packed: &PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    reuse: &ExactReuse,
+    buffers: &mut WindowBuffers,
+) -> CopyProof {
+    let (contig, table, low) = (contig as usize, &query.table, query.low.as_ref());
+    let (k, stride) = (
+        u64::from(config.anchors.a),
+        u64::from(config.anchors.stride),
+    );
+    let length = range.end - range.start;
+    let fits = |count: usize| empty_fits(table, config.max_examined, count);
+    if proofs_disabled()
+        || length < k
+        || table.circular()
+        || table.is_periodic()
+        || !TileAnchors::takes_runs(table, low)
+        || u32::try_from(length).is_err()
+        || low.is_some() && length > config.max_dense_bytes as u64
+        || !fits(0)
+    {
+        return CopyProof::Unknown;
+    }
+    let WindowBuffers { bases, copied, .. } = buffers;
+    let runs = (copied.runs.iter()).filter(|run| u64::from(run.bases.end - run.bases.start) >= k);
+    // The k-mers from `next` on up to the next run hold bases of two runs or of none; `tail` is
+    // the last bases of the run before.
+    let (mut count, mut next, mut tail) = (0usize, 0u64, None);
+    let step = |from: u64| (from.next_multiple_of(stride) - from) as usize;
+    let mut read_gap = |from: u64, to: u64| {
+        if from >= to {
+            return Some(0);
+        }
+        let gap = range.start + from..range.start + (to + k - 1).min(length);
+        packed.read(contig, gap, bases).ok()?;
+        gap_anchors(table, low, bases, step(from))
+    };
+    for run in runs {
+        let phase = match run.reverse {
+            true => u64::from(run.bases.end) + run.start - k,
+            // Adding the start `stride - 1` times subtracts it modulo the stride.
+            false => u64::from(run.bases.start) + run.start * (stride - 1),
+        };
+        let tile_run = TileRun {
+            bases: run.bases.clone(),
+            sites: &copied.sites[run.sites.clone()],
+            phase: (phase & (stride - 1)) as u32,
+            reverse: run.reverse,
+        };
+        let load = || packed.rep_tile_of(contig, run.tile);
+        let found = reuse.with_tile((cluster.id(), run.tile), query, load, |anchors| {
+            cluster.with_rep(run.tile, |tile| {
+                let found = anchors.run_anchors(table, low, tile, &tile_run)?;
+                Some((found, tile_run.edges(tile, k as usize - 1)))
+            })
+        });
+        let Some(Some(Some((found, (head, end))))) = found else {
+            return CopyProof::Unknown;
+        };
+        let seam = (tail.filter(|_| run.start == next + k - 1))
+            .and_then(|tail| seam_anchors(table, low, (tail, head), step(next)));
+        let Some(gap) = seam.or_else(|| read_gap(next, run.start)) else {
+            return CopyProof::Unknown;
+        };
+        tail = Some(end);
+        count = count.saturating_add(gap).saturating_add(found);
+        if !fits(count) {
+            return CopyProof::Anchored;
+        }
+        next = run.start + u64::from(run.bases.end - run.bases.start) - k + 1;
+    }
+    match read_gap(next, length - k + 1) {
+        Some(gap) if fits(count.saturating_add(gap)) => CopyProof::Empty(count + gap),
+        Some(_) => CopyProof::Anchored,
+        None => CopyProof::Unknown,
+    }
 }
 
 /// The anchors of window `range` of a contig when its clean packed bases prove it empty, as

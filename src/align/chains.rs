@@ -7,6 +7,7 @@ use super::anchors::{
     occurrence_counts, packed_count, packed_low_free,
 };
 use super::{AlignmentError, Budgeted, Strand};
+use crate::seeds::reverse_code;
 use std::ops::Range;
 
 /// Colinear anchors of one strand, in increasing oriented contig position.
@@ -172,7 +173,7 @@ pub(crate) fn chains_with_anchors(
 
 /// Whether `count` anchors cannot form a chain, stay within `CHAINING_BYTES`, and examine fewer
 /// predecessors than both `max_examined` and `STOP_CHECK`.
-fn empty_fits(table: &QueryTable, max_examined: u64, count: usize) -> bool {
+pub(crate) fn empty_fits(table: &QueryTable, max_examined: u64, count: usize) -> bool {
     let fewest = table.fewest_anchors() as usize;
     let pairs = (count as u64).saturating_mul(count.saturating_sub(1) as u64) / 2;
     count < fewest
@@ -554,6 +555,73 @@ impl TileAnchors {
             }
         }
         Some(count)
+    }
+
+    /// The anchors of the k-mers that start at every `stride`-th base of `run`, those without a
+    /// change from this index and the others from the bases of the tile, `packed`. `None` when a
+    /// k-mer may start a dense walk of `low`.
+    pub(crate) fn run_anchors(
+        &self,
+        table: &QueryTable,
+        low: Option<&QueryTable>,
+        packed: &[u8],
+        run: &TileRun<'_>,
+    ) -> Option<usize> {
+        let (k, stride) = (u32::from(self.k), u32::from(self.stride));
+        let last = (run.bases.end.checked_sub(k)).filter(|&last| last >= run.bases.start)?;
+        // Whether a k-mer holds none of the sites, of which `passed` lie before it. It is asked of
+        // ascending positions.
+        let intact = |passed: &mut usize, at: u32| {
+            *passed += run.sites[*passed..].partition_point(|site| site >> 2 < at);
+            (run.sites.get(*passed)).is_none_or(|site| site >> 2 >= at + k)
+        };
+        let (mut low_passed, mut passed) = (0, 0);
+        let first = self.low_hits.partition_point(|&at| at < run.bases.start);
+        let mut low_hits = self.low_hits[first..].iter().take_while(|&&at| at <= last);
+        if low_hits.any(|&at| intact(&mut low_passed, at)) {
+            return None;
+        }
+        let first = self.hits.partition_point(|&(at, _)| at < run.bases.start);
+        let mut count = (self.hits[first..].iter())
+            .take_while(|(at, _)| *at <= last)
+            .filter(|&&(at, _)| {
+                at & (stride - 1) == run.phase & (stride - 1) && intact(&mut passed, at)
+            })
+            .map(|&(_, more)| more as usize)
+            .sum::<usize>();
+        let (mask, mut from) = ((1u64 << (2 * k)) - 1, run.bases.start);
+        for (index, site) in run.sites.iter().enumerate() {
+            let position = site >> 2;
+            from = from.max((position + 1).saturating_sub(k));
+            for at in from..=position.min(last) {
+                let looked_up = at & (stride - 1) == run.phase & (stride - 1);
+                if !looked_up && low.is_none() {
+                    continue;
+                }
+                let mut word = packed_word(packed, at as usize);
+                let held = run.sites[index..].iter();
+                for site in held.take_while(|site| *site >> 2 < at + k) {
+                    word ^= u64::from(site & 3) << (2 * ((site >> 2) - at));
+                }
+                // The first base lies lowest, so the inverse is the k-mer of the other strand.
+                let kmer = !word & mask;
+                if low.is_some_and(|low| low.has_kmer(kmer)) {
+                    return None;
+                }
+                if looked_up {
+                    count = count.saturating_add(table.multiplicity(kmer));
+                }
+            }
+            from = from.max(position + 1);
+        }
+        Some(count)
+    }
+
+    /// Whether `run_anchors` can look at the k-mers of `table` and `low`: both have one length,
+    /// which `packed_word` holds.
+    pub(crate) fn takes_runs(table: &QueryTable, low: Option<&QueryTable>) -> bool {
+        let k = table.anchors().a;
+        usize::from(k) <= WORD_BASES && low.is_none_or(|low| low.anchors().a == k)
     }
 
     /// Strand-general packed empty-window proof delegating to `packed_empty_oriented`.
