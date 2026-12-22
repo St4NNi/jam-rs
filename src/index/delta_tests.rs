@@ -455,18 +455,20 @@ fn sparse_dense_reads() {
     }
 }
 
+fn script_of(edits: &[Edit<'_>]) -> Script {
+    let mut script = Script::default();
+    edits.iter().for_each(|&edit| script.push(edit));
+    script
+}
+
 #[test]
 fn edits_rebuild_exactly() {
     let oriented = [0u8, 1, 2, 3, 0, 1, 2, 3];
-    let script = [
+    let mut script = script_of(&[
         Edit::Snp { skip: 1, xor: 2 },
         Edit::Del { skip: 1, length: 2 },
-        Edit::Ins {
-            skip: 1,
-            length: 5,
-            packed: pack_codes(&[2, 2, 1, 0, 3]),
-        },
-    ];
+    ]);
+    script.insert(1, &[2, 2, 1, 0, 3]);
     let mut out = Vec::new();
     rebuild(&oriented, &script, &mut out).unwrap();
     assert_eq!(out, [0, 3, 2, 1, 2, 2, 1, 0, 3, 2, 3]);
@@ -478,13 +480,11 @@ fn edits_rebuild_exactly() {
         other[at] ^= 1;
         assert!(!makes(&oriented, &script, &other), "base {at}");
     }
-    // Transversions (xor 1 and 3) and invalid xor 0/4.
-    let tv = [Edit::Snp { skip: 0, xor: 1 }, Edit::Snp { skip: 0, xor: 3 }];
+    // Transversions (xor 1 and 3).
+    let tv = script_of(&[Edit::Snp { skip: 0, xor: 1 }, Edit::Snp { skip: 0, xor: 3 }]);
     rebuild(&[0, 1, 2], &tv, &mut out).unwrap();
     assert_eq!(out, [1, 2, 2]);
-    assert!(rebuild(&oriented, &[Edit::Snp { skip: 0, xor: 0 }], &mut out).is_err());
-    assert!(rebuild(&oriented, &[Edit::Snp { skip: 0, xor: 4 }], &mut out).is_err());
-    let past = [Edit::Del { skip: 7, length: 2 }];
+    let past = script_of(&[Edit::Del { skip: 7, length: 2 }]);
     assert!(rebuild(&oriented, &past, &mut out).is_err());
     assert!(!makes(&oriented, &past, &oriented[..7]));
     assert_eq!(
@@ -2884,11 +2884,15 @@ fn prune_lone_split() {
                 rep_length: 12,
                 reverse,
             },
-            script: vec![
+            script: script_of(&[
                 Edit::Snp { skip: 1, xor: 2 },
                 Edit::Del { skip: 2, length: 4 },
-                Edit::insert(1, &[3, 1]),
-            ],
+                Edit::Ins {
+                    skip: 1,
+                    length: 2,
+                    packed: &pack_codes(&[3, 1]),
+                },
+            ]),
             literal: false,
             novel_owner: false,
         };
@@ -2918,7 +2922,7 @@ fn prune_lone_split() {
                 rep_length: 12,
                 reverse,
             },
-            script: vec![Edit::Del { skip: 0, length: 6 }],
+            script: script_of(&[Edit::Del { skip: 0, length: 6 }]),
             literal: false,
             novel_owner: false,
         };
@@ -3197,7 +3201,7 @@ fn cert_bits_adversarial() {
               rep_start: u32,
               rep_length: u32,
               reverse: bool,
-              script: Vec<Edit>| Drafted {
+              script: Script| Drafted {
         record: Piece {
             member: 1,
             contig,
@@ -3215,7 +3219,7 @@ fn cert_bits_adversarial() {
     let table_split = ContigTable::new([4_096, 4_096], Vec::new());
     // Single exact forward piece across 3 rows: row 0 has CERT_CONT=0, rows 1..2 have both bits.
     let (_, _, certs) = member_tiles(
-        &[mk(0, 0, 12_288, 0, 12_288, false, Vec::new())],
+        &[mk(0, 0, 12_288, 0, 12_288, false, Script::default())],
         &table_12k,
         16_384,
     );
@@ -3226,8 +3230,8 @@ fn cert_bits_adversarial() {
     // Seamless forward tile seam at row boundary 4096 (tile 0 -> tile 1).
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
-            mk(0, 4_096, 4_096, 4_096, 4_096, false, Vec::new()),
+            mk(0, 0, 4_096, 0, 4_096, false, Script::default()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, false, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         4_096,
@@ -3236,8 +3240,8 @@ fn cert_bits_adversarial() {
     // Seamless reverse tile seam at row boundary 4096 (tile 1 -> tile 0).
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 4_096, 4_096, true, Vec::new()),
-            mk(0, 4_096, 4_096, 0, 4_096, true, Vec::new()),
+            mk(0, 0, 4_096, 4_096, 4_096, true, Script::default()),
+            mk(0, 4_096, 4_096, 0, 4_096, true, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         4_096,
@@ -3246,8 +3250,8 @@ fn cert_bits_adversarial() {
     // 1-bp deletion junction at row boundary 4096 clears CERT_CONT on row 1.
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
-            mk(0, 4_096, 4_096, 4_097, 4_096, false, Vec::new()),
+            mk(0, 0, 4_096, 0, 4_096, false, Script::default()),
+            mk(0, 4_096, 4_096, 4_097, 4_096, false, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         16_384,
@@ -3256,8 +3260,8 @@ fn cert_bits_adversarial() {
     // 1-bp deletion junction inside row 0 clears CERT_EXACT on row 0.
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 2_000, 0, 2_000, false, Vec::new()),
-            mk(0, 2_000, 2_096, 2_001, 2_096, false, Vec::new()),
+            mk(0, 0, 2_000, 0, 2_000, false, Script::default()),
+            mk(0, 2_000, 2_096, 2_001, 2_096, false, Script::default()),
         ],
         &ContigTable::new([4_096], Vec::new()),
         16_384,
@@ -3266,8 +3270,8 @@ fn cert_bits_adversarial() {
     // Reverse strand flip at row boundary 4096 clears CERT_CONT; flip inside row clears CERT_EXACT.
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
-            mk(0, 4_096, 4_096, 4_096, 4_096, true, Vec::new()),
+            mk(0, 0, 4_096, 0, 4_096, false, Script::default()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, true, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         4_096,
@@ -3275,8 +3279,8 @@ fn cert_bits_adversarial() {
     assert_eq!(certs, [CERT_EXACT, CERT_EXACT]);
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 2_000, 0, 2_000, false, Vec::new()),
-            mk(0, 2_000, 2_096, 2_000, 2_096, true, Vec::new()),
+            mk(0, 0, 2_000, 0, 2_000, false, Script::default()),
+            mk(0, 2_000, 2_096, 2_000, 2_096, true, Script::default()),
         ],
         &ContigTable::new([4_096], Vec::new()),
         16_384,
@@ -3285,8 +3289,8 @@ fn cert_bits_adversarial() {
     // Non-adjacent reference jump across tiles at boundary clears CERT_CONT.
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
-            mk(0, 4_096, 4_096, 8_192, 4_096, false, Vec::new()),
+            mk(0, 0, 4_096, 0, 4_096, false, Script::default()),
+            mk(0, 4_096, 4_096, 8_192, 4_096, false, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         4_096,
@@ -3301,18 +3305,18 @@ fn cert_bits_adversarial() {
             0,
             12_288,
             false,
-            vec![Edit::Snp {
+            script_of(&[Edit::Snp {
                 skip: 5_000,
                 xor: 2,
-            }],
+            }]),
         )],
         &table_12k,
         16_384,
     );
     assert_eq!(certs, [CERT_EXACT, CERT_CONT, CERT_EXACT | CERT_CONT]);
     // A deletion at base 4096 clears CERT_CONT of row 1 alone, an insertion in it both bits.
-    let whole = |edit: Edit, rep_length: u32| {
-        let piece = mk(0, 0, 12_288, 0, rep_length, false, vec![edit]);
+    let whole = |edit: Edit<'_>, rep_length: u32| {
+        let piece = mk(0, 0, 12_288, 0, rep_length, false, script_of(&[edit]));
         member_tiles(&[piece], &table_12k, 16_384).2
     };
     let del = Edit::Del {
@@ -3324,14 +3328,21 @@ fn cert_bits_adversarial() {
         [CERT_EXACT, CERT_EXACT, CERT_EXACT | CERT_CONT]
     );
     assert_eq!(
-        whole(Edit::insert(4_100, &[1, 2]), 12_286),
+        whole(
+            Edit::Ins {
+                skip: 4_100,
+                length: 2,
+                packed: &pack_codes(&[1, 2]),
+            },
+            12_286
+        ),
         [CERT_EXACT, CERT_CONT, CERT_EXACT | CERT_CONT]
     );
     // 1-bp literal gap right before boundary 4096 clears row 0 CERT_EXACT and row 1 CERT_CONT.
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_095, 0, 4_095, false, Vec::new()),
-            mk(0, 4_096, 4_096, 4_096, 4_096, false, Vec::new()),
+            mk(0, 0, 4_095, 0, 4_095, false, Script::default()),
+            mk(0, 4_096, 4_096, 4_096, 4_096, false, Script::default()),
         ],
         &ContigTable::new([8_192], Vec::new()),
         16_384,
@@ -3340,8 +3351,8 @@ fn cert_bits_adversarial() {
     // Contig boundary landing exactly at 4096 sets CERT_CONT=1 on row 1 (no straddling contig).
     let (_, _, certs) = member_tiles(
         &[
-            mk(0, 0, 4_096, 0, 4_096, false, Vec::new()),
-            mk(1, 0, 4_096, 8_192, 4_096, false, Vec::new()),
+            mk(0, 0, 4_096, 0, 4_096, false, Script::default()),
+            mk(1, 0, 4_096, 8_192, 4_096, false, Script::default()),
         ],
         &table_split,
         4_096,

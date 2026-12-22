@@ -5,7 +5,9 @@
 
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
-use super::edit_slice::{Edit, SliceIndex, SlicePiece, Values, add_zigzag, encode_slice, zigzag};
+use super::edit_slice::{
+    Edit, Script, SliceIndex, SlicePiece, Values, add_zigzag, encode_slice, zigzag,
+};
 use super::packed::{
     BLOCK_RAW, CleanPackedView, DELTA_SAVING, ENTRY_LEVEL, MarkovModel, ModelBank, SLOT_LEVEL,
     decode_block, decode_tile_models, encode_block, encode_tile_bank, packed_blocks,
@@ -5549,7 +5551,7 @@ struct Piece {
 /// coordinates, its script, and whether it moved to literals or originated a novel stretch.
 struct Drafted {
     record: Piece,
-    script: Vec<Edit>,
+    script: Script,
     literal: bool,
     novel_owner: bool,
 }
@@ -5565,10 +5567,10 @@ impl Drafted {
 
     /// Bytes the script adds to its slice, roughly, to choose which pieces turn literal.
     fn weight(&self) -> usize {
-        8 + (self.script.iter())
+        8 + (self.script.edits())
             .map(|edit| match edit {
                 Edit::Snp { skip, xor } => {
-                    let one_byte = (*xor == 2 && *skip < 64) || (*xor != 2 && *skip < 16);
+                    let one_byte = (xor == 2 && skip < 64) || (xor != 2 && skip < 16);
                     if one_byte { 1 } else { 2 }
                 }
                 Edit::Del { .. } => 2,
@@ -5852,6 +5854,9 @@ impl Draft {
         for gap in gaps {
             let (own, rest) = codes.split_at(gap.length as usize);
             codes = rest;
+            let mut script = Script::default();
+            script.insert(0, own);
+            script.shrink();
             self.pieces.push(Drafted {
                 record: Piece {
                     member: self.member,
@@ -5862,7 +5867,7 @@ impl Draft {
                     rep_length: 0,
                     reverse: false,
                 },
-                script: vec![Edit::insert(0, own)],
+                script,
                 literal: false,
                 novel_owner: false,
             });
@@ -6008,7 +6013,7 @@ fn exact_pieces(
             reverse: false,
         };
         let literal = length < min_piece;
-        let script = Vec::new();
+        let script = Script::default();
         pieces.push(Drafted {
             record,
             script,
@@ -6161,13 +6166,10 @@ fn split_parts(piece: &Drafted, new_start: u64, tile: u64) -> Vec<Drafted> {
     let right_rep = new_start + rep_len - cut;
     let split_at = if reverse { right_rep } else { left_rep };
     let (mut ori, mut mem1, mut last2) = (0u64, 0u64, split_at);
-    let (mut script1, mut script2) = (Vec::new(), Vec::new());
-    for edit in piece.script.iter().cloned() {
-        let skip = match &edit {
-            Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => {
-                u64::from(*skip)
-            }
-        };
+    let (mut script1, mut script2) = (Script::default(), Script::default());
+    for edit in piece.script.edits() {
+        let (Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. }) = edit;
+        let skip = u64::from(skip);
         if ori + skip < split_at {
             mem1 += skip;
             ori += skip;
@@ -7797,7 +7799,7 @@ fn cut_segment(
         };
         let end = cut.min(rep.end);
         let (piece_start, mut last) = (cursor, start);
-        let mut script = Vec::new();
+        let mut script = Script::default();
         while let Some(change) = changes.get(next).cloned() {
             let inside = change.at < end
                 || (change.at == end
@@ -7830,13 +7832,14 @@ fn cut_segment(
                     }
                 }
                 ChangeKind::Ins(bases) => {
-                    script.push(Edit::insert(skip, bases));
+                    script.insert(skip, bases);
                     (last, cursor) = (change.at, cursor + bases.len() as u64);
                 }
             }
             next += 1;
         }
         cursor += end - last;
+        script.shrink();
         let member_bases = cursor - piece_start;
         let rep_start = offset + if reverse { length - end } else { start };
         let mut drafted = Drafted {
@@ -8108,19 +8111,19 @@ struct Breaks {
 impl Breaks {
     fn add(&mut self, piece: &Drafted, start: u64) {
         let mut at = start;
-        for edit in &piece.script {
+        for edit in piece.script.edits() {
             match edit {
                 Edit::Snp { skip, .. } => {
-                    at += u64::from(*skip) + 1;
+                    at += u64::from(skip) + 1;
                     self.changed.push(at - 1..at);
                 }
                 Edit::Del { skip, .. } => {
-                    at += u64::from(*skip);
+                    at += u64::from(skip);
                     self.skips.push(at);
                 }
                 Edit::Ins { skip, length, .. } => {
-                    at += u64::from(*skip) + u64::from(*length);
-                    self.changed.push(at - u64::from(*length)..at);
+                    at += u64::from(skip) + u64::from(length);
+                    self.changed.push(at - u64::from(length)..at);
                 }
             }
         }
@@ -8262,11 +8265,11 @@ fn literal_spans(mut mapped: Vec<Range<u64>>, bases: u64) -> Vec<(u64, u64)> {
 }
 
 /// Whether `script` makes codes `made` of oriented reference codes `oriented`, as `rebuild` would.
-fn makes(oriented: &[u8], script: &[Edit], made: &[u8]) -> bool {
+fn makes(oriented: &[u8], script: &Script, made: &[u8]) -> bool {
     let (mut from, mut to) = (oriented, made);
-    for edit in script {
+    for edit in script.edits() {
         let (Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. }) = edit;
-        let skip = *skip as usize;
+        let skip = skip as usize;
         let parts = from.split_at_checked(skip).zip(to.split_at_checked(skip));
         let Some(((_, rest), (_, left))) = parts.filter(|((a, _), (b, _))| a == b) else {
             return false;
@@ -8274,10 +8277,10 @@ fn makes(oriented: &[u8], script: &[Edit], made: &[u8]) -> bool {
         (from, to) = (rest, left);
         let next = match edit {
             Edit::Snp { xor, .. } => (from.split_first().zip(to.split_first()))
-                .filter(|((a, _), (b, _))| (1..=3).contains(xor) && **a ^ xor == **b)
+                .filter(|((a, _), (b, _))| **a ^ xor == **b)
                 .map(|((_, rest), (_, left))| (rest, left)),
-            Edit::Del { length, .. } => from.get(*length as usize..).map(|rest| (rest, to)),
-            Edit::Ins { length, packed, .. } => (to.split_at_checked(*length as usize))
+            Edit::Del { length, .. } => from.get(length as usize..).map(|rest| (rest, to)),
+            Edit::Ins { length, packed, .. } => (to.split_at_checked(length as usize))
                 .filter(|(own, _)| *own == unpack_codes(packed, own.len()))
                 .map(|(_, left)| (from, left)),
         };
@@ -8290,7 +8293,7 @@ fn makes(oriented: &[u8], script: &[Edit], made: &[u8]) -> bool {
 }
 
 /// Rebuilds member codes from oriented reference codes and a piece script.
-fn rebuild(oriented: &[u8], script: &[Edit], out: &mut Vec<u8>) -> Result<(), IndexError> {
+fn rebuild(oriented: &[u8], script: &Script, out: &mut Vec<u8>) -> Result<(), IndexError> {
     out.clear();
     let mut at = 0usize;
     let take = |at: usize, skip: u32| {
@@ -8299,33 +8302,30 @@ fn rebuild(oriented: &[u8], script: &[Edit], out: &mut Vec<u8>) -> Result<(), In
             .filter(|&end| end <= oriented.len());
         end.ok_or_else(layout_wrong)
     };
-    for edit in script {
+    for edit in script.edits() {
         match edit {
             Edit::Snp { skip, xor } => {
-                let end = take(at, *skip)?;
+                let end = take(at, skip)?;
                 out.extend_from_slice(&oriented[at..end]);
-                if end >= oriented.len() || !(1..=3).contains(xor) {
+                if end >= oriented.len() {
                     return Err(layout_wrong());
                 }
-                out.push(oriented[end] ^ *xor);
+                out.push(oriented[end] ^ xor);
                 at = end + 1;
             }
             Edit::Del { skip, length } => {
-                let end = take(at, *skip)?;
+                let end = take(at, skip)?;
                 out.extend_from_slice(&oriented[at..end]);
-                at = take(end, *length)?;
+                at = take(end, length)?;
             }
             Edit::Ins {
                 skip,
                 length,
                 packed,
             } => {
-                let end = take(at, *skip)?;
+                let end = take(at, skip)?;
                 out.extend_from_slice(&oriented[at..end]);
-                if packed.len() != (*length as usize).div_ceil(4) {
-                    return Err(layout_wrong());
-                }
-                out.extend_from_slice(&unpack_codes(packed, *length as usize));
+                out.extend_from_slice(&unpack_codes(packed, length as usize));
                 at = end;
             }
         }

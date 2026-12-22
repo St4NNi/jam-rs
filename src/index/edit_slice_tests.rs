@@ -16,7 +16,7 @@ struct Case {
     rep_start: u32,
     rep_length: u32,
     reverse: bool,
-    script: Vec<Edit>,
+    script: Script,
     codes: Vec<u8>,
     /// The tile base that each member base copies without a change.
     copies: Vec<Option<u32>>,
@@ -40,16 +40,16 @@ fn replay(tile: &[u8], case: &mut Case) {
             *at += 1;
         }
     };
-    for edit in &case.script {
+    for edit in case.script.edits() {
         match edit {
             Edit::Snp { skip, xor } => {
-                copy(&mut at, *skip, &mut codes, &mut copies);
+                copy(&mut at, skip, &mut codes, &mut copies);
                 codes.push(code(at) ^ xor);
                 copies.push(None);
                 at += 1;
             }
             Edit::Del { skip, length } => {
-                copy(&mut at, *skip, &mut codes, &mut copies);
+                copy(&mut at, skip, &mut codes, &mut copies);
                 at += length;
             }
             Edit::Ins {
@@ -57,8 +57,8 @@ fn replay(tile: &[u8], case: &mut Case) {
                 length,
                 packed,
             } => {
-                copy(&mut at, *skip, &mut codes, &mut copies);
-                for base in 0..*length as usize {
+                copy(&mut at, skip, &mut codes, &mut copies);
+                for base in 0..length as usize {
                     codes.push(packed[base / 4] >> (2 * (base % 4)) & 3);
                     copies.push(None);
                 }
@@ -71,8 +71,8 @@ fn replay(tile: &[u8], case: &mut Case) {
 }
 
 /// A script of `edits` edits over `rep_length` bases, some of them side by side.
-fn script(random: &mut StdRng, rep_length: u32, edits: usize) -> Vec<Edit> {
-    let (mut script, mut left) = (Vec::new(), rep_length);
+fn script(random: &mut StdRng, rep_length: u32, edits: usize) -> Script {
+    let (mut script, mut left) = (Script::default(), rep_length);
     for _ in 0..edits {
         let skip = match random.random_range(0..4) {
             0 => 0,
@@ -88,7 +88,7 @@ fn script(random: &mut StdRng, rep_length: u32, edits: usize) -> Vec<Edit> {
             1 => {
                 let length = random.random_range(1..60usize);
                 let codes: Vec<u8> = (0..length).map(|_| random.random_range(0..4)).collect();
-                script.push(Edit::insert(skip, &codes));
+                script.insert(skip, &codes);
             }
             _ if left > 0 => {
                 let xor = random.random_range(1..4);
@@ -107,7 +107,7 @@ fn cases(tile: &[u8], seed: u64) -> Vec<Case> {
     let mut random = rng(seed);
     let mut cases = Vec::new();
     // Lineages share scripts, so sites have several takers.
-    let shared: Vec<Vec<Edit>> = (0..4).map(|_| script(&mut random, TILE, 30)).collect();
+    let shared: Vec<Script> = (0..4).map(|_| script(&mut random, TILE, 30)).collect();
     for member in (1..49).filter(|member| member % 7 != 0) {
         let mut start = random.random_range(0..5_000_000u64);
         for _ in 0..random.random_range(1..4) {
@@ -118,7 +118,7 @@ fn cases(tile: &[u8], seed: u64) -> Vec<Case> {
                 rep_start: 0,
                 rep_length: TILE,
                 reverse,
-                script: Vec::new(),
+                script: Script::default(),
                 codes: Vec::new(),
                 copies: Vec::new(),
             };
@@ -128,7 +128,7 @@ fn cases(tile: &[u8], seed: u64) -> Vec<Case> {
                     case.rep_length = 0;
                     let length = random.random_range(1..256usize);
                     let codes: Vec<u8> = (0..length).map(|_| random.random_range(0..4)).collect();
-                    case.script.push(Edit::insert(0, &codes));
+                    case.script.insert(0, &codes);
                 }
                 2 => case.script = shared[random.random_range(0..4)].clone(),
                 kind => {
@@ -238,17 +238,44 @@ fn windows_match_scripts() {
     }
 }
 
+/// A script gives back its edits in order, with insertions of every length up to five words.
+#[test]
+fn packed_words_exact() {
+    let mut random = rng(0x51d0);
+    let codes: Vec<u8> = (0..80).map(|_| random.random_range(0..4)).collect();
+    let packed: Vec<Vec<u8>> = (1..=80)
+        .map(|length| pack_codes(&codes[..length]))
+        .collect();
+    let mut expected = Vec::new();
+    for (skip, packed) in packed.iter().enumerate() {
+        let (skip, length) = (skip as u32 * 13_001, skip as u32 + 1);
+        let xor = random.random_range(1..4);
+        expected.extend([
+            Edit::Snp { skip, xor },
+            Edit::Ins {
+                skip,
+                length,
+                packed,
+            },
+            Edit::Del { skip, length },
+        ]);
+    }
+    let mut script = Script::default();
+    expected.iter().for_each(|&edit| script.push(edit));
+    script.shrink();
+    assert!(script.edits().eq(expected));
+}
+
 /// A site that many members take is stored once, so clones of one strain cost far less than
 /// their scripts alone.
 #[test]
 fn shared_sites_once() {
     let mut random = rng(0x51cf);
-    let strain: Vec<Edit> = (0..60)
-        .map(|_| Edit::Snp {
-            skip: random.random_range(0..60),
-            xor: random.random_range(1..4),
-        })
-        .collect();
+    let mut strain = Script::default();
+    for _ in 0..60 {
+        let (skip, xor) = (random.random_range(0..60), random.random_range(1..4));
+        strain.push(Edit::Snp { skip, xor });
+    }
     let size = |count: u32| {
         let pieces: Vec<SlicePiece<'_>> = (1..=count)
             .map(|member| SlicePiece {

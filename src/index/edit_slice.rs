@@ -39,8 +39,8 @@ const MUTATED: [[u8; 32]; 3] = {
 
 /// One difference of a member piece from its oriented reference bases, `skip` bases after the
 /// previous one.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Edit {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Edit<'a> {
     /// A substitution: the member code is the oriented reference code xor `xor` (1 to 3).
     Snp { skip: u32, xor: u8 },
     /// `length` oriented reference bases that the member lacks.
@@ -49,18 +49,80 @@ pub(super) enum Edit {
     Ins {
         skip: u32,
         length: u32,
-        packed: Vec<u8>,
+        packed: &'a [u8],
     },
 }
 
-impl Edit {
-    /// The edit that inserts the bases with codes `codes` after `skip` reference bases.
-    pub(super) fn insert(skip: u32, codes: &[u8]) -> Self {
-        Self::Ins {
+/// The edits of a member piece as words, since a cluster holds millions while it is encoded:
+/// `skip << 2 | xor` for a substitution, else `skip << 2`, then `length << 1`, whose lowest bit
+/// marks an insertion with its packed bases in the words after it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Script(Vec<u32>);
+
+impl Script {
+    pub(super) fn push(&mut self, edit: Edit<'_>) {
+        match edit {
+            Edit::Snp { skip, xor } => {
+                debug_assert!((1..=3).contains(&xor));
+                self.0.push(skip << 2 | u32::from(xor));
+            }
+            Edit::Del { skip, length } => self.0.extend([skip << 2, length << 1]),
+            Edit::Ins {
+                skip,
+                length,
+                packed,
+            } => {
+                self.0.extend([skip << 2, length << 1 | 1]);
+                self.0.extend(packed.chunks(4).map(|part| {
+                    let mut word = [0; 4];
+                    word[..part.len()].copy_from_slice(part);
+                    u32::from_ne_bytes(word)
+                }));
+            }
+        }
+    }
+
+    /// Adds the insertion of the bases with codes `codes` after `skip` reference bases.
+    pub(super) fn insert(&mut self, skip: u32, codes: &[u8]) {
+        self.push(Edit::Ins {
             skip,
             length: codes.len() as u32,
-            packed: pack_codes(codes),
-        }
+            packed: &pack_codes(codes),
+        });
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Gives back the room for more edits.
+    pub(super) fn shrink(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    pub(super) fn edits(&self) -> impl Iterator<Item = Edit<'_>> {
+        let mut words = self.0.as_slice();
+        std::iter::from_fn(move || {
+            let (&head, rest) = words.split_first()?;
+            let (skip, xor) = (head >> 2, (head & 3) as u8);
+            if xor != 0 {
+                words = rest;
+                return Some(Edit::Snp { skip, xor });
+            }
+            let (&tail, rest) = rest.split_first()?;
+            let length = tail >> 1;
+            if tail & 1 == 0 {
+                words = rest;
+                return Some(Edit::Del { skip, length });
+            }
+            let (own, rest) = rest.split_at_checked(length.div_ceil(16) as usize)?;
+            words = rest;
+            Some(Edit::Ins {
+                skip,
+                length,
+                packed: &bytemuck::cast_slice(own)[..length.div_ceil(4) as usize],
+            })
+        })
     }
 }
 
@@ -75,7 +137,7 @@ pub(super) struct SlicePiece<'a> {
     pub rep_start: u32,
     pub rep_length: u32,
     pub reverse: bool,
-    pub script: &'a [Edit],
+    pub script: &'a Script,
 }
 
 /// An indel of a piece `at` oriented tile bases from its start: it skips `deleted` tile bases,
@@ -113,7 +175,7 @@ pub(super) fn encode_slice(pieces: &[SlicePiece<'_>], tile_bases: u64) -> Vec<u8
         end = piece.start + u64::from(piece.length);
         if piece.rep_length == 0 {
             put(&mut lengths, u64::from(piece.length));
-            for edit in piece.script {
+            for edit in piece.script.edits() {
                 if let Edit::Ins { packed, .. } = edit {
                     inserted.extend_from_slice(packed);
                 }
@@ -202,7 +264,7 @@ fn split_script(
     let mut oriented = 0u32;
     // An edit right after an indel, with no base between, belongs to the same change.
     let mut open = false;
-    for edit in piece.script {
+    for edit in piece.script.edits() {
         let (skip, deleted, added) = match edit {
             Edit::Snp { skip, xor } => {
                 oriented += skip;
@@ -210,17 +272,17 @@ fn split_script(
                     true => piece.rep_start + piece.rep_length - 1 - oriented,
                     false => piece.rep_start + oriented,
                 };
-                let site = position << 2 | u32::from(*xor);
+                let site = position << 2 | u32::from(xor);
                 taken.push(u64::from(site) << 32 | u64::from(index));
                 (oriented, open) = (oriented + 1, false);
                 continue;
             }
-            Edit::Del { skip, length } => (*skip, *length, None),
+            Edit::Del { skip, length } => (skip, length, None),
             Edit::Ins {
                 skip,
                 length,
                 packed,
-            } => (*skip, 0, Some((*length, packed))),
+            } => (skip, 0, Some((length, packed))),
         };
         if skip > 0 {
             (oriented, open) = (oriented + skip, false);
