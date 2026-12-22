@@ -124,7 +124,11 @@ impl SeedScheme {
         let span = anchor - RANK_BASES;
         let last = k - anchor;
         let endpoint = slice_class(&r[..=span]).min(slice_class(&r[last..=last + span]));
-        (1..last).all(|at| endpoint <= slice_class(&r[at..=at + span]))
+        // Only an open anchor beats an open endpoint, and its lower rank lies at its middle.
+        let (open, middle) = (endpoint >> 13 == 0, span.div_ceil(2));
+        (1..last).all(|at| {
+            (open && r[at + middle] >= endpoint) || endpoint <= slice_class(&r[at..=at + span])
+        })
     }
 
     pub(crate) fn endpoint_orders(self, key: u64) -> (u16, u16) {
