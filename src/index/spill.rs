@@ -177,11 +177,19 @@ fn sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<SpillRecord
         return;
     }
     sort_keys(records, scratch, |record| record.key);
-    let secondary = |record: &SpillRecord| (record.entry, record.location);
+    let place = |record: &SpillRecord| u64::from(record.entry) << 32 | u64::from(record.location);
+    let mut places = Vec::new();
     for run in records.chunk_by_mut(|left, right| left.key == right.key) {
         match run {
-            [left, right] if secondary(left) > secondary(right) => std::mem::swap(left, right),
-            [_, _, _, ..] => run.sort_unstable_by_key(secondary),
+            [left, right] if place(left) > place(right) => std::mem::swap(left, right),
+            [_, _, _, ..] => {
+                places.clear();
+                places.extend(run.iter().map(place));
+                places.sort_unstable();
+                for (record, place) in run.iter_mut().zip(&places) {
+                    (record.entry, record.location) = ((place >> 32) as u32, *place as u32);
+                }
+            }
             _ => {}
         }
     }
