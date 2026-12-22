@@ -2880,33 +2880,26 @@ fn late_prefetch_skips() {
 /// it never overlaps with another item.
 #[test]
 fn heavy_turn_alone() {
-    use std::sync::Barrier;
     let weights = [120u64, 120, 300];
-    let busy = Mutex::new((0u64, 0usize));
-    let both = Barrier::new(2);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
+    let ran = AtomicUsize::new(0);
     let work = |at: usize| {
-        let mut state = lock(&busy);
-        (state.0, state.1) = (state.0 + weights[at], state.1 + 1);
-        if at == 2 {
-            assert_eq!(*state, (300, 1));
-        } else {
-            assert!(state.1 == 1 || state.0 <= 256, "{state:?}");
-        }
-        drop(state);
-        if at < 2 {
-            both.wait();
-            if at == 1 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        let mut state = lock(&busy);
-        (state.0, state.1) = (state.0 - weights[at], state.1 - 1);
+        ran.fetch_add(1, Ordering::AcqRel);
         Ok(at)
     };
-    let done = pool.install(|| take_turns(&weights, 256, &work)).unwrap();
+    let turns = Turns {
+        weights: &weights,
+        most: 256,
+        work: &work,
+        state: Mutex::new((2, 120)),
+        results: weights.iter().map(|_| Mutex::new(None)).collect(),
+    };
+    rayon::scope_fifo(|scope| turns.start(scope));
+    assert_eq!(ran.load(Ordering::Acquire), 0);
+    assert_eq!(*lock(&turns.state), (2, 120));
+    *lock(&turns.state) = (2, 0);
+    rayon::scope_fifo(|scope| turns.start(scope));
+    assert_eq!(ran.load(Ordering::Acquire), 1);
+    assert_eq!(*lock(&turns.state), (3, 0));
+    let done = take_turns(&weights, 256, &|at| Ok(at)).unwrap();
     assert_eq!(done, vec![0, 1, 2]);
 }
