@@ -351,13 +351,10 @@ pub fn target_length(models: &[MissModel; 3], rule: &DecisionRule, budget: MaxMi
     let lengths = std::iter::successors(Some(first as f64), |&n| Some((n * 1.01).max(n + 1.0)))
         .take_while(|&n| n <= LONGEST_QUERY)
         .map(|n| n as u64);
-    let mut failing = None;
-    for length in lengths {
-        if !reaches(length) {
-            failing = Some(length);
-        }
-    }
-    let failing = failing?;
+    // From the longest down, as only the last failing sample counts and short ones cost most.
+    let mut lengths: Vec<u64> = lengths.collect();
+    lengths.reverse();
+    let failing = lengths.into_iter().find(|&length| !reaches(length))?;
     if failing as f64 * 1.01 > LONGEST_QUERY {
         return None;
     }
