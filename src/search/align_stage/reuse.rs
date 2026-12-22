@@ -341,7 +341,7 @@ pub(crate) struct ExactReuse {
     has_tiles: AtomicBool,
     /// Lazily allocated 8 KiB lock-free miss counter sketch gating full-tile scans to hot tiles.
     tile_touches: OnceLock<Box<[AtomicU8; TILE_SKETCH]>>,
-    /// Byte cap for `tiles`, accounted inside `held <= budget`.
+    /// Byte cap for `tiles`, which `held` may pass `budget` by.
     tile_budget: usize,
     /// Bytes currently held by `tiles`.
     tile_held: AtomicUsize,
@@ -369,6 +369,8 @@ struct Class {
     input: Arc<ContigInput>,
     done: Option<Arc<Reused>>,
     copies: Vec<u64>,
+    /// The cluster whose contigs alone may share the class, if any.
+    cluster: Option<u64>,
 }
 
 /// A copy key of a class, with the hash of the key, the input hash and the input of the class.
@@ -597,7 +599,7 @@ impl ExactReuse {
         self.reserve_within(bytes, self.budget)
     }
 
-    /// Atomically reserves `bytes` for a tile index within both `tile_budget` and `budget`.
+    /// Atomically reserves `bytes` for a tile index within `tile_budget`, beside `budget`.
     fn reserve_tile(&self, bytes: usize) -> bool {
         let ok = self
             .tile_held
@@ -609,7 +611,8 @@ impl ExactReuse {
         if !ok {
             return false;
         }
-        if !self.reserve(bytes) {
+        // Classes may fill the budget, but without its index a hot tile is scanned ever again.
+        if !self.reserve_within(bytes, self.budget + self.tile_budget) {
             self.tile_held.fetch_sub(bytes, Ordering::Relaxed);
             return false;
         }
@@ -706,7 +709,7 @@ impl ExactReuse {
     }
 
     /// Lets go of what only members of cluster `cluster` can use once a search has decided the last
-    /// of them, and of all contigs that aligned nothing. Classes claimed by bases that did align
+    /// of them, and of all contigs that aligned nothing. Classes of whole contigs that did align
     /// stay, as contigs of other clusters hold the same bases, such as those of rRNA operons.
     pub(crate) fn forget_cluster(&self, cluster: u64) {
         let mut freed = 0;
@@ -716,7 +719,9 @@ impl ExactReuse {
                     let empty = |done: &Arc<Reused>| done.fragments.is_empty();
                     let spent = match &class.input.copied {
                         Some(key) => key.cluster == cluster,
-                        None => class.done.as_ref().is_some_and(empty),
+                        None => {
+                            class.done.as_ref().is_some_and(empty) || class.cluster == Some(cluster)
+                        }
                     };
                     if spent {
                         freed += class_bytes(&class.input);
@@ -1899,6 +1904,7 @@ impl ExactReuse {
                             input: input.clone(),
                             done: None,
                             copies: Vec::new(),
+                            cluster: None,
                         };
                         classes.entry(key).or_default().push(class);
                         let lead = ClaimKind::Lead(Lead {
@@ -1906,6 +1912,7 @@ impl ExactReuse {
                             key,
                             input: input.clone(),
                             filled: false,
+                            cluster: None,
                         });
                         (lead, Some(input.clone()))
                     } else {
@@ -2052,9 +2059,17 @@ pub(super) struct Lead<'r> {
     key: u64,
     input: Arc<ContigInput>,
     filled: bool,
+    cluster: Option<u64>,
 }
 
 impl Lead<'_> {
+    /// Ties the class to the cluster `cluster` of its contig when its windows hold only a part of
+    /// the contig: contigs of other clusters are cut elsewhere, so only whole ones are shared.
+    pub fn tie(&mut self, cluster: Option<u64>) {
+        let whole = self.input.at_start && self.input.at_end == [true];
+        self.cluster = cluster.filter(|_| !whole);
+    }
+
     /// Keeps the result of a closed contig for its class, within the budget. Bases-claimed empty
     /// contigs cap at half the budget so unique-SNP empty windows cannot starve non-empty hits.
     pub fn fill(mut self, reused: Reused) {
@@ -2075,6 +2090,7 @@ impl Lead<'_> {
             && reuse.reserve_within(bytes, cap)
         {
             class.done = Some(Arc::new(reused));
+            class.cluster = self.cluster;
             self.filled = true;
         }
     }
@@ -2250,6 +2266,24 @@ mod tests {
         lead(reuse.claim(input(b"TTTT")), reused());
         lead(reuse.claim_key(copy(7)), aligned());
         lead(reuse.claim_key(copy(8)), aligned());
+        // A part of a contig goes with its cluster; a whole contig and that of another one stay.
+        let whole = |bases| ContigInput {
+            at_start: true,
+            at_end: vec![true],
+            ..input(bases)
+        };
+        let tied = [
+            (input(b"CCCC"), 7),
+            (input(b"CCCA"), 8),
+            (whole(b"CCCC"), 7),
+        ];
+        for (input, cluster) in tied {
+            let ClaimKind::Lead(mut lead) = reuse.claim(input).kind else {
+                panic!("the first claim leads");
+            };
+            lead.tie(Some(cluster));
+            lead.fill(aligned());
+        }
         let open = reuse.claim(input(b"GGGG"));
         reuse.forget_cluster(7);
         assert!(!reuse.knows(&copy(7)));
@@ -2257,8 +2291,10 @@ mod tests {
         assert!(hits(reuse.claim(input(b"ACGT"))) && hits(reuse.claim_key(copy(8))));
         assert!(matches!(reuse.claim(input(b"GGGG")).kind, ClaimKind::Busy));
         drop(open);
-        let kept = class_bytes(&input(b"ACGT")) + class_bytes(&ContigInput::keyed(copy(8)));
-        let held = kept + 2 * aligned().bytes();
+        assert!(hits(reuse.claim(input(b"CCCA"))) && hits(reuse.claim(whole(b"CCCC"))));
+        assert!(!hits(reuse.claim(input(b"CCCC"))));
+        let kept = 3 * class_bytes(&input(b"ACGT")) + class_bytes(&ContigInput::keyed(copy(8)));
+        let held = kept + 4 * aligned().bytes();
         assert_eq!(reuse.held.load(Ordering::Relaxed), held);
         assert!(!hits(reuse.claim(input(b"TTTT"))) && !hits(reuse.claim_key(copy(7))));
     }

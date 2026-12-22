@@ -1132,6 +1132,9 @@ impl EntryRequest<'_> {
                     .claim_known(&copy)
                     .unwrap_or_else(|| reuse.claim_key(copy)),
             };
+            if let ClaimKind::Lead(lead) = &mut claim.kind {
+                lead.tie(tile_width.map(|(cluster, _)| cluster));
+            }
             claim.base = plan.base;
             claim.length = plan.length;
             claim.copied = plan.copied;
