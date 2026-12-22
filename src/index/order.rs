@@ -548,14 +548,11 @@ fn similarity(a: &[u64], b: &[u64]) -> Option<u64> {
     }
     let (mut left, mut right, mut shared) = (0, 0, 0u64);
     while left < a.len() && right < b.len() {
-        match a[left].cmp(&b[right]) {
-            std::cmp::Ordering::Less => left += 1,
-            std::cmp::Ordering::Greater => right += 1,
-            std::cmp::Ordering::Equal => {
-                shared += 1;
-                (left, right) = (left + 1, right + 1);
-            }
-        }
+        // Which side goes on is random, so no branch depends on it.
+        let (low, high) = (a[left], b[right]);
+        shared += u64::from(low == high);
+        left += usize::from(low <= high);
+        right += usize::from(high <= low);
     }
     let (in_b, in_a) = (shared * SCORE_ONE / a_size, shared * SCORE_ONE / b_size);
     let (low, high) = (in_b.min(in_a), in_b.max(in_a));
