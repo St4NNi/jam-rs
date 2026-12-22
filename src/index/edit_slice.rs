@@ -736,9 +736,11 @@ impl SliceIndex {
         let words = &self.words[piece.lane as usize * stride..][..stride];
         let first = self.sites.partition_point(|site| site >> 2 < range.start);
         let last = first + self.sites[first..].partition_point(|site| site >> 2 < range.end);
-        for word in first / 64..last.div_ceil(64) {
-            let mut taken = words[word];
-            if word == first / 64 {
+        let start_word = first / 64;
+        for (offset, &bits) in words[start_word..last.div_ceil(64)].iter().enumerate() {
+            let word = start_word + offset;
+            let mut taken = bits;
+            if word == start_word {
                 taken &= u64::MAX << (first % 64);
             }
             if last < (word + 1) * 64 {
