@@ -4468,15 +4468,14 @@ fn absent_offsets(span: &[u32], first: u64) -> impl Iterator<Item = u64> + Clone
 /// Appends the members of a color set of a shard of `entries` entries to `out`, ascending; `None`
 /// when `bytes` are no valid encoding of at least two members.
 fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> {
-    let (tag, used) = u64::decode_var(bytes)?;
     let mut reader = VarReader {
         bytes,
-        at: used,
+        at: 0,
         entries,
     };
-    let first = out.len();
+    let (tag, first) = (reader.next()?, out.len());
     match tag {
-        BITMAP_TAG => return decode_bitmap(&bytes[used..], entries, out),
+        BITMAP_TAG => return decode_bitmap(&bytes[reader.at..], entries, out),
         RUNS_TAG => reader.runs(out)?,
         SPANS_TAG => reader.spans(out)?,
         _ => reader.gaps(tag - GAPS_BASE, out)?,

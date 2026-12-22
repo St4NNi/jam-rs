@@ -125,10 +125,18 @@ impl ChunkArena {
     fn get(&self, offset: u64) -> &[u8] {
         let chunk_idx = (offset >> CHUNK_SHIFT) as usize;
         let start = (offset & CHUNK_MASK) as usize;
-        let rest = &self.chunks[chunk_idx][start..];
-        let (len, used) = u64::decode_var(rest).expect("valid varint length in color arena");
-        &rest[used..used + len as usize]
+        first_set(&self.chunks[chunk_idx][start..])
     }
+}
+
+/// The color set that starts an arena part, after its length; most lengths are a single byte.
+#[inline]
+fn first_set(rest: &[u8]) -> &[u8] {
+    let (len, used) = match rest[0] {
+        byte @ ..0x80 => (u64::from(byte), 1),
+        _ => u64::decode_var(rest).expect("valid varint length in color arena"),
+    };
+    &rest[used..used + len as usize]
 }
 
 /// One distinct multi-entry color set stored inside a thread-local flat arena during counting.
@@ -402,9 +410,7 @@ impl LocalColorCounter {
     #[inline]
     fn bytes_of(&self, entry: &LocalEntry) -> &[u8] {
         let start = entry.offset();
-        let rest = &self.arena[start..];
-        let (len, used) = u64::decode_var(rest).expect("valid varint length in color arena");
-        &rest[used..used + len as usize]
+        first_set(&self.arena[start..])
     }
 }
 
