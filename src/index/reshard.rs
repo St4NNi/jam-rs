@@ -907,6 +907,16 @@ impl InputShard {
         matches!(self.origin, InputOrigin::S3 { .. })
     }
 
+    /// What a seed of this input weighs when its tiers are cut into slices. One that many entries
+    /// share is more work, so related genomes take more slices; on S3 each would cost requests.
+    fn seed_weight(&self) -> u64 {
+        let shared = self.manifest.seed_locations / self.manifest.stored_seeds.max(1);
+        match self.is_s3() {
+            true => 1,
+            false => (shared / 8).max(1),
+        }
+    }
+
     fn pinned_colors(&self) -> Option<Arc<PinnedColors>> {
         lock(&self.pinned_colors).clone()
     }
@@ -940,6 +950,8 @@ struct ActiveInput<'a> {
     prefetch: Option<&'a PrefetchReader>,
     pinned_colors: Option<Arc<PinnedColors>>,
     is_s3: bool,
+    /// The `seed_weight` of the input.
+    weight: u64,
     /// Maps input entry id to output entry id, or `u32::MAX` if not in this output shard.
     new_entries: Vec<u32>,
     /// True when every entry of this input maps contiguously starting at `entry_offset`.
@@ -1941,8 +1953,14 @@ fn write_shard(
                 locators,
             };
             let mut writer = open_writer(dest, name, shape)?;
-            let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
-            let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
+            let weight = active.iter().map(|input| input.weight).max().unwrap_or(1);
+            let main = MergeTier::new(false, widths, main_seeds * weight, shape.bucket_bits);
+            let overflow = MergeTier::new(
+                true,
+                widths,
+                overflow_seeds * weight,
+                shape.overflow_bucket_bits,
+            );
             let two_way_ok = locators
                 && active.len() == 2
                 && active[0].keep_all
@@ -2209,7 +2227,7 @@ fn fanout_wave(
     let main_tier = MergeTier::new(
         false,
         widths,
-        input.seeds.main_seed_count(),
+        input.seeds.main_seed_count() * input.seed_weight(),
         input.seeds.bucket_bits(),
     );
     let main_counts = fanout_count(ctx, main_tier, &entry_counts, &counters)?;
@@ -2217,7 +2235,7 @@ fn fanout_wave(
         let ov_tier = MergeTier::new(
             true,
             widths,
-            input.seeds.overflow_seed_count(),
+            input.seeds.overflow_seed_count() * input.seed_weight(),
             input.seeds.overflow_bucket_bits(),
         );
         fanout_count(ctx, ov_tier, &entry_counts, &counters)?
@@ -2263,7 +2281,7 @@ fn fanout_wave(
         .collect::<Result<Vec<_>, IndexError>>()?;
     let min_main = main_bits.iter().copied().min().unwrap_or(0);
     let main_slice_bits = choose_slice_bits(
-        input.seeds.main_seed_count(),
+        input.seeds.main_seed_count() * input.seed_weight(),
         u32::from(min_main).min(MAIN_SLICE_BITS),
     );
     let written_main = fanout_sketch(
@@ -2284,7 +2302,7 @@ fn fanout_wave(
         .unwrap_or(0);
     let ov_slice_bits = if any_ov {
         choose_slice_bits(
-            input.seeds.overflow_seed_count(),
+            input.seeds.overflow_seed_count() * input.seed_weight(),
             u32::from(min_ov).min(OVERFLOW_SLICE_BITS),
         )
     } else {
@@ -2910,6 +2928,7 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
                 prefetch: input.prefetch.as_deref(),
                 pinned_colors: input.pinned_colors(),
                 is_s3: input.is_s3(),
+                weight: input.seed_weight(),
                 new_entries,
                 keep_all,
                 entry_offset: first_new,
@@ -3224,7 +3243,7 @@ fn count_and_rank(
         .unwrap_or(0);
     let est_main: u64 = active
         .iter()
-        .map(|input| input.seeds.main_seed_count())
+        .map(|input| input.seeds.main_seed_count() * input.weight)
         .sum();
     let main = MergeTier::new(false, widths, est_main, max_main_bits);
     count_tier(active, main, &main_seeds, &counter, base_id, pool)?;
@@ -3236,7 +3255,7 @@ fn count_and_rank(
     if max_ov_bits > 0 {
         let est_ov: u64 = active
             .iter()
-            .map(|input| input.seeds.overflow_seed_count())
+            .map(|input| input.seeds.overflow_seed_count() * input.weight)
             .sum();
         let overflow = MergeTier::new(true, widths, est_ov, max_ov_bits);
         count_tier(active, overflow, &overflow_seeds, &counter, base_id, pool)?;
