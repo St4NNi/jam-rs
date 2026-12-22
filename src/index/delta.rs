@@ -6265,8 +6265,8 @@ unsafe fn scan_delta_avx2(
     // Taken out of the thread rather than borrowed in a closure, which would keep the state of
     // every step in memory instead of in registers.
     let (mut s1, mut s2, mut s3) = STRIPE_SEEDS.take();
-    [&mut s1, &mut s2, &mut s3].map(Vec::clear);
-    let mut stripes = [&mut *out, &mut s1, &mut s2, &mut s3];
+    [&mut s1, &mut s2, &mut s3].into_iter().for_each(Vec::clear);
+    let stripes = [&mut *out, &mut s1, &mut s2, &mut s3];
     let mut w = _mm256_setzero_si256();
     for j in 0..step {
         w = match j % 4 {
