@@ -193,7 +193,7 @@ impl SetCounter {
     pub(crate) fn raise(&mut self, place: u32, count: u32) {
         let slot = &mut self.slots[place as usize];
         if slot.count == 1 && self.lone_budget > 0 {
-            self.lone -= slot.length as usize + size_of::<Slot>();
+            self.lone -= slot.length as usize + size_of::<Slot>() + size_of::<u32>();
         }
         slot.count = slot.count.saturating_add(count);
     }
@@ -1169,5 +1169,17 @@ mod tests {
             assert!(counter.held_bytes() <= budget);
         }
         assert!(counter.hashes.capacity() > 0);
+
+        let room = 64 + size_of::<Slot>() + size_of::<u32>();
+        let mut lone = SetCounter::new(1 << 20).with_lone(room);
+        let first = vec![1u8; 64];
+        let second = vec![2u8; 64];
+        lone.add(&first, 1);
+        assert_eq!(lone.lone, room);
+        lone.add(&first, 1);
+        assert_eq!(lone.lone, 0);
+        lone.add(&second, 1);
+        assert_eq!(lone.lone, room);
+        assert!(lone.place(&second, half_hash(&second)).is_some());
     }
 }
