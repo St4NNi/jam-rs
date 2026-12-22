@@ -5465,6 +5465,13 @@ impl Seed {
     }
 
     #[inline]
+    /// The seed `more` bases further on.
+    fn moved(self, more: u32) -> Self {
+        let pos_rev = self.pos_rev + more;
+        Self { pos_rev, ..self }
+    }
+
+    #[inline]
     fn shifted(self, delta: u64) -> Self {
         let pos = (self.pos_rev & SEED_POS_MASK) - delta as u32;
         Self {
@@ -5588,17 +5595,20 @@ impl Draft {
     ) -> Result<bool, IndexError> {
         let pending = std::mem::take(&mut self.pending);
         let mut mapped = Vec::with_capacity(pending.len());
-        for pg in pending {
+        for mut pg in pending {
             let range = self.table.contig_range(pg.contig)?;
             let mapper = Mapper {
                 reference: &*fresh,
                 tile,
                 min_piece,
             };
-            let found = match fresh.length() {
-                0 => Vec::new(),
-                _ => mapper.span(&pg.seeds, &pg.codes, allow_rescue),
-            };
+            let mut found = Vec::new();
+            if fresh.length() > 0 {
+                let seeds = std::mem::take(&mut pg.seeds);
+                let mut scan = SeedScan::known(&pg.codes, fresh.k as usize, seeds);
+                found = mapper.span(&mut scan, allow_rescue);
+                pg.seeds = scan.seeds;
+            }
             let mut sub_gaps = Vec::new();
             let mut covered = 0u64;
             for mut piece in found.into_iter().filter(|piece| !piece.literal) {
@@ -6108,6 +6118,13 @@ struct Reference {
     most: u64,
 }
 
+/// Bases from which a scan runs in four stripes; a shorter contig takes twice the seeds.
+const STRIPED_BASES: usize = 256;
+/// K-mers that a lazy scan of a contig hashes at first and after each stretch that it skips.
+const SCAN_BLOCK: usize = 512;
+/// Bases of a contig from which its scan is lazy: a shorter one is hashed at once for less.
+const LAZY_BASES: usize = 16 << 10;
+
 /// Sentinel position for seeds that appear more than once in the shared reference; below it
 /// reference positions fit 32 bits.
 const REPEATED: u32 = u32::MAX;
@@ -6138,7 +6155,8 @@ fn delta_low_complexity(canon: u64, hom_mask: u64, di_mask: u64) -> bool {
     ((canon ^ (canon >> 2)) & hom_mask) == 0 || ((canon ^ (canon >> 4)) & di_mask) == 0
 }
 
-fn scan_delta_min(codes: &[u8], k: usize, out: &mut Vec<Seed>) {
+/// Adds the k-mer of `codes` with the least hash from `least` on.
+fn scan_delta_min(codes: &[u8], k: usize, least: u64, out: &mut Vec<Seed>) {
     let mask = (1u64 << (2 * k)) - 1;
     let shift = 2 * (k - 1);
     let mut fwd = 0u64;
@@ -6155,7 +6173,7 @@ fn scan_delta_min(codes: &[u8], k: usize, out: &mut Vec<Seed>) {
         rev = (rev >> 2) | ((3 ^ code) << shift);
         let canon = fwd.min(rev);
         let h = mix_delta(canon);
-        if h < best_h {
+        if h >= least && h < best_h {
             (best_h, best_pos, best_rev) = (h, pos, rev < fwd);
         }
     }
@@ -6235,89 +6253,62 @@ unsafe fn scan_delta_avx2(
     let vc2 = _mm256_set1_epi64x(0x85eb_ca77u64 as i64);
     let vsign = _mm256_set1_epi64x(i64::MIN);
     let vcut = _mm256_set1_epi64x((cut ^ (1u64 << 63)) as i64);
-    STRIPE_SEEDS.with_borrow_mut(|(s1, s2, s3)| {
-        s1.clear();
-        s2.clear();
-        s3.clear();
-        let mut step_one = |j: usize, b: __m256i| {
-            fwd = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi64::<2>(fwd), b), vmask);
-            let comp = _mm256_sll_epi64(_mm256_xor_si256(vthree, b), vshift);
-            rev = _mm256_or_si256(_mm256_srli_epi64::<2>(rev), comp);
-            // `k <= 31` keeps bit 63 clear, so signed comparison equals unsigned.
-            let rev_lt = _mm256_cmpgt_epi64(fwd, rev);
-            let canon = _mm256_blendv_epi8(fwd, rev, rev_lt);
-            let x = _mm256_xor_si256(canon, _mm256_srli_epi64::<23>(canon));
-            let lo = _mm256_mul_epu32(x, vc1);
-            let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), vc2);
-            let h = _mm256_xor_si256(lo, _mm256_shuffle_epi32::<0xB1>(hi));
-            let h = _mm256_xor_si256(h, _mm256_srli_epi64::<31>(h));
-            let gt = _mm256_cmpgt_epi64(_mm256_xor_si256(h, vsign), vcut);
-            if _mm256_movemask_epi8(gt) != -1 {
-                let (mut hs, mut ks, mut rl) = ([0u64; 4], [0u64; 4], [0u64; 4]);
-                // SAFETY: each array is 32 bytes writable.
-                unsafe {
-                    _mm256_storeu_si256(hs.as_mut_ptr().cast(), h);
-                    _mm256_storeu_si256(ks.as_mut_ptr().cast(), canon);
-                    _mm256_storeu_si256(rl.as_mut_ptr().cast(), rev_lt);
-                }
-                if hs[0] <= cut {
-                    push_delta_seed(hs[0], ks[0], j, rl[0] != 0, hom_mask, di_mask, out);
-                }
-                if hs[1] <= cut {
-                    push_delta_seed(hs[1], ks[1], step + j, rl[1] != 0, hom_mask, di_mask, s1);
-                }
-                if hs[2] <= cut {
-                    push_delta_seed(
-                        hs[2],
-                        ks[2],
-                        2 * step + j,
-                        rl[2] != 0,
-                        hom_mask,
-                        di_mask,
-                        s2,
-                    );
-                }
-                if hs[3] <= cut {
-                    push_delta_seed(
-                        hs[3],
-                        ks[3],
-                        3 * step + j,
-                        rl[3] != 0,
-                        hom_mask,
-                        di_mask,
-                        s3,
-                    );
-                }
-            }
+    // The next four bases of a stripe, fewer at its end.
+    let load = |stripe: &[u8], j: usize| -> i64 {
+        let mut bytes = [0u8; 4];
+        match stripe.get(j..j + 4) {
+            Some(next) => bytes.copy_from_slice(next),
+            None => bytes[..step - j].copy_from_slice(&stripe[j..]),
+        }
+        i64::from(u32::from_le_bytes(bytes))
+    };
+    // Taken out of the thread rather than borrowed in a closure, which would keep the state of
+    // every step in memory instead of in registers.
+    let (mut s1, mut s2, mut s3) = STRIPE_SEEDS.take();
+    [&mut s1, &mut s2, &mut s3].map(Vec::clear);
+    let mut stripes = [&mut *out, &mut s1, &mut s2, &mut s3];
+    let mut w = _mm256_setzero_si256();
+    for j in 0..step {
+        w = match j % 4 {
+            0 => _mm256_setr_epi64x(load(c0, j), load(c1, j), load(c2, j), load(c3, j)),
+            _ => _mm256_srli_epi64::<8>(w),
         };
-        let mut j = 0usize;
-        let (p0, p1, p2, p3) = (c0.as_ptr(), c1.as_ptr(), c2.as_ptr(), c3.as_ptr());
-        while j + 4 <= step {
-            // SAFETY: `j + 4 <= step == c0.len() == c1.len() == c2.len() == c3.len()`.
-            let (w0, w1, w2, w3) = unsafe {
-                (
-                    p0.add(j).cast::<u32>().read_unaligned(),
-                    p1.add(j).cast::<u32>().read_unaligned(),
-                    p2.add(j).cast::<u32>().read_unaligned(),
-                    p3.add(j).cast::<u32>().read_unaligned(),
-                )
-            };
-            let mut w = _mm256_setr_epi64x(w0 as i64, w1 as i64, w2 as i64, w3 as i64);
-            for sub in 0..4 {
-                step_one(j + sub, _mm256_and_si256(w, vthree));
-                w = _mm256_srli_epi64::<8>(w);
-            }
-            j += 4;
+        let b = _mm256_and_si256(w, vthree);
+        fwd = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi64::<2>(fwd), b), vmask);
+        let comp = _mm256_sll_epi64(_mm256_xor_si256(vthree, b), vshift);
+        rev = _mm256_or_si256(_mm256_srli_epi64::<2>(rev), comp);
+        // `k <= 31` keeps bit 63 clear, so signed comparison equals unsigned.
+        let rev_lt = _mm256_cmpgt_epi64(fwd, rev);
+        let canon = _mm256_blendv_epi8(fwd, rev, rev_lt);
+        let x = _mm256_xor_si256(canon, _mm256_srli_epi64::<23>(canon));
+        let lo = _mm256_mul_epu32(x, vc1);
+        let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), vc2);
+        let h = _mm256_xor_si256(lo, _mm256_shuffle_epi32::<0xB1>(hi));
+        let h = _mm256_xor_si256(h, _mm256_srli_epi64::<31>(h));
+        let gt = _mm256_cmpgt_epi64(_mm256_xor_si256(h, vsign), vcut);
+        let mut hits = !_mm256_movemask_pd(_mm256_castsi256_pd(gt)) & 0xf;
+        if hits == 0 {
+            continue;
         }
-        while j < step {
-            let b = _mm256_setr_epi64x(c0[j] as i64, c1[j] as i64, c2[j] as i64, c3[j] as i64);
-            step_one(j, b);
-            j += 1;
+        let (mut hs, mut ks, mut rl) = ([0u64; 4], [0u64; 4], [0u64; 4]);
+        // SAFETY: each array is 32 bytes writable.
+        unsafe {
+            _mm256_storeu_si256(hs.as_mut_ptr().cast(), h);
+            _mm256_storeu_si256(ks.as_mut_ptr().cast(), canon);
+            _mm256_storeu_si256(rl.as_mut_ptr().cast(), rev_lt);
         }
-        out.extend_from_slice(s1);
-        out.extend_from_slice(s2);
-        out.extend_from_slice(s3);
-    });
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let (pos, reverse) = (lane * step + j, rl[lane] != 0);
+            let stripe = &mut *stripes[lane];
+            push_delta_seed(hs[lane], ks[lane], pos, reverse, hom_mask, di_mask, stripe);
+        }
+    }
+    for stripe in [&mut s1, &mut s2, &mut s3] {
+        out.append(stripe);
+    }
+    STRIPE_SEEDS.set((s1, s2, s3));
     let mut f_arr = [0u64; 4];
     let mut r_arr = [0u64; 4];
     // SAFETY: each array is 32 bytes writable.
@@ -6349,6 +6340,23 @@ unsafe fn scan_delta_avx2(
 
 /// Rolling canonical 2-bit FracMinHash scanner on 1-byte codes; emits anchors in ascending order.
 fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
+    // A short contig takes twice the seeds; one without any takes its least k-mer, a short one
+    // the least past the cut, as those below are of low complexity.
+    let (cut, least) = match codes.len() < STRIPED_BASES {
+        true => (
+            cut.saturating_mul(2),
+            cut.saturating_mul(2).saturating_add(1),
+        ),
+        false => (cut, 0),
+    };
+    scan_delta_cut(codes, k, cut, out);
+    if out.is_empty() && codes.len() >= k && (1..=31).contains(&k) {
+        scan_delta_min(codes, k, least, out);
+    }
+}
+
+/// Emits every k-mer up to `cut` that is not of low complexity, whatever lies around it.
+fn scan_delta_cut(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
     out.clear();
     if codes.len() < k || k == 0 || k > 31 {
         return;
@@ -6365,14 +6373,11 @@ fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
     } else {
         0
     };
-    if codes.len() >= 256 {
+    if codes.len() >= STRIPED_BASES {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime AVX2 check passed and `codes.len() >= 256 > k`.
+            // SAFETY: runtime AVX2 check passed and `codes.len() >= STRIPED_BASES > k`.
             unsafe { scan_delta_avx2(codes, k, cut, mask, shift, hom_mask, di_mask, out) };
-            if out.is_empty() {
-                scan_delta_min(codes, k, out);
-            }
             return;
         }
         let total = codes.len() + 1 - k;
@@ -6448,36 +6453,115 @@ fn scan_delta_seeds(codes: &[u8], k: usize, cut: u64, out: &mut Vec<Seed>) {
                 );
             }
         }
-        if out.is_empty() {
-            scan_delta_min(codes, k, out);
-        }
         return;
     }
     let (mut fwd, mut rev) = seed_prefix(&codes[..k - 1], shift);
-    let eff_cut = cut.saturating_mul(2);
-    let (mut best_h, mut best_pos, mut best_rev) = (u64::MAX, 0usize, false);
     for (pos, &c) in codes[k - 1..].iter().enumerate() {
         let code = u64::from(c);
         fwd = ((fwd << 2) | code) & mask;
         rev = (rev >> 2) | ((3 ^ code) << shift);
         let canon = fwd.min(rev);
         let h = mix_delta(canon);
-        if h <= eff_cut {
-            if hom_mask != 0 && delta_low_complexity(canon, hom_mask, di_mask) {
-                continue;
-            }
-            if let Some(seed) = Seed::from_parts(h, pos, rev < fwd) {
-                out.push(seed);
-            }
-        } else if out.is_empty() && h < best_h {
-            (best_h, best_pos, best_rev) = (h, pos, rev < fwd);
+        if h <= cut {
+            push_delta_seed(h, canon, pos, rev < fwd, hom_mask, di_mask, out);
         }
     }
-    if out.is_empty()
-        && best_h != u64::MAX
-        && let Some(seed) = Seed::from_parts(best_h, best_pos, best_rev)
-    {
-        out.push(seed);
+}
+
+/// The delta seeds of one contig by position, scanned a block at a time as the mapper asks for
+/// them: a long stretch that a segment covers needs none, so clonal members hash few bases.
+struct SeedScan<'a> {
+    codes: &'a [u8],
+    k: usize,
+    cut: u64,
+    seeds: Vec<Seed>,
+    block: Vec<Seed>,
+    /// K-mers of the next block, the first one not scanned yet, and those skipped before it.
+    step: usize,
+    next: usize,
+    holes: Vec<Range<usize>>,
+}
+
+impl<'a> SeedScan<'a> {
+    /// The seeds of contig `codes`, as `scan_delta_seeds` finds them, kept in `buffer`.
+    fn new(codes: &'a [u8], (k, cut): (usize, u64), mut buffer: Vec<Seed>) -> Self {
+        let lazy = codes.len() >= LAZY_BASES && (1..=31).contains(&k);
+        buffer.clear();
+        if !lazy {
+            scan_delta_seeds(codes, k, cut, &mut buffer);
+        }
+        Self {
+            next: if lazy { 0 } else { codes.len() },
+            cut,
+            ..Self::known(codes, k, buffer)
+        }
+    }
+
+    /// The contig `codes` with all its `seeds`.
+    fn known(codes: &'a [u8], k: usize, seeds: Vec<Seed>) -> Self {
+        Self {
+            codes,
+            k,
+            cut: 0,
+            seeds,
+            block: Vec::new(),
+            step: SCAN_BLOCK,
+            next: codes.len(),
+            holes: Vec::new(),
+        }
+    }
+
+    /// Adds the seeds of the next block from `from` on, or false at the end of the contig. It
+    /// skips only whole blocks, which lie within a segment too long to be dropped again.
+    fn advance(&mut self, from: u64) -> bool {
+        let kmers = (self.codes.len() + 1).saturating_sub(self.k);
+        if self.next >= kmers {
+            return false;
+        }
+        let from = (from as usize).min(kmers);
+        if from >= self.next + SCAN_BLOCK {
+            self.holes.push(self.next..from);
+            (self.next, self.step) = (from, SCAN_BLOCK);
+        }
+        let end = (self.next + self.step).min(kmers);
+        self.scan(self.next..end);
+        // A stretch that maps nowhere is scanned in full, so its blocks grow.
+        (self.next, self.step) = (end, (2 * self.step).min(16 * SCAN_BLOCK));
+        if end == kmers && self.seeds.is_empty() {
+            scan_delta_min(self.codes, self.k, 0, &mut self.seeds);
+        }
+        true
+    }
+
+    /// Appends the seeds of the k-mers `range`.
+    fn scan(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let bases = &self.codes[range.start..range.end + self.k - 1];
+        scan_delta_cut(bases, self.k, self.cut, &mut self.block);
+        let at = range.start as u32;
+        (self.seeds).extend(self.block.iter().map(|seed| seed.moved(at)));
+    }
+
+    /// Scans the skipped k-mers within bases `gap`, so that `seeds` holds all that lie there.
+    fn fill(&mut self, gap: &Range<u64>) {
+        let end = (gap.end as usize + 1).saturating_sub(self.k);
+        let held = self.seeds.len();
+        for hole in std::mem::take(&mut self.holes) {
+            let part = hole.start.max(gap.start as usize)..hole.end.min(end);
+            if part.is_empty() {
+                self.holes.push(hole);
+                continue;
+            }
+            let left = [hole.start..part.start, part.end..hole.end];
+            self.holes
+                .extend(left.into_iter().filter(|left| !left.is_empty()));
+            self.scan(part);
+        }
+        if self.seeds.len() > held {
+            self.seeds.sort_unstable_by_key(|seed| seed.position());
+        }
     }
 }
 
@@ -6856,9 +6940,9 @@ impl Mapper<'_> {
             for (contig, range) in ranges.drain(..) {
                 let contig_len = range.end - range.start;
                 let contig_codes = &codes[range.start as usize..range.end as usize];
-                scan_delta_seeds(contig_codes, k as usize, cut, &mut found);
+                let mut scan = SeedScan::new(contig_codes, (k as usize, cut), found);
                 let mark = pieces.len();
-                for mut piece in self.span(&found, contig_codes, allow_rescue) {
+                for mut piece in self.span(&mut scan, allow_rescue) {
                     piece.place(member, contig, 0);
                     pieces.push(piece);
                 }
@@ -6870,10 +6954,11 @@ impl Mapper<'_> {
                 for (g_start, g_len) in literal_spans(kept, contig_len) {
                     let gap = g_start..g_start + g_len;
                     if g_len >= least {
+                        scan.fill(&gap);
                         pending.push(PendingGap {
                             contig,
                             codes: contig_codes[gap.start as usize..gap.end as usize].to_vec(),
-                            seeds: seeds_within(&found, &gap, k),
+                            seeds: seeds_within(&scan.seeds, &gap, k),
                             gap,
                         });
                     } else {
@@ -6881,6 +6966,7 @@ impl Mapper<'_> {
                         final_lits.push(abs..abs + g_len);
                     }
                 }
+                found = scan.seeds;
             }
         }
         let mut stash = Some(Stash::default());
@@ -6900,10 +6986,10 @@ impl Mapper<'_> {
         })
     }
 
-    /// The pieces of member bases with codes `codes` and seeds `seeds`, at offsets within them.
-    fn span(&self, seeds: &[Seed], codes: &[u8], allow_rescue: bool) -> Vec<Drafted> {
-        let mut pieces = Vec::new();
-        for segment in build_lazy(self.reference, seeds, codes, self.min_piece) {
+    /// The pieces of the member bases that `scan` finds the seeds of, at offsets within them.
+    fn span(&self, scan: &mut SeedScan<'_>, allow_rescue: bool) -> Vec<Drafted> {
+        let (mut pieces, codes) = (Vec::new(), scan.codes);
+        for segment in build_lazy(self.reference, scan, self.min_piece) {
             pieces.extend(cut_segment(
                 self.reference,
                 segment,
@@ -6913,21 +6999,21 @@ impl Mapper<'_> {
             ));
         }
         if allow_rescue && let Some(copies) = &self.reference.copies {
-            self.rescue(copies, seeds, codes, &mut pieces);
+            self.rescue(copies, scan, &mut pieces);
         }
         pieces
     }
 
-    /// Maps the gaps of `RESCUE_GAP` bases or more between the kept pieces of member bases
-    /// `codes` onto copies of repeated seeds, after unique seeds placed all they could. Keeps
-    /// the pieces in member order.
+    /// Maps the gaps of `RESCUE_GAP` bases or more between the kept pieces of the member bases of
+    /// `scan` onto copies of repeated seeds, after unique seeds placed all they could. Keeps the
+    /// pieces in member order.
     fn rescue(
         &self,
         copies: &FastMap<u64, Vec<(u32, bool)>>,
-        seeds: &[Seed],
-        codes: &[u8],
+        scan: &mut SeedScan<'_>,
         pieces: &mut Vec<Drafted>,
     ) {
+        let codes = scan.codes;
         let kept: Vec<&Drafted> = pieces.iter().filter(|piece| !piece.literal).collect();
         let spans = (kept.iter()).map(|piece| {
             let record = &piece.record;
@@ -6942,7 +7028,8 @@ impl Mapper<'_> {
         let mut found = Vec::new();
         for (start, length) in gaps.into_iter().filter(|gap| gap.1 >= RESCUE_GAP) {
             let gap = start..start + length;
-            found.extend(self.rescue_gap(copies, seeds, codes, gap, &mut tiles));
+            scan.fill(&gap);
+            found.extend(self.rescue_gap(copies, &scan.seeds, codes, gap, &mut tiles));
         }
         if !found.is_empty() {
             pieces.extend(found);
@@ -7063,7 +7150,7 @@ impl Mapper<'_> {
 }
 
 /// Resolves one sorted member seed against unique reference seeds and verifies its `k` bases.
-#[inline]
+#[inline(always)]
 fn resolve_unique(reference: &Reference, seed: Seed, codes: &[u8]) -> Option<Anchor> {
     let &(position, flipped) = reference.seeds.get(&seed.hash())?;
     if position == REPEATED {
@@ -7090,29 +7177,35 @@ fn resolve_unique(reference: &Reference, seed: Seed, codes: &[u8]) -> Option<Anc
     }
 }
 
-/// Demand-driven segment builder: only probes and verifies seeds past `covered` (and within
-/// `MAX_GAP` when bridging), avoiding upfront hash probes inside long ungapped match runs.
-fn build_lazy(reference: &Reference, seeds: &[Seed], codes: &[u8], min_piece: u64) -> Vec<Segment> {
+/// Demand-driven segment builder: only scans, probes and verifies seeds past `covered` (and
+/// within `MAX_GAP` when bridging), so long ungapped match runs cost neither hashes nor probes.
+fn build_lazy(reference: &Reference, scan: &mut SeedScan<'_>, min_piece: u64) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut covered = 0u64;
     let mut next = 0usize;
-    while next < seeds.len() {
-        if seeds[next].position() < covered {
+    loop {
+        let Some(&seed) = scan.seeds.get(next) else {
+            match scan.advance(covered) {
+                true => continue,
+                false => break,
+            }
+        };
+        if seed.position() < covered {
             next += 1;
             continue;
         }
-        let Some(anchor) = resolve_unique(reference, seeds[next], codes) else {
+        let Some(anchor) = resolve_unique(reference, seed, scan.codes) else {
             next += 1;
             continue;
         };
-        let segment = extend_lazy(reference, seeds, codes, anchor, next, covered);
+        let segment = extend_lazy(reference, scan, anchor, next, covered);
         if segment.member.end - segment.member.start < min_piece {
             next += 1;
             continue;
         }
         covered = segment.member.end;
         segments.push(segment);
-        next = seeds.partition_point(|seed| seed.position() < covered);
+        next = (scan.seeds).partition_point(|seed| seed.position() < covered);
     }
     segments
 }
@@ -7120,26 +7213,17 @@ fn build_lazy(reference: &Reference, seeds: &[Seed], codes: &[u8], min_piece: u6
 /// Grows one segment from resolved `first` anchor, resolving bridge candidates lazily on demand.
 fn extend_lazy(
     reference: &Reference,
-    seeds: &[Seed],
-    codes: &[u8],
+    scan: &mut SeedScan<'_>,
     first: Anchor,
     first_idx: usize,
     floor: u64,
 ) -> Segment {
-    let oriented = reference.strand(first.reverse);
+    let (oriented, codes) = (reference.strand(first.reverse), scan.codes);
     let (left, mut changes) = extend_left(oriented, codes, first.member, first.rep, floor);
     let (mut member, mut rep, mut index) = (first.member, first.rep, first_idx);
     loop {
         let (end_member, end_rep) = extend_right(oriented, codes, member, rep, &mut changes);
-        match bridge_lazy(
-            reference,
-            seeds,
-            codes,
-            index,
-            end_member,
-            end_rep,
-            first.reverse,
-        ) {
+        match bridge_lazy(reference, scan, index, end_member, end_rep, first.reverse) {
             Some((next, target)) => {
                 if !bridge_gap(
                     oriented,
@@ -7174,33 +7258,39 @@ fn extend_lazy(
 /// Finds the first unique-seed anchor past `index` within `MAX_GAP` and `MAX_SHIFT` lazily.
 fn bridge_lazy(
     reference: &Reference,
-    seeds: &[Seed],
-    codes: &[u8],
+    scan: &mut SeedScan<'_>,
     index: usize,
     member: u64,
     rep: u64,
     reverse: bool,
 ) -> Option<(usize, Anchor)> {
-    let from = seeds
+    let mut at = (scan.seeds)
         .partition_point(|seed| seed.position() < member)
         .max(index + 1);
-    for (offset, &seed) in seeds[from..].iter().enumerate() {
-        if seed.position() - member > MAX_GAP {
-            break;
-        }
-        let Some(anchor) = resolve_unique(reference, seed, codes) else {
+    loop {
+        let Some(&seed) = scan.seeds.get(at) else {
+            if scan.next as u64 > member + MAX_GAP || !scan.advance(member) {
+                return None;
+            }
             continue;
         };
-        let shift = (anchor.rep as i64 - rep as i64) - (anchor.member as i64 - member as i64);
-        if anchor.reverse == reverse
-            && anchor.rep >= rep
-            && anchor.rep - rep <= MAX_GAP
-            && shift.unsigned_abs() <= MAX_SHIFT
-        {
-            return Some((from + offset, anchor));
+        if seed.position() > member + MAX_GAP {
+            return None;
         }
+        if seed.position() >= member
+            && let Some(anchor) = resolve_unique(reference, seed, scan.codes)
+        {
+            let shift = (anchor.rep as i64 - rep as i64) - (anchor.member as i64 - member as i64);
+            if anchor.reverse == reverse
+                && anchor.rep >= rep
+                && anchor.rep - rep <= MAX_GAP
+                && shift.unsigned_abs() <= MAX_SHIFT
+            {
+                return Some((at, anchor));
+            }
+        }
+        at += 1;
     }
-    None
 }
 
 /// The segment grown from anchor `first`: left of it down to `floor`, right of it through every

@@ -3696,12 +3696,65 @@ fn delta_seeds_avx2() {
                     }
                 }
                 if exp.is_empty() {
-                    scan_delta_min(&codes, k, &mut exp);
+                    scan_delta_min(&codes, k, 0, &mut exp);
                 }
                 assert_eq!(got, exp, "k={k} len={len} cut={cut:#x}");
             }
         }
     }
+}
+
+/// A lazy scan maps a member onto the same segments as one of all its seeds, and gives the same
+/// seeds within every gap that the mapper asks for later, whether it skipped them or not.
+#[test]
+fn lazy_scan_exact() {
+    let mut random = rng(0x1a27);
+    let genome = random_bases(&mut random, 60_000);
+    let seeder = Seeder::new(SeedScheme::default()).unwrap();
+    let rep = [(&b"rep"[..], &genome[..])];
+    let reference = Reference::new_with_cut(
+        &rep,
+        &seeder,
+        delta_cut(&seeder, Form::Contigs),
+        (true, REFERENCE_CAP),
+    )
+    .unwrap();
+    let (k, cut) = (reference.k as usize, reference.cut);
+    let mut skipped = 0;
+    for case in 0..60 {
+        let from = random.random_range(0..40_000);
+        let mut bases = genome[from..from + random.random_range(200..20_000)].to_vec();
+        substitute(&mut bases, [0.0, 0.001, 0.02, 0.2][case % 4], &mut random);
+        bases = indels(&bases, case % 7, &mut random);
+        if case % 3 == 0 {
+            let at = random.random_range(0..bases.len());
+            let length = random.random_range(100..5_000);
+            bases.splice(at..at, random_bases(&mut random, length));
+        }
+        let codes = bytes_to_codes(&bases);
+        let mut seeds = Vec::new();
+        scan_delta_seeds(&codes, k, cut, &mut seeds);
+        let mut all = SeedScan::known(&codes, k, seeds);
+        let mut lazy = SeedScan::new(&codes, (k, cut), Vec::new());
+        let shape = |segment: Segment| {
+            let Segment { member, rep, .. } = segment;
+            (member, rep, segment.reverse, segment.changes)
+        };
+        let mapped = |scan: &mut SeedScan<'_>| -> Vec<_> {
+            let segments = build_lazy(&reference, scan, MIN_PIECE);
+            segments.into_iter().map(shape).collect()
+        };
+        assert_eq!(mapped(&mut lazy), mapped(&mut all), "case {case}");
+        skipped += lazy.holes.iter().map(Range::len).sum::<usize>();
+        for _ in 0..8 {
+            let start = random.random_range(0..codes.len() as u64);
+            let gap = start..random.random_range(start..=codes.len() as u64);
+            lazy.fill(&gap);
+            let within = |seeds: &[Seed]| seeds_within(seeds, &gap, k as u64);
+            assert_eq!(within(&lazy.seeds), within(&all.seeds), "case {case}");
+        }
+    }
+    assert!(skipped > 100_000, "{skipped}");
 }
 
 /// Two pages of drafts that use every part of the format: lineages with SNPs and indels, either
