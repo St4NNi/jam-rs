@@ -251,8 +251,8 @@ fn split_script(
 
 /// The pieces that cover a tile position, ascending, as the position moves up over the tile.
 struct Cover {
-    /// First and past-the-last tile base of each piece that copies any, by its first base.
-    spans: Vec<(u32, u32, u32)>,
+    /// The first tile base of each piece that copies any above the piece, ascending.
+    starts: Vec<u64>,
     next: usize,
     active: Vec<u32>,
     /// The first past-the-last base among the active pieces, and the position up to which none
@@ -265,16 +265,16 @@ struct Cover {
 impl Cover {
     fn new(pieces: impl Iterator<Item = (u32, u32)>) -> Self {
         let mut ends = Vec::new();
-        let mut spans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut starts: Vec<u64> = Vec::new();
         for (index, (start, length)) in pieces.enumerate() {
             ends.push(start + length);
             if length > 0 {
-                spans.push((start, index as u32, start + length));
+                starts.push(u64::from(start) << 32 | index as u64);
             }
         }
-        spans.sort_unstable();
+        starts.sort_unstable();
         Self {
-            spans,
+            starts,
             next: 0,
             active: Vec::new(),
             least_end: u32::MAX,
@@ -299,10 +299,12 @@ impl Cover {
             self.least_end =
                 (self.active.iter().map(|&piece| ends[piece as usize]).min()).unwrap_or(u32::MAX);
         }
-        while let Some(&(start, piece, end)) = self.spans.get(self.next) {
-            if start > position {
+        let start_of = |entry: u64| (entry >> 32) as u32;
+        while let Some(&entry) = self.starts.get(self.next) {
+            if start_of(entry) > position {
                 break;
             }
+            let (piece, end) = (entry as u32, self.ends[entry as u32 as usize]);
             self.next += 1;
             if end > position {
                 if let Err(at) = self.active.binary_search(&piece) {
@@ -311,7 +313,7 @@ impl Cover {
                 self.least_end = self.least_end.min(end);
             }
         }
-        let start = self.spans.get(self.next).map_or(u32::MAX, |span| span.0);
+        let start = (self.starts.get(self.next)).map_or(u32::MAX, |&entry| start_of(entry));
         self.same_until = self.least_end.min(start);
     }
 }
