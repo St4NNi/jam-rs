@@ -658,10 +658,9 @@ fn retry_preserves_seeds() {
     assert!(batch[1].as_ref().unwrap().has_lookups());
 }
 
-/// A search that needs the space lets go of the held seeds of its batch and of the lookups made
-/// once for its shards before the raise, also those of the other shards and seed schemes in
-/// its batch parts, and a later query of the batch then looks up its own keys and gets the
-/// events it gets alone.
+/// A search that needs the space lets go of the held seeds and shared lookups of its batch, also
+/// those of other shards and seed schemes, before the raise. A later query of the batch then looks
+/// up its own keys and gets the events it gets alone.
 #[test]
 fn raise_lets_go() {
     let directory = tempfile::tempdir().unwrap();
@@ -1612,10 +1611,9 @@ fn align_preserves_configured_flank_zero_loss() {
     );
 }
 
-/// A stolen stage-3 entry returning `resource_incomplete: true` in an early candidate slice must
-/// NOT abort later candidate slices or locally `passed` entries in `align_again`, must still set
-/// `Completion::ResourceIncomplete` when no fatal error/stop occurred, and must still yield
-/// precedence to any later stop or error.
+/// A stolen stage-3 entry that returns `resource_incomplete` in an early slice aborts no later
+/// slice and no entry passed locally. It still sets `Completion::ResourceIncomplete` when nothing
+/// failed or stopped, and yields to any later stop or error.
 #[test]
 fn stolen_resource_incomplete_does_not_abort_later_slices_or_mask_stop() {
     use super::AlignStageError;

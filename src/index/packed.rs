@@ -3192,10 +3192,9 @@ impl PackedSequence {
         Some((pack.id(), pack.tile_bases_const()))
     }
 
-    /// Slice-free anchor-free certificate for `range` of `contig`: returns
-    /// `(cluster_id, tiles, count)` with `1 <= count <= 4` consecutive reference tiles ONLY when
-    /// no ambiguity run overlaps `range`, every row is exact, and internal row boundaries are
-    /// seamless. Never decodes any `SliceIndex`.
+    /// Slice-free certificate for `range` of `contig`: `(cluster_id, tiles, count)` with 1 to 4
+    /// consecutive reference tiles, only when no ambiguity run overlaps it, all its rows are exact
+    /// and the boundaries between them seamless.
     pub(crate) fn certified_tiles(
         &self,
         contig: usize,
@@ -4218,10 +4217,9 @@ fn has_avx2() -> bool {
     std::arch::is_x86_feature_detected!("avx2")
 }
 
-/// Scans `src` in 32-byte chunks for clean `ACGTacgt` ASCII bases, packing each 32-byte chunk
-/// into 8 little-endian 2-bit bytes (`A=0, C=1, G=2, T=3`, LSB-first `b0 | b1<<2 | b2<<4 | b3<<6`)
-/// appended to `out`. Stops at the first chunk containing any non-ACGT byte or the `< 32` tail
-/// and returns the number of input bases consumed (a multiple of 32).
+/// Packs `src` in chunks of 32 clean `ACGTacgt` bases, each into 8 bytes appended to `out` (`A=0,
+/// C=1, G=2, T=3`, the first base lowest). Stops at the first chunk with another byte or the tail
+/// below 32 bases, and returns the bases consumed.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_clean_avx2(src: &[u8], out: &mut Vec<u8>) -> usize {

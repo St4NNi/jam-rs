@@ -959,11 +959,9 @@ impl<'a> Searcher<'a> {
         )
     }
 
-    /// As `search`, with the held seed keys from `prepare_kmers` when given. The query's share
-    /// of the time of the pass counts toward its preparation. The parts of `shared` are used
-    /// when it was made for this query, its settings and the seed scheme of this shard; it must be
-    /// made for this same query, as only its length is compared, not its bases. A raise lets go
-    /// of `parts`.
+    /// As `search`, with the held seed keys of `prepare_kmers` when given, whose share of the pass
+    /// counts as preparation. `shared` must be made for this same query, as only its length,
+    /// settings and seed scheme are compared. A raise lets go of `parts`.
     pub fn search_prepared(
         &self,
         query: &[u8],
@@ -1228,10 +1226,9 @@ impl<'a> Searcher<'a> {
             return summary;
         }
         let base = *request;
-        // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
-        // A shorter query aligns a window about as fast as it is read, so it reuses only by
-        // copy keys that local or decoded bytes give.
-        // Mixed metagenome samples rarely share exact contig inputs across queries; skip reuse.
+        // Exact reuse needs the window bases at hand, which a remote shard reads when it aligns. A
+        // shorter query reuses by copy keys and in clusters only, as it aligns about as fast as it
+        // reads, and mixed samples rarely share contig inputs.
         let unmixed = sketch
             .candidates
             .iter()
@@ -1649,11 +1646,9 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Aligns the entries that passed a limit of stage 3 again, one at a time on all threads of
-    /// the search, and reports their last events. Each time an entry passes a limit, that limit
-    /// is raised within the memory budget. An entry whose limit cannot be raised is decided
-    /// within its limits, as the last resort. After a stop or a failure, the entries left are
-    /// unfinished.
+    /// Aligns the entries that passed a limit of stage 3 again, one at a time on all threads, and
+    /// reports their last events. The limit is raised within the memory budget, else the entry is
+    /// decided within its limits. After a stop or failure the entries left are unfinished.
     fn align_again(
         &self,
         passed: Vec<(LocatedEntry, AlignStageError)>,

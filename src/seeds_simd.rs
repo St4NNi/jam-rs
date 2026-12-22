@@ -97,10 +97,9 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
 
     let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
-    // Uppercased valid bases have distinct low nibbles: 'A' (0x41 -> 1), 'C' (0x43 -> 3),
-    // 'T' (0x54 -> 4), 'G' (0x47 -> 7). All other nibbles map to 0xFF, which can never equal
-    // `byte & 0xDF` (bit 5 is cleared). Bytes with bit 7 set cause `vpshufb` to output 0x00,
-    // which can never equal a byte with bit 7 set.
+    // The low nibble of an upper case base (A 1, C 3, T 4, G 7) looks up that base; others give
+    // 0xFF, which no byte with bit 5 cleared equals, and a byte with bit 7 set gives 0, which never
+    // equals it.
     let lut = _mm256_setr_epi8(
         -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1, -1,
         -1, -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1,

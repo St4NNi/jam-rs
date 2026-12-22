@@ -13,11 +13,9 @@ use std::ops::Range;
 /// is enough. A copy then shows a seed hit with a chance of about 99.97%.
 const EXPECTED_HITS: f64 = 8.0;
 
-/// The seed hits the plan by hits asks for from `HIGH_IDENTITY` up, instead of `EXPECTED_HITS`.
-/// Chosen by a pre-registered experiment on separate tuning queries: at 95% to 100% identity 4
-/// hits lost no truth pair on tuning and cost a quarter of the CPU of 8 on genes; the few test
-/// losses were mosaics of pieces under 124 bases at the coverage limit. Below 90% 8 hits keep
-/// partial divergent copies that 4 loses.
+/// The seed hits that the plan by hits asks for from `HIGH_IDENTITY` up, instead of
+/// `EXPECTED_HITS`: at 95% to 100% identity 4 hits lost no truth pair on tuning queries at a
+/// quarter of the CPU of 8. Below 90% 8 hits keep partial divergent copies that 4 lose.
 const HIGH_IDENTITY_HITS: f64 = 4.0;
 
 /// The identity from which the plan by hits asks for `HIGH_IDENTITY_HITS`.
@@ -78,11 +76,9 @@ impl LookupPlan {
         }
     }
 
-    /// The query positions of stratum `stratum` (positions 32 s to 32 s + 31, as bits) that get
-    /// the lookups of level `full + 1`. With x = 32 times the sampled share, the stratum takes
-    /// floor(x) positions, and one more with chance x - floor(x), by a hash of the stratum. They
-    /// are those with the lowest hashes of their position. So the choice is the same on every
-    /// run, follows no period of the query, and a larger share picks a superset.
+    /// The query positions of stratum `stratum`, 32 in a row as bits, that get the lookups of level
+    /// `full + 1`: the sampled share of them, rounded by a hash of the stratum, with the lowest
+    /// hashes. So each run takes the same ones, and a larger share a superset.
     pub fn sampled_in(&self, stratum: u64) -> u32 {
         if self.sampled == 0 {
             return 0;
@@ -148,13 +144,9 @@ pub fn full_two_limit(k: usize, density: f64) -> u64 {
     (EXPECTED_HITS / (LIMIT_COVERAGE * per_kmer)).ceil() as u64
 }
 
-/// The lookups of a query. First the proof step: the cheapest full level whose proven bound
-/// meets `budget` with two hit starts (`two_hit_bound`), or a tenth of `budget` with one, among
-/// levels 0 and 1 and level 2 up to `full_two_limit` k-mers. So a plan with one hit start has the
-/// level of the release at the default. Otherwise the plan by hits: the cheapest plan at which a copy at the identity limit is expected to give
-/// `EXPECTED_HITS` seed hits on the required bases, adding level 1, then level 2, on just enough
-/// sampled k-mers (`LookupPlan::sampled_in`); full level 2 if even that is not enough. The k-mers with level-2
-/// lookups also get indel lookups on queries of at most `MAX_INDEL_KMERS` k-mers.
+/// The lookups of a query: the cheapest full level whose proven bound meets `budget`, else the
+/// cheapest plan that expects `EXPECTED_HITS` seed hits of a copy at the identity limit, with the
+/// next level on sampled k-mers. Queries of up to `MAX_INDEL_KMERS` add indel lookups at level 2.
 pub fn lookup_plan(
     models: &[MissModel; 3],
     rule: &DecisionRule,

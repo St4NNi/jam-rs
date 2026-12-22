@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
-/// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
-/// with it, within one budget in bytes. A table larger than the budget is never kept. While a
-/// limit of stage 3 is raised the tables are empty and none is kept, so they take nothing from
-/// the memory budget of the raise.
+/// Decoded contig tables kept for the next uses of their entries, shared by all shards opened with
+/// it, within a budget in bytes that no larger table enters. While a limit of stage 3 is raised it
+/// is empty, so that it takes nothing from the budget of the raise.
 pub struct ContigTables {
     /// Replaced by an empty cache at a pause, which drops the tables at once.
     tables: RwLock<TableCache>,

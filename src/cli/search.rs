@@ -38,10 +38,9 @@ const EVENT_QUEUE: usize = 64;
 const S3_SHARDS_AT_ONCE: usize = 4;
 const PINNED_SHARDS: usize = 8;
 
-/// The most bases that a batch of queries keeps queued, one query longer than this alone. The
-/// queued bases are read after the free RAM of the run, so they come out of the 1.5 GiB that
-/// the stage 3 budget leaves for each search (`SEARCH_BYTES`), of which the measured searches
-/// used at most 979 MiB (see `query_bytes`). Untuned.
+/// The most bases that a batch of queries keeps queued, one longer query alone. They come out of
+/// the 1.5 GiB that the stage 3 budget leaves for each search (`SEARCH_BYTES`), of which measured
+/// searches used at most 979 MiB. Untuned.
 const QUEUED_BASES: u64 = 64 << 20;
 
 /// The output format.
@@ -1079,14 +1078,9 @@ fn search_one(
 /// The events and the summary of one query in each shard, up to the first that failed.
 type QueryResults<'a> = Vec<(KeptEvents<'a>, Result<SearchSummary, CliError>)>;
 
-/// The most bytes that the search of one query of `length` bases with `lookups` lookups takes on
-/// `threads` threads beside the open shards, also when its lookups are made once for several
-/// shards (`shared`). Measured on worm as peak RSS above `jam stats` (1,364 MiB) on the index of
-/// 1,000 assemblies, at 0.95 and 0.8 on 1 and 8 threads, for 32 searches of 1 kb to 2 Mb: 8 to
-/// 516 MiB on one thread and 250 to 979 MiB on eight, the most for 2 Mb at 0.8. The bound takes
-/// 256 MiB, 48 MiB per thread, 16 bytes for each lookup of one batch of lookups (2^24 at most)
-/// and 256 bytes per base: 18 percent above the measurement of 2 Mb at 0.8 on eight threads and
-/// more above all others. Lookups made once for several shards take `shared` bytes on top.
+/// The most bytes that a search of `length` bases with `lookups` lookups takes on `threads` threads
+/// beside the open shards: at least 18 percent above the peak RSS measured for queries of 1 kb to 2
+/// Mb. Lookups made once for several shards take `shared` bytes on top.
 fn query_bytes(length: u64, lookups: u64, threads: usize, shared: u64) -> u64 {
     let batch = lookups.min(1 << 24);
     let per_thread = (48u64 << 20).saturating_mul(threads.max(1) as u64);
@@ -1127,10 +1121,9 @@ fn group_size(bytes: impl Iterator<Item = u64>, room: u64) -> usize {
     fits.count().max(1)
 }
 
-/// Which shards make the parts of a query once for their seed scheme, from the first shard of
-/// the scheme of each shard, and whether those parts hold its lookups: a scheme of two shards or
-/// more makes both; a scheme of one shard makes parts without lookups when another scheme makes
-/// parts, so that every search of the query takes the one prepared query.
+/// Which shards make the parts of a query once for their seed scheme, from the first shard of the
+/// scheme of each, and whether these hold its lookups: only a scheme of several shards makes those,
+/// but all make parts when one does, so every search takes the one prepared query.
 fn shared_parts(first_of: &[usize]) -> Vec<(bool, bool)> {
     let users = |shard: usize| first_of.iter().filter(|&&first| first == shard).count();
     let any = (0..first_of.len()).any(|shard| users(shard) > 1);
@@ -2049,11 +2042,9 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
-    /// Queries searched at the same time whose kept events pass their share stop; they and the
-    /// rest of the run are searched one at a time and give the records of one thread, in its
-    /// query order, on one, two and four threads, and no kept bytes are left counted. With a
-    /// shared pass and limits that every query passes, each of these searches lets go of the
-    /// held seeds of both shards and the lookups made once before it raises.
+    /// Queries searched at once stop when their kept events pass their share. They are searched
+    /// again one at a time and give the records of one thread, in its order, on any thread count;
+    /// each lets go of held seeds and shared lookups before it raises a limit.
     #[test]
     fn events_overflow_same() {
         let (directory, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

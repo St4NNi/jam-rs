@@ -3034,10 +3034,9 @@ fn index_file(
     entry.finish(input.name.clone(), spill_scratch)
 }
 
-/// Reads the files of `order` that reader `reader` of `readers` takes, while they are among the
-/// next `READ_AHEAD` files to index and at most `READ_AHEAD_BYTES` large, and drops the bytes:
-/// the page cache keeps them for the thread that indexes the file. Errors are left to that
-/// thread.
+/// Reads the files of `order` that reader `reader` of `readers` takes, up to `READ_AHEAD` files
+/// ahead and `READ_AHEAD_BYTES` large, and drops the bytes: the page cache keeps them for the
+/// thread that indexes the file, which also reports any error.
 fn read_ahead(
     inputs: &[EntryInput],
     order: &[(u64, usize)],

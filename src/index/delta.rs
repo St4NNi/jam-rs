@@ -3251,10 +3251,9 @@ impl ClusterSequence {
         self.copied_span(slot, range, self.local).ok().flatten()
     }
 
-    /// Slice-free certificate for `range` (entry or slot coordinates): returns
-    /// `(cluster_id, tiles, count)` with `1 <= count <= 4` consecutive reference tiles ONLY when
-    /// no ambiguity run overlaps `range`, every row `k0..=k1` has `CERT_EXACT`, and every internal
-    /// boundary `k0+1..=k1` has `CERT_CONT`. Never decodes any `SliceIndex`.
+    /// Slice-free certificate for `range` (entry or slot coordinates): `(cluster_id, tiles, count)`
+    /// with 1 to 4 consecutive reference tiles, only when no ambiguity run overlaps it, all its
+    /// rows have `CERT_EXACT` and all but the first `CERT_CONT`.
     pub(crate) fn certified_tiles(
         &self,
         entry: usize,

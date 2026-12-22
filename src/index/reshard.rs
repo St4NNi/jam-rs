@@ -250,10 +250,8 @@ struct PrefetchState {
     tick: u64,
 }
 
-/// Aligned single-flight chunked read-ahead `ReadAt` wrapper used for streaming S3 inputs during
-/// resharding. Multiple threads reading nearby offsets inside one aligned chunk share a single
-/// underlying GET (`1.00x` read amplification), and touching chunk `k` asynchronously prefetches
-/// chunk `k + 1` within the same section on the tokio runtime.
+/// Read-ahead of S3 inputs in aligned chunks while resharding. Threads that read within one chunk
+/// share a single GET, and touching a chunk fetches the next one of the section in the background.
 struct PrefetchReader {
     inner: Arc<dyn ReadAt>,
     size: u64,
@@ -622,10 +620,9 @@ pub fn reshard(
 }
 
 impl ReshardOptions {
-    /// Reshards pre-resolved local or S3 [`Location`] inputs into the new local index directory
-    /// `output`. When any S3 input holds packed sequences and `copy_sequences` is false,
-    /// `sequence_base` must name the destination S3 directory prefix (for example
-    /// `s3://bucket/prefix/shards/s00`) so relative sequence paths are computed accurately.
+    /// Reshards resolved local or S3 [`Location`] inputs into the new local index directory
+    /// `output`. With packed sequences on S3 and no `copy_sequences`, `sequence_base` must name the
+    /// S3 prefix of the shards, such as `s3://bucket/prefix/shards/s00`, for the relative paths.
     pub fn reshard_locations(
         &self,
         inputs: &[Location],
@@ -652,10 +649,9 @@ impl ReshardOptions {
         )
     }
 
-    /// Reshards pre-resolved local or S3 [`Location`] inputs directly to the S3 prefix
-    /// `output_s3` (for example `s3://bucket/prefix/shards/s00`) via streaming multipart uploads
-    /// with zero local disk/tmpfs usage. When `sequence_base` is `None`, relative sequence paths
-    /// are computed against `output_s3`.
+    /// Reshards resolved local or S3 [`Location`] inputs directly to the S3 prefix `output_s3` by
+    /// streaming multipart uploads, without local disk. Without `sequence_base`, sequence paths are
+    /// relative to `output_s3`.
     pub fn reshard_locations_to_s3(
         &self,
         inputs: &[Location],
