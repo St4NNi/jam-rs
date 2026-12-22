@@ -263,6 +263,10 @@ impl SeedSpill {
             KeySplit::new(widths.main, PARTITION_BITS),
             KeySplit::new(widths.overflow, OVERFLOW_PARTITION_BITS),
         ];
+        widen_descriptors(
+            &directory,
+            splits.iter().map(|split| 1 << split.file_bits).sum(),
+        );
         let (main_paths, main_writers) = make("main", 1 << splits[0].file_bits, 1 << 14)?;
         let (overflow_paths, overflow_writers) =
             make("overflow", 1 << splits[1].file_bits, 1 << 14)?;
@@ -617,6 +621,24 @@ impl Units<'_> {
         }
         Ok(())
     }
+}
+
+/// Makes room for `files` more descriptors at once. Else the table doubles while the files open,
+/// and at each step the kernel waits until no thread reads the old one, for hundreds of ms.
+fn widen_descriptors(directory: &tempfile::TempDir, files: usize) {
+    #[cfg(target_os = "linux")]
+    if let Ok(open) = File::open(directory.path()) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let least = libc::c_int::try_from(files + 256).unwrap_or(0);
+        // SAFETY: the descriptor is open; its copy is new and belongs to nothing else.
+        unsafe {
+            let copy = libc::fcntl(open.as_raw_fd(), libc::F_DUPFD_CLOEXEC, least);
+            // Past the limit of the process there is no copy, and the table grows step by step.
+            (copy >= 0).then(|| OwnedFd::from_raw_fd(copy));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (directory, files);
 }
 
 fn read_spill_file(
